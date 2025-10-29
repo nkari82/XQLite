@@ -270,34 +270,49 @@ namespace XQLite.AddIn
             try
             {
                 // UI 스냅샷: RCW를 보존하지 말고 스칼라만 보존
+                // PullSince(...) 내부, UI 스냅샷 람다 반환값 확장
                 var ui = await OnExcelThreadAsync(() =>
                 {
                     var app = ExcelDnaUtil.Application as Excel.Application;
                     using var wsW = SmartCom<Excel.Worksheet>.Wrap(app?.ActiveSheet);
-                    if (wsW?.Value == null) return (needs: false, sheetName: "", table: "", key: "");
+                    if (wsW?.Value == null) return (needs: false, sheetName: "", table: "", key: "", managed: false);
 
                     var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);
                     var table = string.IsNullOrWhiteSpace(sm.TableName) ? wsW.Value.Name : sm.TableName!;
                     var key = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn!;
                     bool needs = XqlSheet.NeedsBootstrap(wsW.Value);
 
-                    return (needs: needs, sheetName: wsW.Value.Name, table, key);
+                    // “관리중인지” = 헤더 마커가 있거나, 실헤더가 존재
+                    bool managed = XqlSheet.TryGetHeaderMarker(wsW.Value, out _);
+                    if (!managed)
+                    {
+                        var (hdr, names0) = XqlSheet.GetHeaderAndNames(wsW.Value);
+                        managed = hdr != null && (names0?.Count ?? 0) > 0 && !XqlSheet.IsFallbackLetterHeader(hdr);
+                    }
+
+                    return (needs: needs, sheetName: wsW.Value.Name, table, key, managed);
                 }).ConfigureAwait(false);
+
 
                 var since = sinceOverride ?? (_forceFullPull ? 0 : MaxRowVersion);
 
                 // 부트스트랩 or 강제 full pull
                 if (!string.IsNullOrEmpty(ui.sheetName) && (ui.needs || since == 0 || MaxRowVersion == 0))
                 {
-                    var header = await EnsureHeaderFromServerAsync(ui.sheetName, ui.table, ui.key).ConfigureAwait(false);
+                    // 서버에 스키마가 없고 allowCreate=false이면 헤더를 쓰지 않도록 null 반환
+                    var header = await EnsureHeaderFromServerAsync(ui.sheetName, ui.table, ui.key, allowCreate: false)
+                                          .ConfigureAwait(false);
+                    if (header != null)
+                    {
+                        var snap = await _backend.FetchRowsSnapshot(ui.table, _cts.Token).ConfigureAwait(false);
+                        await ApplySnapshotToSheetAsync(ui.sheetName, ui.table, header, snap).ConfigureAwait(false);
 
-                    var snap = await _backend.FetchRowsSnapshot(ui.table, _cts.Token).ConfigureAwait(false);
-                    await ApplySnapshotToSheetAsync(ui.sheetName, ui.table, header, snap).ConfigureAwait(false);
-
-                    XqlSheetView.InvalidateHeaderCache(ui.sheetName);
-                    _pullErr = 0;
-                    _forceFullPull = false;
-                    return;
+                        XqlSheetView.InvalidateHeaderCache(ui.sheetName);
+                        _pullErr = 0;
+                        _forceFullPull = false;
+                        return;
+                    }
+                    // header == null → 헤더/스냅샷 아무것도 하지 않음 (새 시트 방치)
                 }
 
                 // 증분
@@ -326,15 +341,27 @@ namespace XQLite.AddIn
         }
 
         // 서버 스키마로 헤더 보장: 시트명만 받아 Excel 스레드에서 재획득
-        private async Task<List<string>> EnsureHeaderFromServerAsync(string sheetName, string table, string key)
+        // 시그니처 변경
+        // 서버 스키마로 헤더 보장: 시트에 실제로 쓰는 건 서버 스키마가 있거나 allowCreate=true일 때만.
+        // 서버 스키마가 전혀 없고 allowCreate=false면: 시트에 아무 것도 쓰지 않고 null 반환(자동 설치 금지).
+        private async Task<List<string>?> EnsureHeaderFromServerAsync(string sheetName, string table, string key, bool allowCreate)
         {
             var cols = await _backend.GetTableColumns(table, _cts.Token).ConfigureAwait(false);
-            if (cols.Count == 0)
+
+            // 서버에 테이블/컬럼이 없고, 생성도 금지 → 헤더 절대 설치하지 않음
+            if (cols.Count == 0 && !allowCreate)
+                return null;
+
+            // 생성 허용 시에만 테이블 생성 시도
+            if (cols.Count == 0 && allowCreate)
             {
                 await _backend.TryCreateTable(table, key, _cts.Token).ConfigureAwait(false);
                 cols = await _backend.GetTableColumns(table, _cts.Token).ConfigureAwait(false);
+                if (cols.Count == 0)
+                    return null; // 방어: 그래도 없으면 설치하지 않음
             }
 
+            // 여기부터는 서버 스키마 기준으로 헤더 쓰기
             string pk = cols.FirstOrDefault(c => c.pk)?.name ?? key;
             var ordered = new List<string> { pk };
             ordered.AddRange(cols.Where(c => !c.pk).Select(c => c.name));
@@ -342,7 +369,8 @@ namespace XQLite.AddIn
             await OnExcelThreadAsync(() =>
             {
                 var app = ExcelDnaUtil.Application as Excel.Application;
-                using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(app!, table, out _) ?? XqlSheet.FindWorksheet(app!, sheetName));
+                using var wsW = SmartCom<Excel.Worksheet>.Wrap(
+                    XqlSheet.FindWorksheetByTable(app!, table, out _) ?? XqlSheet.FindWorksheet(app!, sheetName));
                 if (wsW?.Value == null) return 0;
 
                 var (hdrRange, names0) = XqlSheet.GetHeaderAndNames(wsW.Value);
@@ -355,12 +383,14 @@ namespace XQLite.AddIn
 
                 for (int i = 0; i < ordered.Count; i++)
                 {
-                    using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + i]);
+                    using var c = SmartCom<Excel.Range>.Acquire(
+                        () => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + i]);
                     try { if (c?.Value != null) c.Value!.Value2 = ordered[i]; } catch { }
                 }
                 for (int j = ordered.Count; j < Math.Max(ordered.Count, names0.Count); j++)
                 {
-                    using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + j]);
+                    using var c = SmartCom<Excel.Range>.Acquire(
+                        () => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + j]);
                     try { if (c?.Value != null) c.Value!.Value2 = ""; } catch { }
                 }
                 return 0;
@@ -370,7 +400,6 @@ namespace XQLite.AddIn
             return ordered;
         }
 
-        // 스냅샷을 시트명 기준으로 쓰기
         // 스냅샷을 시트명 기준으로 쓰기
         private async Task ApplySnapshotToSheetAsync(string sheetName, string table, List<string> header, List<RowPatch> rows)
         {
@@ -392,18 +421,17 @@ namespace XQLite.AddIn
                 int firstColAbs = hdr.Value.Column;
                 int lastColAbs = firstColAbs + colCount - 1;
 
-                // 0) 지울 범위 계산 (과도한 Rows.Count 사용 금지)
-                Excel.Range? clearCandidate = null;
+                // 0) 지울 범위 산출 (ListObject 우선, 없으면 각 열 End(xlUp))
+                Excel.Range? clearRange = null;
                 try
                 {
                     var lo = XqlSheet.FindListObjectContaining(wsW.Value, hdr.Value);
                     if (lo?.DataBodyRange != null)
                     {
-                        clearCandidate = lo.DataBodyRange;
+                        clearRange = lo.DataBodyRange;
                     }
                     else
                     {
-                        // 실제 데이터가 있는 마지막 행 계산
                         int lastData = firstDataRow - 1;
                         for (int i = 0; i < colCount; i++)
                         {
@@ -418,15 +446,14 @@ namespace XQLite.AddIn
                                     () => (Excel.Range)lastCell.Value.End[Excel.XlDirection.xlUp]);
                                 if (hit?.Value == null) continue;
 
-                                int row = hit.Value.Row;
-                                if (row >= firstDataRow && row > lastData) lastData = row;
+                                if (hit.Value.Row >= firstDataRow && hit.Value.Row > lastData)
+                                    lastData = hit.Value.Row;
                             }
-                            catch { /* per column skip */ }
+                            catch { /* per col skip */ }
                         }
 
                         if (lastData < firstDataRow)
                         {
-                            // UsedRange 보조
                             try
                             {
                                 using var used = SmartCom<Excel.Range>.Wrap(wsW.Value.UsedRange);
@@ -441,53 +468,17 @@ namespace XQLite.AddIn
                         {
                             using var r1 = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[firstDataRow, firstColAbs]);
                             using var r2 = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[lastData, lastColAbs]);
-                            clearCandidate = wsW.Value.Range[r1.Value, r2.Value];
+                            clearRange = wsW.Value.Range[r1.Value, r2.Value];
                         }
                     }
                 }
-                catch { clearCandidate = null; }
+                catch { clearRange = null; }
 
-                // 1) 데이터 영역 Clear: UsedRange와 교차 + 보호 임시 해제 후 실행
-                if (clearCandidate != null)
+                // 1) Clear (실패 시 Value2 = null 폴백)
+                if (clearRange != null)
                 {
-                    bool needReprotect = false;
-                    try
-                    {
-                        // 사용범위와 교차하여 과도한 범위를 최소화
-                        using var used = SmartCom<Excel.Range>.Wrap(wsW.Value.UsedRange);
-                        using var clearFinal = SmartCom<Excel.Range>.Wrap(
-                            XqlCommon.IntersectSafe(wsW.Value, clearCandidate, used.Value) ?? clearCandidate);
-
-                        try { needReprotect = wsW.Value.ProtectContents; } catch { }
-
-                        if (needReprotect)
-                        {
-                            try { wsW.Value.Unprotect(Type.Missing); } catch { /* 비번 있는 경우 실패 가능 */ }
-                        }
-
-                        try
-                        {
-                            if (clearFinal.Value != null) clearFinal.Value.ClearContents();
-                        }
-                        catch
-                        {
-                            // 마지막 안전 폴백
-                            try { if (clearFinal.Value != null) clearFinal.Value.Value2 = null; } catch { }
-                        }
-                    }
-                    finally
-                    {
-                        // 보호 복원 (헤더/ID만 잠그는 정책 적용)
-                        try
-                        {
-                            if (needReprotect)
-                            {
-                                var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);
-                                XqlSheetView.ApplyProtectionForHeaderAndIdOnly(wsW.Value, hdr.Value, sm);
-                            }
-                        }
-                        catch { }
-                    }
+                    try { clearRange.ClearContents(); }
+                    catch { try { clearRange.Value2 = null; } catch { } }
                 }
 
                 // 2) 열 이름 → 인덱스 맵
@@ -518,7 +509,7 @@ namespace XQLite.AddIn
                     r++;
                 }
 
-                // 4) UI 보정
+                // 4) 헤더 UI/마커/매핑
                 if (hdr.Value != null)
                 {
                     var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);

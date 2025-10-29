@@ -71,6 +71,8 @@ namespace XQLite.AddIn
                 var snapshot = await OnExcelThreadAsync(() =>
                 {
                     var app = ExcelDnaUtil.Application as Excel.Application;
+
+                    // 익명 타입(모든 return 경로 동일 속성/순서 유지)
                     var ret = new
                     {
                         SheetName = "",
@@ -98,7 +100,17 @@ namespace XQLite.AddIn
                     int lastDataRow = GetLastDataRow(wsW.Value, header.Value, firstDataRow, headers.Count);
                     if (lastDataRow < firstDataRow)
                     {
-                        return ret with { SheetName = wsW.Value.Name, TableName = (string.IsNullOrWhiteSpace(sm.TableName) ? wsW.Value.Name : sm.TableName!), KeyName = keyName };
+                        // 동형 익명 객체 재생성(컴파일 안전)
+                        return new
+                        {
+                            SheetName = wsW.Value.Name,
+                            TableName = (string.IsNullOrWhiteSpace(sm.TableName) ? wsW.Value.Name : sm.TableName!),
+                            KeyName = keyName,
+                            FirstDataRow = ret.FirstDataRow,
+                            KeyAbsCol = ret.KeyAbsCol,
+                            Rows = ret.Rows,
+                            TempRowToExcelRow = ret.TempRowToExcelRow,
+                        };
                     }
 
                     var rows = new List<Dictionary<string, object?>>();
@@ -134,6 +146,7 @@ namespace XQLite.AddIn
                     }
 
                     int keyAbsCol = header.Value.Column + keyIdx1 - 1;
+
                     return new
                     {
                         SheetName = wsW.Value.Name,
@@ -156,14 +169,15 @@ namespace XQLite.AddIn
                     if (resp?.Errors is { Count: > 0 })
                         XqlLog.Warn("Commit errors (upsertRows): " + string.Join("; ", resp.Errors));
 
-                    // 3) Assigned → Excel 스레드에서 반영
+                    // 3) Assigned → Excel 스레드에서 반영 (조건부 쓰기 제거)
                     if (resp?.Assigned is { Count: > 0 } && snapshot.TempRowToExcelRow.Count > 0)
                     {
                         await OnExcelThreadAsync(() =>
                         {
                             var app = ExcelDnaUtil.Application as Excel.Application;
-                            using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(app!, snapshot.TableName, out _)
-                                                                         ?? XqlSheet.FindWorksheet(app!, snapshot.SheetName));
+                            using var wsW = SmartCom<Excel.Worksheet>.Wrap(
+                                XqlSheet.FindWorksheetByTable(app!, snapshot.TableName, out _)
+                                ?? XqlSheet.FindWorksheet(app!, snapshot.SheetName));
                             if (wsW?.Value == null) return 0;
 
                             foreach (var a in resp.Assigned)
@@ -173,9 +187,15 @@ namespace XQLite.AddIn
                                 if (!snapshot.TempRowToExcelRow.TryGetValue(a.TempRowKey!, out var rowIdx))
                                     continue;
 
-                                using var keyCell = SmartCom<Excel.Range>.Acquire(() =>
-                                    (Excel.Range)wsW.Value!.Cells[rowIdx, snapshot.KeyAbsCol]);
-                                try { if (keyCell?.Value != null) keyCell.Value!.Value2 = a.NewId; } catch { }
+                                using var keyCell = SmartCom<Excel.Range>.Acquire(
+                                    () => (Excel.Range)wsW.Value!.Cells[rowIdx, snapshot.KeyAbsCol]);
+
+                                // 무조건 Value2 기록 + 1회 재시도
+                                try { if (keyCell != null) keyCell.Value!.Value2 = a.NewId; }
+                                catch
+                                {
+                                    try { if (keyCell != null) keyCell.Value!.Value2 = a.NewId; } catch { }
+                                }
                             }
                             return 0;
                         }).ConfigureAwait(false);
