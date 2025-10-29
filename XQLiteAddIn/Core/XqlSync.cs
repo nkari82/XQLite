@@ -251,6 +251,9 @@ namespace XQLite.AddIn
 
         public void FlushUpsertsNow() => _ = FlushUpsertsNow(false);
 
+        // XqlSync.cs — RCW cross-await 근절: PullSince 스냅샷은 스칼라만, Excel 접근은 내부에서만
+        // (파일 상단 using/필드/생명주기 등은 기존과 동일 — 아래 변경된 메서드들 위주)
+
         public async Task PullSince(long? sinceOverride = null)
         {
             if (XqlCommon.NowMs() < _pullBackoffUntilMs) return;
@@ -266,31 +269,32 @@ namespace XQLite.AddIn
 
             try
             {
-                // Excel 스레드에서 "문자열 스냅샷"만 수집 (RCW 금지)
+                // UI 스냅샷: RCW를 보존하지 말고 스칼라만 보존
                 var ui = await OnExcelThreadAsync(() =>
                 {
                     var app = ExcelDnaUtil.Application as Excel.Application;
-                    var ws = app?.ActiveSheet as Excel.Worksheet;
-                    if (ws == null) return (needs: false, sheet: "", table: "", key: "");
+                    using var wsW = SmartCom<Excel.Worksheet>.Wrap(app?.ActiveSheet);
+                    if (wsW?.Value == null) return (needs: false, sheetName: "", table: "", key: "");
 
-                    var sm = _sheet.GetOrCreateSheet(ws.Name);
-                    var table = string.IsNullOrWhiteSpace(sm.TableName) ? ws.Name : sm.TableName!;
+                    var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);
+                    var table = string.IsNullOrWhiteSpace(sm.TableName) ? wsW.Value.Name : sm.TableName!;
                     var key = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn!;
-                    bool needs = XqlSheet.NeedsBootstrap(ws);
-                    return (needs, sheet: ws.Name, table, key);
+                    bool needs = XqlSheet.NeedsBootstrap(wsW.Value);
+
+                    return (needs: needs, sheetName: wsW.Value.Name, table, key);
                 }).ConfigureAwait(false);
 
                 var since = sinceOverride ?? (_forceFullPull ? 0 : MaxRowVersion);
 
-                // 부트스트랩(또는 강제 full pull)
-                if (!string.IsNullOrEmpty(ui.sheet) && (ui.needs || since == 0 || MaxRowVersion == 0))
+                // 부트스트랩 or 강제 full pull
+                if (!string.IsNullOrEmpty(ui.sheetName) && (ui.needs || since == 0 || MaxRowVersion == 0))
                 {
-                    var header = await EnsureHeaderFromServerAsync(ui.sheet, ui.table, ui.key).ConfigureAwait(false);
+                    var header = await EnsureHeaderFromServerAsync(ui.sheetName, ui.table, ui.key).ConfigureAwait(false);
 
                     var snap = await _backend.FetchRowsSnapshot(ui.table, _cts.Token).ConfigureAwait(false);
-                    await ApplySnapshotToSheetAsync(ui.sheet, ui.table, header, snap).ConfigureAwait(false);
+                    await ApplySnapshotToSheetAsync(ui.sheetName, ui.table, header, snap).ConfigureAwait(false);
 
-                    XqlSheetView.InvalidateHeaderCache(ui.sheet);
+                    XqlSheetView.InvalidateHeaderCache(ui.sheetName);
                     _pullErr = 0;
                     _forceFullPull = false;
                     return;
@@ -321,20 +325,7 @@ namespace XQLite.AddIn
             }
         }
 
-        public async Task FlushUpsertsNow(bool force = false)
-        {
-            if (_disposed) return;
-            if (!force && (!_started)) return;
-
-            if (!_pushSem.Wait(0)) return;
-            try { await FlushUpsertsCore().ConfigureAwait(false); }
-            finally { _pushSem.Release(); }
-        }
-
-        // ─────────────────────────────────── 내부 로직
-
-        // 서버 스키마로 헤더 보장: [PK(id) + 기타(서버 순서 유지)]
-        // 시그니처 변경: ws 대신 sheetName
+        // 서버 스키마로 헤더 보장: 시트명만 받아 Excel 스레드에서 재획득
         private async Task<List<string>> EnsureHeaderFromServerAsync(string sheetName, string table, string key)
         {
             var cols = await _backend.GetTableColumns(table, _cts.Token).ConfigureAwait(false);
@@ -350,55 +341,46 @@ namespace XQLite.AddIn
 
             await OnExcelThreadAsync(() =>
             {
-                var app = (Excel.Application)ExcelDnaUtil.Application;
-
-                // 여기서 RCW 재획득 (이름 기반)
-                using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheet(app, sheetName));
+                var app = ExcelDnaUtil.Application as Excel.Application;
+                using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(app!, table, out _) ?? XqlSheet.FindWorksheet(app!, sheetName));
                 if (wsW?.Value == null) return 0;
 
-                // 기존 헤더/UsedRange 등 "읽기"는 안전하게 수행 (동일성 비교는 Optional)
                 var (hdrRange, names0) = XqlSheet.GetHeaderAndNames(wsW.Value);
                 using var hdr = SmartCom<Excel.Range>.Wrap(hdrRange ?? XqlSheet.GetHeaderRange(wsW.Value));
                 if (hdr?.Value == null) return 0;
 
                 bool same = names0.Count == ordered.Count &&
                             names0.Zip(ordered, (a, b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase)).All(x => x);
-                if (!same)
+                if (same) return 0;
+
+                for (int i = 0; i < ordered.Count; i++)
                 {
-                    for (int i = 0; i < ordered.Count; i++)
-                    {
-                        using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + i]);
-                        try { if (c?.Value != null) c.Value!.Value2 = ordered[i]; } catch { }
-                    }
-                    // 남은 칸 정리
-                    for (int j = ordered.Count; j < Math.Max(ordered.Count, names0.Count); j++)
-                    {
-                        using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + j]);
-                        try { if (c?.Value != null) c.Value!.Value2 = ""; } catch { }
-                    }
+                    using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + i]);
+                    try { if (c?.Value != null) c.Value!.Value2 = ordered[i]; } catch { }
                 }
-
-                // 마커 보장
-                try { XqlSheet.SetHeaderMarker(wsW.Value, hdr.Value); } catch { }
-
+                for (int j = ordered.Count; j < Math.Max(ordered.Count, names0.Count); j++)
+                {
+                    using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + j]);
+                    try { if (c?.Value != null) c.Value!.Value2 = ""; } catch { }
+                }
                 return 0;
             }).ConfigureAwait(false);
 
-            // 메타 레지스트리 갱신도 문자열 기반
-            try { _sheet.EnsureColumns(sheetName, ordered); } catch { }
-
+            _sheet.EnsureColumns(sheetName, ordered);
             return ordered;
         }
 
-        // rowsSnapshot을 헤더 매핑대로 시트에 씀(열 밀림 방지)
+        // 스냅샷을 시트명 기준으로 쓰기
+        // 스냅샷을 시트명 기준으로 쓰기
         private async Task ApplySnapshotToSheetAsync(string sheetName, string table, List<string> header, List<RowPatch> rows)
         {
             rows ??= new List<RowPatch>();
 
             await OnExcelThreadAsync(() =>
             {
-                var app = (Excel.Application)ExcelDnaUtil.Application;
-                using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheet(app, sheetName));
+                var app = ExcelDnaUtil.Application as Excel.Application;
+                using var wsW = SmartCom<Excel.Worksheet>.Wrap(
+                    XqlSheet.FindWorksheetByTable(app!, table, out _) ?? XqlSheet.FindWorksheet(app!, sheetName));
                 if (wsW?.Value == null) return 0;
 
                 var (hdrRange, _) = XqlSheet.GetHeaderAndNames(wsW.Value);
@@ -406,20 +388,82 @@ namespace XQLite.AddIn
                 if (hdr?.Value == null) return 0;
 
                 int firstDataRow = hdr.Value.Row + 1;
-                int colCount = header.Count;
+                int colCount = Math.Max(1, header.Count);
+                int firstColAbs = hdr.Value.Column;
+                int lastColAbs = firstColAbs + colCount - 1;
 
-                // 데이터 영역 Clear
-                using (var rangeAll = SmartCom<Excel.Range>.Acquire(() =>
-                    (Excel.Range)wsW.Value.Range[
-                        wsW.Value.Cells[firstDataRow, hdr.Value.Column],
-                        wsW.Value.Cells[wsW.Value.Rows.Count, hdr.Value.Column + colCount - 1]
-                    ]))
-                { try { if (rangeAll?.Value != null) rangeAll.Value!.ClearContents(); } catch { } }
+                // 0) 지울 범위 계산 (과도한 Rows.Count 사용 금지)
+                //    ① 테이블이 있으면 DataBodyRange만, ② 없으면 각 열의 End(xlUp)로 마지막 행 계산
+                Excel.Range? clearRange = null;
+                try
+                {
+                    var lo = XqlSheet.FindListObjectContaining(wsW.Value, hdr.Value);
+                    if (lo?.DataBodyRange != null)
+                    {
+                        clearRange = lo.DataBodyRange;
+                    }
+                    else
+                    {
+                        // 실제 데이터가 있는 마지막 행을 계산
+                        int lastData = firstDataRow - 1;
+                        for (int i = 0; i < colCount; i++)
+                        {
+                            try
+                            {
+                                int absCol = firstColAbs + i;
+                                using var lastCell = SmartCom<Excel.Range>.Acquire(
+                                    () => (Excel.Range)wsW.Value.Cells[wsW.Value.Rows.Count, absCol]);
+                                if (lastCell?.Value == null) continue;
 
-                // 헤더 인덱스
+                                using var hit = SmartCom<Excel.Range>.Acquire(
+                                    () => (Excel.Range)lastCell.Value.End[Excel.XlDirection.xlUp]);
+                                if (hit?.Value == null) continue;
+
+                                int row = hit.Value.Row;
+                                if (row >= firstDataRow && row > lastData) lastData = row;
+                            }
+                            catch { /* per col skip */ }
+                        }
+
+                        if (lastData < firstDataRow)
+                        {
+                            // UsedRange 보조
+                            try
+                            {
+                                using var used = SmartCom<Excel.Range>.Wrap(wsW.Value.UsedRange);
+                                try { _ = used?.Value?.Address[true, true, Excel.XlReferenceStyle.xlA1, false]; } catch { }
+                                int usedLast = (used?.Value?.Row ?? 1) + (used?.Value?.Rows.Count ?? 1) - 1;
+                                if (usedLast >= firstDataRow) lastData = usedLast;
+                            }
+                            catch { }
+                        }
+
+                        if (lastData >= firstDataRow)
+                        {
+                            using var r1 = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[firstDataRow, firstColAbs]);
+                            using var r2 = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[lastData, lastColAbs]);
+                            clearRange = wsW.Value.Range[r1.Value, r2.Value];
+                        }
+                    }
+                }
+                catch { clearRange = null; }
+
+                // 1) 데이터 영역 Clear (안 되면 Value2 = null 폴백)
+                if (clearRange != null)
+                {
+                    try { clearRange.ClearContents(); }
+                    catch
+                    {
+                        try { clearRange.Value2 = null; } // 안전 폴백
+                        catch { /* 마지막 폴백은 건너뛴다 */ }
+                    }
+                }
+
+                // 2) 열 이름 → 인덱스 맵
                 var idx = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < header.Count; i++) idx[header[i]] = i;
 
+                // 3) 스냅샷 써넣기
                 int r = firstDataRow;
                 foreach (var p in rows)
                 {
@@ -428,26 +472,41 @@ namespace XQLite.AddIn
 
                     if (id != null && idx.TryGetValue("id", out int idCol0))
                     {
-                        using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[r, hdr.Value.Column + idCol0]);
+                        using var c = SmartCom<Excel.Range>.Acquire(
+                            () => (Excel.Range)wsW.Value.Cells[r, firstColAbs + idCol0]);
                         try { if (c?.Value != null) c.Value!.Value2 = id; } catch { }
                     }
 
                     foreach (var kv in p.Cells)
                     {
                         if (!idx.TryGetValue(kv.Key, out int ci)) continue;
-                        using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[r, hdr.Value.Column + ci]);
+                        using var c = SmartCom<Excel.Range>.Acquire(
+                            () => (Excel.Range)wsW.Value.Cells[r, firstColAbs + ci]);
                         try { if (c?.Value != null) c.Value!.Value2 = kv.Value is null ? null : kv.Value; } catch { }
                     }
                     r++;
                 }
 
-                var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);
-                XqlSheetView.ApplyHeaderUi(wsW.Value, hdr.Value, sm, withValidation: true);
-                XqlSheet.SetHeaderMarker(wsW.Value, hdr.Value);
-                XqlSheetView.RegisterTableSheet(table, wsW.Value.Name);
-
+                // 4) UI 보정
+                if (hdr.Value != null)
+                {
+                    var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);
+                    XqlSheetView.ApplyHeaderUi(wsW.Value, hdr.Value, sm, withValidation: true);
+                    XqlSheet.SetHeaderMarker(wsW.Value, hdr.Value);
+                    XqlSheetView.RegisterTableSheet(table, wsW.Value.Name);
+                }
                 return 0;
             }).ConfigureAwait(false);
+        }
+
+        public async Task FlushUpsertsNow(bool force = false)
+        {
+            if (_disposed) return;
+            if (!force && (!_started)) return;
+
+            if (!_pushSem.Wait(0)) return;
+            try { await FlushUpsertsCore().ConfigureAwait(false); }
+            finally { _pushSem.Release(); }
         }
 
         // 풀 결과 패치 적용(UI 스레드 마샬링)
