@@ -393,18 +393,17 @@ namespace XQLite.AddIn
                 int lastColAbs = firstColAbs + colCount - 1;
 
                 // 0) 지울 범위 계산 (과도한 Rows.Count 사용 금지)
-                //    ① 테이블이 있으면 DataBodyRange만, ② 없으면 각 열의 End(xlUp)로 마지막 행 계산
-                Excel.Range? clearRange = null;
+                Excel.Range? clearCandidate = null;
                 try
                 {
                     var lo = XqlSheet.FindListObjectContaining(wsW.Value, hdr.Value);
                     if (lo?.DataBodyRange != null)
                     {
-                        clearRange = lo.DataBodyRange;
+                        clearCandidate = lo.DataBodyRange;
                     }
                     else
                     {
-                        // 실제 데이터가 있는 마지막 행을 계산
+                        // 실제 데이터가 있는 마지막 행 계산
                         int lastData = firstDataRow - 1;
                         for (int i = 0; i < colCount; i++)
                         {
@@ -422,7 +421,7 @@ namespace XQLite.AddIn
                                 int row = hit.Value.Row;
                                 if (row >= firstDataRow && row > lastData) lastData = row;
                             }
-                            catch { /* per col skip */ }
+                            catch { /* per column skip */ }
                         }
 
                         if (lastData < firstDataRow)
@@ -442,20 +441,52 @@ namespace XQLite.AddIn
                         {
                             using var r1 = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[firstDataRow, firstColAbs]);
                             using var r2 = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[lastData, lastColAbs]);
-                            clearRange = wsW.Value.Range[r1.Value, r2.Value];
+                            clearCandidate = wsW.Value.Range[r1.Value, r2.Value];
                         }
                     }
                 }
-                catch { clearRange = null; }
+                catch { clearCandidate = null; }
 
-                // 1) 데이터 영역 Clear (안 되면 Value2 = null 폴백)
-                if (clearRange != null)
+                // 1) 데이터 영역 Clear: UsedRange와 교차 + 보호 임시 해제 후 실행
+                if (clearCandidate != null)
                 {
-                    try { clearRange.ClearContents(); }
-                    catch
+                    bool needReprotect = false;
+                    try
                     {
-                        try { clearRange.Value2 = null; } // 안전 폴백
-                        catch { /* 마지막 폴백은 건너뛴다 */ }
+                        // 사용범위와 교차하여 과도한 범위를 최소화
+                        using var used = SmartCom<Excel.Range>.Wrap(wsW.Value.UsedRange);
+                        using var clearFinal = SmartCom<Excel.Range>.Wrap(
+                            XqlCommon.IntersectSafe(wsW.Value, clearCandidate, used.Value) ?? clearCandidate);
+
+                        try { needReprotect = wsW.Value.ProtectContents; } catch { }
+
+                        if (needReprotect)
+                        {
+                            try { wsW.Value.Unprotect(Type.Missing); } catch { /* 비번 있는 경우 실패 가능 */ }
+                        }
+
+                        try
+                        {
+                            if (clearFinal.Value != null) clearFinal.Value.ClearContents();
+                        }
+                        catch
+                        {
+                            // 마지막 안전 폴백
+                            try { if (clearFinal.Value != null) clearFinal.Value.Value2 = null; } catch { }
+                        }
+                    }
+                    finally
+                    {
+                        // 보호 복원 (헤더/ID만 잠그는 정책 적용)
+                        try
+                        {
+                            if (needReprotect)
+                            {
+                                var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);
+                                XqlSheetView.ApplyProtectionForHeaderAndIdOnly(wsW.Value, hdr.Value, sm);
+                            }
+                        }
+                        catch { }
                     }
                 }
 
