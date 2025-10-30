@@ -320,12 +320,14 @@ namespace XQLite.AddIn
                 }).ConfigureAwait(false);
 
                 // 새 시트면 헤더를 쓰지 않음(allowCreate:false, 서버 스키마 없으면 null)
-                var header = await EnsureHeaderFromServerAsync(ui.sheetName, ui.table, ui.key, allowCreate: false)
+                var hdrInfo = await EnsureHeaderFromServerAsync(ui.sheetName, ui.table, ui.key, allowCreate: false)
                                       .ConfigureAwait(false);
-                if (header != null)
+                if (hdrInfo != null)
                 {
-                    var snap = await _backend.FetchRowsSnapshot(ui.table, _cts.Token).ConfigureAwait(false);
-                    await ApplySnapshotToSheetAsync(ui.sheetName, ui.table, header, snap).ConfigureAwait(false);
+                    var (header, serverTable) = hdrInfo.Value;
+
+                    var snap = await _backend.FetchRowsSnapshot(serverTable, _cts.Token).ConfigureAwait(false);
+                    await ApplySnapshotToSheetAsync(ui.sheetName, serverTable, header, snap).ConfigureAwait(false);
 
                     // 🔧 PATCH #2: 스냅샷 직후 버전 동기화(경량 PullRows(0)) — 패치는 적용하지 않고 버전만 흡수
                     try
@@ -762,57 +764,74 @@ namespace XQLite.AddIn
         /// <summary>
         /// 서버 스키마로 헤더 보장: 서버 스키마가 없고 allowCreate=false면 UI에 아무것도 쓰지 않고 null 반환.
         /// allowCreate=true이고 생성 성공/기존 스키마가 있으면 헤더를 시트에 씀.
+        /// 성공 시 (헤더, 실제사용서버테이블명)를 반환.
         /// </summary>
-        private async Task<List<string>?> EnsureHeaderFromServerAsync(string sheetName, string table, string key, bool allowCreate)
+        private async Task<(List<string> Header, string ServerTable)?> EnsureHeaderFromServerAsync(string sheetName, string table, string key, bool allowCreate)
         {
-            var cols = await _backend.GetTableColumns(table, _cts.Token).ConfigureAwait(false);
-
-            if (cols.Count == 0 && !allowCreate)
-                return null;
-
-            if (cols.Count == 0 && allowCreate)
+            async Task<(List<string> Header, string ServerTable)?> TryOneAsync(string serverTableName)
             {
-                await _backend.TryCreateTable(table, key, _cts.Token).ConfigureAwait(false);
-                cols = await _backend.GetTableColumns(table, _cts.Token).ConfigureAwait(false);
-                if (cols.Count == 0) return null;
+                var cols = await _backend.GetTableColumns(serverTableName, _cts.Token).ConfigureAwait(false);
+
+                if (cols.Count == 0 && !allowCreate)
+                    return null;
+
+                if (cols.Count == 0 && allowCreate)
+                {
+                    await _backend.TryCreateTable(serverTableName, key, _cts.Token).ConfigureAwait(false);
+                    cols = await _backend.GetTableColumns(serverTableName, _cts.Token).ConfigureAwait(false);
+                    if (cols.Count == 0) return null;
+                }
+
+                string pk = cols.FirstOrDefault(c => c.pk)?.name ?? key;
+                var ordered = new List<string> { pk };
+                ordered.AddRange(cols.Where(c => !c.pk).Select(c => c.name));
+
+                await OnExcelThreadAsync(() =>
+                {
+                    var app = ExcelDnaUtil.Application as Excel.Application;
+                    using var wsW = SmartCom<Excel.Worksheet>.Wrap(
+                        XqlSheet.FindWorksheetByTable(app!, serverTableName, out _) ?? XqlSheet.FindWorksheet(app!, sheetName));
+                    if (wsW?.Value == null) return 0;
+
+                    var (hdrRange, names0) = XqlSheet.GetHeaderAndNames(wsW.Value);
+                    using var hdr = SmartCom<Excel.Range>.Wrap(hdrRange ?? XqlSheet.GetHeaderRange(wsW.Value));
+                    if (hdr?.Value == null) return 0;
+
+                    bool same = names0.Count == ordered.Count &&
+                                names0.Zip(ordered, (a, b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase)).All(x => x);
+                    if (same) return 0;
+
+                    for (int i = 0; i < ordered.Count; i++)
+                    {
+                        using var c = SmartCom<Excel.Range>.Acquire(
+                            () => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + i]);
+                        try { if (c?.Value != null) c.Value!.Value2 = ordered[i]; } catch { }
+                    }
+                    for (int j = ordered.Count; j < Math.Max(ordered.Count, names0.Count); j++)
+                    {
+                        using var c = SmartCom<Excel.Range>.Acquire(
+                            () => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + j]);
+                        try { if (c?.Value != null) c.Value!.Value2 = ""; } catch { }
+                    }
+                    return 0;
+                }).ConfigureAwait(false);
+
+                _sheet.EnsureColumns(sheetName, ordered);
+                return (ordered, serverTableName);
             }
 
-            string pk = cols.FirstOrDefault(c => c.pk)?.name ?? key;
-            var ordered = new List<string> { pk };
-            ordered.AddRange(cols.Where(c => !c.pk).Select(c => c.name));
+            // 1차: 지정된 table로 시도
+            var hit = await TryOneAsync(table).ConfigureAwait(false);
+            if (hit != null) return hit;
 
-            await OnExcelThreadAsync(() =>
+            // 2차: 시트 이름으로 재시도 (시트명 변경 등으로 서버 테이블명이 다를 수 있음)
+            if (!string.Equals(sheetName, table, StringComparison.OrdinalIgnoreCase))
             {
-                var app = ExcelDnaUtil.Application as Excel.Application;
-                using var wsW = SmartCom<Excel.Worksheet>.Wrap(
-                    XqlSheet.FindWorksheetByTable(app!, table, out _) ?? XqlSheet.FindWorksheet(app!, sheetName));
-                if (wsW?.Value == null) return 0;
+                hit = await TryOneAsync(sheetName).ConfigureAwait(false);
+                if (hit != null) return hit;
+            }
 
-                var (hdrRange, names0) = XqlSheet.GetHeaderAndNames(wsW.Value);
-                using var hdr = SmartCom<Excel.Range>.Wrap(hdrRange ?? XqlSheet.GetHeaderRange(wsW.Value));
-                if (hdr?.Value == null) return 0;
-
-                bool same = names0.Count == ordered.Count &&
-                            names0.Zip(ordered, (a, b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase)).All(x => x);
-                if (same) return 0;
-
-                for (int i = 0; i < ordered.Count; i++)
-                {
-                    using var c = SmartCom<Excel.Range>.Acquire(
-                        () => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + i]);
-                    try { if (c?.Value != null) c.Value!.Value2 = ordered[i]; } catch { }
-                }
-                for (int j = ordered.Count; j < Math.Max(ordered.Count, names0.Count); j++)
-                {
-                    using var c = SmartCom<Excel.Range>.Acquire(
-                        () => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + j]);
-                    try { if (c?.Value != null) c.Value!.Value2 = ""; } catch { }
-                }
-                return 0;
-            }).ConfigureAwait(false);
-
-            _sheet.EnsureColumns(sheetName, ordered);
-            return ordered;
+            return null;
         }
 
         /// <summary>스냅샷을 시트에 기록(헤더는 이미 확정되었다고 가정)</summary>
@@ -857,12 +876,12 @@ namespace XQLite.AddIn
                                     () => (Excel.Range)wsW.Value.Cells[wsW.Value.Rows.Count, absCol]);
                                 if (lastCell?.Value == null) continue;
 
-                                using var hit = SmartCom<Excel.Range>.Acquire(
+                                using var hit2 = SmartCom<Excel.Range>.Acquire(
                                     () => (Excel.Range)lastCell.Value.End[Excel.XlDirection.xlUp]);
-                                if (hit?.Value == null) continue;
+                                if (hit2?.Value == null) continue;
 
-                                if (hit.Value.Row >= firstDataRow && hit.Value.Row > lastData)
-                                    lastData = hit.Value.Row;
+                                if (hit2.Value.Row >= firstDataRow && hit2.Value.Row > lastData)
+                                    lastData = hit2.Value.Row;
                             }
                             catch { /* per col skip */ }
                         }
