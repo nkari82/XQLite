@@ -1260,27 +1260,214 @@ namespace XQLite.AddIn
             return created;
         }
 
-        private static void ApplyHeaderOutlineBorder(Excel.Range header)
+        /// <summary>
+        /// ❗헤더 외곽선 적용: 보호 시트에서도 안전하게 동작하도록 Unprotect → BorderAround → 재보호
+        /// </summary>
+        // 교체본
+        // 교체본: BorderAround() 사용 금지, Area × Edge 방식만 사용
+        // 안정판: Range 엣지 실패 시 Cell-by-Cell 폴백 포함
+        // 테이블 스타일/보호/Areas/순서 민감까지 전부 우회하는 안전 보더 그리기
+        private static void ApplyHeaderOutlineBorder(Excel.Worksheet ws, Excel.Range header)
         {
-            using var bs = SmartCom<Borders>.Wrap(header.Borders);
-            if (bs.Value == null) return;
+            if (ws == null || header == null) return;
 
-            var idxs = new[]
+            // Excel이 테이블 스타일로 보더를 관리하고 있으면 사용자 지정 보더가 막힌다.
+            // → 테이블 스타일 잠시 해제(백업/복구) 후 적용
+            (Excel.ListObject? lo, string? styleBak, bool styleChanged) = (null, null, false);
+            try
             {
-                Excel.XlBordersIndex.xlEdgeLeft,
-                Excel.XlBordersIndex.xlEdgeTop,
-                Excel.XlBordersIndex.xlEdgeRight,
-                Excel.XlBordersIndex.xlEdgeBottom
-            };
-            foreach (var idx in idxs)
+                lo = XqlSheet.FindListObjectContaining(ws, header);
+                if (lo?.HeaderRowRange != null)
+                {
+                    try
+                    {
+                        styleBak = lo.TableStyle as string ?? "";
+                        // 빈 문자열이면 수동 서식이 통과됨
+                        if (!string.IsNullOrEmpty(styleBak))
+                        {
+                            lo.TableStyle = "";
+                            lo.ShowTableStyleFirstColumn = false;
+                            lo.ShowTableStyleLastColumn = false;
+                            lo.ShowTableStyleRowStripes = false;
+                            lo.ShowTableStyleColumnStripes = false;
+                            styleChanged = true;
+                        }
+                    }
+                    catch { /* 무음 */ }
+                }
+            }
+            catch { /* 무음 */ }
+
+            // 보호 중이면 임시 Unprotect (빈 비밀번호 우선, 실패해도 계속 진행)
+            bool reprotect = false;
+            try
             {
-                var b = bs.Value[idx];
+                if (ws.ProtectContents)
+                {
+                    bool canFormat = false;
+                    try
+                    {
+                        var p = ws.Protection;
+                        canFormat = (p?.AllowFormattingCells == true) || (p?.AllowFormattingColumns == true);
+                    }
+                    catch { /* ignore */ }
+
+                    if (!canFormat)
+                    {
+                        try { ws.Unprotect(""); reprotect = true; } catch { /* 실패해도 아래 폴백들이 처리 */ }
+                    }
+                }
+            }
+            catch { /* ignore */ }
+
+            // Excel이 클립보드 모드면 실패하는 경우가 있어 초기화
+            try { ws.Application.CutCopyMode = 0; } catch { }
+
+            bool ok = TrySetEdgesOnRange(header);
+            if (!ok) ok = TrySetEdgesPerCell(header);   // 셀 단위 폴백
+
+            // 원복들
+            if (reprotect)
+            {
+                try { EnsureSheetProtectedUiOnly(ws); } catch { /* ignore */ }
+            }
+            if (styleChanged && lo != null)
+            {
                 try
                 {
-                    b.LineStyle = Excel.XlLineStyle.xlContinuous;
-                    b.Weight = Excel.XlBorderWeight.xlThin;
+                    lo.TableStyle = styleBak ?? "";
+                    lo.ShowTableStyleFirstColumn = false;
+                    lo.ShowTableStyleLastColumn = false;
+                    lo.ShowTableStyleRowStripes = false;
+                    lo.ShowTableStyleColumnStripes = false;
                 }
-                catch { }
+                catch { /* ignore */ }
+            }
+
+            // ────────── helpers
+            static bool TrySetEdgesOnRange(Excel.Range rng)
+            {
+                try { if ((long)rng.CountLarge == 0) return true; } catch { /* continue */ }
+
+                // 다영역이면 각 영역별로 윤곽만 적용
+                try
+                {
+                    var areas = rng.Areas;
+                    if (areas != null && areas.Count > 1)
+                    {
+                        foreach (Excel.Range a in areas)
+                        {
+                            try { if (!TrySetEdgesSingle(a)) return false; }
+                            finally { ReleaseCom(a); }
+                        }
+                        return true;
+                    }
+                }
+                catch { /* ignore → 단일로 진행 */ }
+
+                return TrySetEdgesSingle(rng);
+
+                static bool TrySetEdgesSingle(Excel.Range r)
+                {
+                    try
+                    {
+                        var bs = r.Borders;
+                        // 외곽 4변만
+                        var idxs = new[]
+                        {
+                    Excel.XlBordersIndex.xlEdgeLeft,
+                    Excel.XlBordersIndex.xlEdgeTop,
+                    Excel.XlBordersIndex.xlEdgeRight,
+                    Excel.XlBordersIndex.xlEdgeBottom
+                };
+
+                        foreach (var idx in idxs)
+                        {
+                            try
+                            {
+                                var b = bs[idx];
+                                if (!TrySetBorderProps(b)) return false;
+                            }
+                            catch { return false; }
+                        }
+                        return true;
+                    }
+                    catch { return false; }
+                }
+
+                static bool TrySetBorderProps(Excel.Border b)
+                {
+                    // 순서 민감/환경 민감 → 여러 패턴으로 재시도
+                    if (TryOnce(b, firstWeight: false)) return true;
+                    if (TryOnce(b, firstWeight: true)) return true;
+
+                    // 마지막 강제 초기화 후 재시도
+                    try { b.LineStyle = Excel.XlLineStyle.xlLineStyleNone; } catch { }
+                    if (TryOnce(b, firstWeight: false)) return true;
+
+                    return false;
+
+                    static bool TryOnce(Excel.Border xb, bool firstWeight)
+                    {
+                        try
+                        {
+                            if (firstWeight)
+                            {
+                                xb.Weight = Excel.XlBorderWeight.xlThin;
+                                xb.LineStyle = Excel.XlLineStyle.xlContinuous;
+                            }
+                            else
+                            {
+                                xb.LineStyle = Excel.XlLineStyle.xlContinuous;
+                                xb.Weight = Excel.XlBorderWeight.xlThin;
+                            }
+                            try { xb.ColorIndex = Excel.XlColorIndex.xlColorIndexAutomatic; } catch { }
+                            return true;
+                        }
+                        catch { return false; }
+                    }
+                }
+            }
+
+            static bool TrySetEdgesPerCell(Excel.Range headerRow)
+            {
+                int cols = 1;
+                try { cols = headerRow.Columns.Count; } catch { cols = 1; }
+
+                for (int i = 1; i <= cols; i++)
+                {
+                    Excel.Range? c = null;
+                    try { c = (Excel.Range)headerRow.Cells[1, i]; } catch { continue; }
+                    if (c == null) continue;
+
+                    if (!SafeEdge(c, Excel.XlBordersIndex.xlEdgeTop)) return false;
+                    if (!SafeEdge(c, Excel.XlBordersIndex.xlEdgeBottom)) return false;
+                    if (i == 1 && !SafeEdge(c, Excel.XlBordersIndex.xlEdgeLeft)) return false;
+                    if (i == cols && !SafeEdge(c, Excel.XlBordersIndex.xlEdgeRight)) return false;
+                }
+                return true;
+
+                static bool SafeEdge(Excel.Range c, Excel.XlBordersIndex idx)
+                {
+                    try
+                    {
+                        var b = c.Borders[idx];
+                        // 두 패턴 재시도
+                        try
+                        {
+                            b.LineStyle = Excel.XlLineStyle.xlContinuous;
+                            b.Weight = Excel.XlBorderWeight.xlThin;
+                        }
+                        catch
+                        {
+                            try { b.Weight = Excel.XlBorderWeight.xlThin; b.LineStyle = Excel.XlLineStyle.xlContinuous; }
+                            catch { return false; }
+                        }
+                        try { b.ColorIndex = Excel.XlColorIndex.xlColorIndexAutomatic; } catch { }
+                        return true;
+                    }
+                    catch { return false; }
+                }
             }
         }
 
@@ -1288,6 +1475,17 @@ namespace XQLite.AddIn
         {
             using var hdrW = SmartCom<Range>.Wrap(header ?? XqlSheet.GetHeaderRange(ws));
             if (hdrW.Value == null) return;
+
+            bool needReprotect = false;
+            try
+            {
+                if (ws.ProtectContents)
+                {
+                    ws.Unprotect(Type.Missing);
+                    needReprotect = true;
+                }
+            }
+            catch { }
 
             foreach (Excel.Range cell in hdrW.Value.Cells)
             {
@@ -1336,6 +1534,11 @@ namespace XQLite.AddIn
             catch { }
 
             if (removeMarker) XqlSheet.ClearHeaderMarker(ws);
+
+            if (needReprotect)
+            {
+                try { EnsureSheetProtectedUiOnly(ws); } catch { }
+            }
         }
 
         private static Excel.Range ColBelowToEnd(Excel.Worksheet ws, Excel.Range h)
@@ -1505,7 +1708,7 @@ namespace XQLite.AddIn
 
             var tips = BuildHeaderTooltips(sm, header);
             SetHeaderTooltips(header, tips);
-            ApplyHeaderOutlineBorder(header);
+            ApplyHeaderOutlineBorder(ws, header);   // ← 시그니처 변경 (ws도 전달)
 
             if (withValidation)
                 ApplyDataValidationForHeader(ws, header, sm);
@@ -1527,34 +1730,51 @@ namespace XQLite.AddIn
 
             try
             {
+                // ★ 편집/클립보드 상태 초기화
+                try { ws?.Application.CutCopyMode = 0; } catch { }
+
+                // ★ Unprotect는 ""로 (Missing은 실패하는 경우 있음)
                 if (ws != null && ws.ProtectContents)
                 {
-                    ws.Unprotect(Type.Missing);
-                    reProtect = true;
+                    try { ws.Unprotect(""); reProtect = true; } catch { /* ignore */ }
                 }
             }
             catch { /* ignore */ }
 
+            // 단일/다영역 공통 처리
             void One(Excel.Range r)
             {
                 if (r == null) return;
                 try { if (r.MergeCells is bool m && m) return; } catch { }
+
+                // ★ 잔존 검증 삭제
                 try { r.Validation?.Delete(); } catch { }
-                try
+
+                // 큰 범위를 블록으로 잘라서 Validation.Add 수행
+                ApplyValidationChunked(r, v =>
                 {
-                    var v = r.Validation;
-                    v!.Add(Excel.XlDVType.xlValidateCustom, Excel.XlDVAlertStyle.xlValidAlertStop, Type.Missing, "=1=0", Type.Missing);
-                    v.ErrorTitle = "편집 차단";
-                    v.ErrorMessage = "ID 열은 서버가 관리합니다.";
-                    v.ShowError = true;
-                    v.IgnoreBlank = true;
-                    try { r.Locked = true; } catch { }
-                }
-                catch
-                {
-                    try { r.Validation?.Delete(); } catch { }
-                    try { r.Locked = true; } catch { }
-                }
+                    try
+                    {
+                        v.Add(
+                            Excel.XlDVType.xlValidateCustom,
+                            Excel.XlDVAlertStyle.xlValidAlertStop,
+                            Type.Missing,
+                            "=1=0",    // 로케일 독립
+                            Type.Missing);
+                        v.ErrorTitle = "편집 차단";
+                        v.ErrorMessage = "ID 열은 서버가 관리합니다.";
+                        v.ShowError = true;
+                        v.IgnoreBlank = true;
+                    }
+                    catch
+                    {
+                        // 실패 시 최소한 잠금은 건다
+                        try { r.Locked = true; } catch { }
+                        try { r.Validation?.Delete(); } catch { }
+                    }
+                });
+
+                try { r.Locked = true; } catch { }
             }
 
             try
@@ -1566,11 +1786,12 @@ namespace XQLite.AddIn
             }
             finally
             {
+                // 보호 원복
                 if (reProtect && ws != null)
                 {
                     try
                     {
-                        using var headerW = SmartCom<Excel.Range>.Wrap(GetHeaderOrFallback(ws));
+                        using var headerW = XqlCommon.SmartCom<Excel.Range>.Wrap(GetHeaderOrFallback(ws));
                         var sm = XqlAddIn.Sheet?.GetOrCreateSheet(ws.Name);
                         if (headerW.Value != null && sm != null)
                             ApplyProtectionForHeaderAndIdOnly(ws, headerW.Value, sm);
@@ -1578,6 +1799,43 @@ namespace XQLite.AddIn
                             EnsureSheetProtectedUiOnly(ws);
                     }
                     catch { /* ignore */ }
+                }
+            }
+
+            // ★ 범위를 블록으로 잘라 Validation.Add/속성 설정을 수행하는 헬퍼
+            static void ApplyValidationChunked(Excel.Range whole, Action<Excel.Validation> apply)
+            {
+                const int BLOCK_ROWS = 8192; // 안전 블록 크기
+                int rows = 1, cols = 1, top = 1, left = 1;
+                try { rows = whole.Rows.Count; } catch { }
+                try { cols = whole.Columns.Count; } catch { }
+                try { top = whole.Row; } catch { }
+                try { left = whole.Column; } catch { }
+
+                var ws = whole.Worksheet as Excel.Worksheet;
+                if (ws == null || rows <= 0 || cols <= 0) return;
+
+                for (int r0 = 0; r0 < rows; r0 += BLOCK_ROWS)
+                {
+                    int r1 = Math.Min(rows - 1, r0 + BLOCK_ROWS - 1);
+                    Excel.Range? block = null;
+                    try
+                    {
+                        var tl = (Excel.Range)ws.Cells[top + r0, left];
+                        var br = (Excel.Range)ws.Cells[top + r1, left + cols - 1];
+                        block = ws.Range[tl, br];
+
+                        // 이전 검증 흔적 제거 (블록 단위로도 한 번 더)
+                        try { block.Validation?.Delete(); } catch { }
+
+                        var v = block.Validation;
+                        if (v != null) apply(v);
+                    }
+                    catch
+                    {
+                        // 블록 실패는 무음 (다음 블록 진행)
+                    }
+                    finally { XqlCommon.ReleaseCom(block); }
                 }
             }
         }

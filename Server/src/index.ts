@@ -80,8 +80,6 @@ function sqlType(t?: string | null) {
 }
 
 // ────────────────────────────────────────────────────────────
-// types/cache
-// ────────────────────────────────────────────────────────────
 type DBBundle = {
   project: string;
   db: Database.Database; // main connection (admin ATTACH)
@@ -90,6 +88,7 @@ type DBBundle = {
     getMetaVersion: Database.Statement;
     setMetaVersion: Database.Statement;
     selectMaxVersion: Database.Statement;
+    selectMaxByTable: Database.Statement;  // ← per-table max
 
     insertEvent: Database.Statement;
     selectEventsSince: Database.Statement;
@@ -119,13 +118,9 @@ type DBBundle = {
 
 const dbCache = new Map<string, DBBundle>();
 
-// admin 전용 표준 테이블(절대 main 금지)
 const FORBIDDEN_IN_MAIN = new Set<string>(['_meta', '_events', '_presence', '_locks', '_audit_log', '_row_state']);
 
 // ────────────────────────────────────────────────────────────
-// schema hygiene & migration
-// ────────────────────────────────────────────────────────────
-/** admin attach 후 호출: main에 남은 '_' 테이블들을 admin으로 이관 */
 function migrateUnderscoreTablesToAdmin(db: Database.Database) {
   const tables = db.prepare(`SELECT name, sql FROM main.sqlite_master WHERE type='table'`).all() as Array<{ name: string; sql: string | null }>;
   const idxs = db.prepare(`SELECT name, tbl_name, sql FROM main.sqlite_master WHERE type='index' AND sql IS NOT NULL`).all() as Array<{ name: string; tbl_name: string; sql: string }>;
@@ -141,17 +136,14 @@ function migrateUnderscoreTablesToAdmin(db: Database.Database) {
       const name = t.name;
       const createSQL = (t.sql ?? '').trim();
       if (!createSQL) {
-        // 스키마가 없으면 컬럼 프로빙 후 AS SELECT로 생성
         const cols = (db.prepare(`PRAGMA main.table_info(${escapeIdent(name)})`).all() as any[]).map(c => escapeIdent(c.name)).join(',');
         db.exec(`CREATE TABLE IF NOT EXISTS admin.${escapeIdent(name)} AS SELECT ${cols || '*'} FROM main.${escapeIdent(name)} WHERE 0`);
       } else {
-        // CREATE TABLE ... → CREATE TABLE admin."name" ...
         const ddl = createSQL.replace(/^\s*CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?((["`\[]?).+?\3)/i,
           (_m, ifexists) => `CREATE TABLE ${ifexists ?? ''}admin.${escapeIdent(name)}`);
         db.exec(ddl);
       }
 
-      // 컬럼 교집합으로 데이터 복사
       const mainCols = (db.prepare(`PRAGMA main.table_info(${escapeIdent(name)})`).all() as Array<{ name: string }>).map(c => c.name);
       const adminCols = (db.prepare(`PRAGMA admin.table_info(${escapeIdent(name)})`).all() as Array<{ name: string }>).map(c => c.name);
       const common = mainCols.filter(c => adminCols.includes(c));
@@ -160,23 +152,20 @@ function migrateUnderscoreTablesToAdmin(db: Database.Database) {
         db.exec(`INSERT INTO admin.${escapeIdent(name)}(${colsList}) SELECT ${colsList} FROM main.${escapeIdent(name)}`);
       }
 
-      // 인덱스 재생성(있다면)
       const idxOfTable = idxs.filter(ix => ix.tbl_name === name);
       for (const ix of idxOfTable) {
         const idxDDL = ix.sql
           .replace(/^\s*CREATE\s+INDEX\s+(IF\s+NOT\s+EXISTS\s+)?/i, m => `${m}admin.`)
           .replace(new RegExp(`ON\\s+(${escapeRegex(name)}|${escapeRegex('"' + name + '"')})`, 'i'),
             _m => `ON admin.${escapeIdent(name)}`);
-        try { db.exec(idxDDL); } catch { /* ignore conflicting names across schemas */ }
+        try { db.exec(idxDDL); } catch { }
       }
 
-      // 트리거는 경고만
       const trgOfTable = trgs.filter(tr => tr.tbl_name === name);
       if (trgOfTable.length > 0) {
         console.warn(`[WARN] Triggers on ${name} detected; migration skipped. Please recreate them on admin manually.`);
       }
 
-      // 원본 삭제
       db.exec(`DROP TABLE main.${escapeIdent(name)}`);
       console.log(`[MIGRATE] Moved table ${name} → admin.${name}`);
     }
@@ -188,41 +177,31 @@ function escapeRegex(s: string) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** 메인 스키마에 admin 전용 테이블이 남아 있으면 차단 */
-// assertDataSchemaIsPure 강화
 function assertDataSchemaIsPure(db: Database.Database) {
   const rows = db.prepare(`SELECT name FROM main.sqlite_master WHERE type='table'`).all() as Array<{ name: string }>;
   const names = new Set(rows.map(r => r.name));
 
-  // 1) admin 전용 표준 테이블이 main에 있으면 즉시 차단
   const forbidden = ['_meta', '_events', '_presence', '_locks', '_audit_log', '_row_state'];
   const foundStd = forbidden.filter(n => names.has(n));
   if (foundStd.length) throw new Error(`Admin tables must NOT exist in main: ${foundStd.join(', ')}`);
 
-  // 2) 어떤 이름이든 '_' 로 시작하면 main에 두지 않음(모두 admin 전용 취급)
   const stray = [...names].filter(n => n.startsWith('_'));
   if (stray.length) throw new Error(`Underscore-prefixed tables are not allowed in main: ${stray.join(', ')}`);
 }
 
-
-// ────────────────────────────────────────────────────────────
-// open bundle (with migration)
 // ────────────────────────────────────────────────────────────
 function openBundle(projectRaw?: string | null): DBBundle {
   const project = normalizeProject(projectRaw);
   const cached = dbCache.get(project);
   if (cached) return cached;
 
-  // open main (data)
   const db = new Database(dataPath(project), READONLY ? { readonly: true } : {});
   applyPragmasTo(db);
 
-  // ATTACH admin
   const ap = adminPath(project).replace(/"/g, '""');
   db.exec(`ATTACH DATABASE "${ap}" AS admin;`);
   applyPragmasTo(db, 'admin');
 
-  // admin schema ensure
   db.exec(`
     CREATE TABLE IF NOT EXISTS admin._meta (key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS admin._events (
@@ -272,16 +251,13 @@ function openBundle(projectRaw?: string | null): DBBundle {
     CREATE INDEX IF NOT EXISTS admin._audit_rowver     ON _audit_log(row_version);
   `);
 
-  // migrate '_' tables (user-owned) from main → admin
   if (!READONLY) {
     try { migrateUnderscoreTablesToAdmin(db); }
     catch (e) { console.warn('[WARN] migration failed:', (e as any)?.message ?? e); }
   }
 
-  // main is pure
   assertDataSchemaIsPure(db);
 
-  // _meta init
   const getMetaVersion = db.prepare(`SELECT value FROM admin._meta WHERE key='max_row_version'`);
   const setMetaVersion = db.prepare(`
     INSERT INTO admin._meta(key, value) VALUES('max_row_version', @v)
@@ -289,11 +265,15 @@ function openBundle(projectRaw?: string | null): DBBundle {
   `);
   if (!getMetaVersion.get()) setMetaVersion.run({ v: '0' });
 
-  // prepared helpers
   const stmts = {
     getMetaVersion,
     setMetaVersion,
     selectMaxVersion: db.prepare(`SELECT CAST(value AS INTEGER) AS v FROM admin._meta WHERE key='max_row_version'`),
+    selectMaxByTable: db.prepare(`
+      SELECT table_name as t, MAX(row_version) AS v
+      FROM admin._row_state
+      GROUP BY table_name
+    `),
 
     insertEvent: db.prepare(`
       INSERT INTO admin._events(row_version, ts, table_name, row_key, deleted, cells)
@@ -359,7 +339,6 @@ function openBundle(projectRaw?: string | null): DBBundle {
       WHERE table_name=@table AND row_key IN (${Array(count).fill('?').join(',')})
     `),
 
-    // data helpers
     selectPk: (table: string) => {
       const rows = db.prepare(`PRAGMA table_info(${escapeIdent(table)})`).all() as Array<{ name: string; pk: number }>;
       return rows.find(c => (c.pk | 0) > 0)?.name ?? 'id';
@@ -391,8 +370,14 @@ function nextRowVersion(bundle: DBBundle): number {
   return next;
 }
 
-// ────────────────────────────────────────────────────────────
-// 온디맨드 컬럼/테이블 (main = 순수 데이터)
+// per-table max map
+function computeMaxByTable(bundle: DBBundle): Record<string, number> {
+  const rows = bundle.stmts.selectMaxByTable.all() as Array<{ t: string; v: number }>;
+  const m: Record<string, number> = {};
+  for (const r of rows) if (r?.t) m[r.t] = (r?.v ?? 0) | 0;
+  return m;
+}
+
 // ────────────────────────────────────────────────────────────
 const RESERVED_MAIN = new Set(['id']); // id는 서버가 관리
 
@@ -422,7 +407,7 @@ function ensureTable(bundle: DBBundle, table: string, key: string) {
 }
 
 // ────────────────────────────────────────────────────────────
-// GraphQL Schema  (⚠ 클라이언트(XqlGqlBackend)와 정합 맞춤)
+// GraphQL Schema
 // ────────────────────────────────────────────────────────────
 const typeDefs = /* GraphQL */ `
   scalar JSON
@@ -438,6 +423,7 @@ const typeDefs = /* GraphQL */ `
 
   type RowsResult {
     max_row_version: Int!
+    max_by_table: JSON        # ← per-table { [table]: Int }
     patches: [Patch!]!
   }
 
@@ -460,6 +446,7 @@ const typeDefs = /* GraphQL */ `
 
   type UpsertResult {
     max_row_version: Int!
+    max_by_table: JSON        # ← per-table
     errors: [String!]
     conflicts: [Conflict!]
     assigned: [AssignedId!]
@@ -562,7 +549,7 @@ const typeDefs = /* GraphQL */ `
 // PubSub
 // ────────────────────────────────────────────────────────────
 type PatchT = { table: string; row_key: string; row_version: number; updated_at: number; deleted: number; cells: Record<string, unknown> };
-type RowsResultT = { max_row_version: number; patches: PatchT[] };
+type RowsResultT = { max_row_version: number; max_by_table: Record<string, number>; patches: PatchT[] };
 
 const pubsub = createPubSub<{ 'rows-events': [RowsResultT] }>();
 
@@ -580,7 +567,8 @@ async function publishEvents(bundle: DBBundle, since: number) {
   }));
   const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
   const maxRow = (mv?.v ?? 0) | 0;
-  await pubsub.publish('rows-events', { max_row_version: maxRow, patches });
+  const maxByTable = computeMaxByTable(bundle);
+  await pubsub.publish('rows-events', { max_row_version: maxRow, max_by_table: maxByTable, patches });
 }
 
 // ────────────────────────────────────────────────────────────
@@ -606,13 +594,14 @@ const resolvers = {
         }));
       const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
       const max = (mv?.v ?? 0) | 0;
-      return { max_row_version: max, patches };
+      const maxByTable = computeMaxByTable(bundle);
+      return { max_row_version: max, max_by_table: maxByTable, patches };
     },
 
     rowsSnapshot: (_: unknown, args: { table: string; include_deleted?: boolean; project?: string }, ctx: any) => {
       const bundle = bundleFrom(ctx, args.project);
       const info = bundle.stmts.tableInfo(args.table);
-      if (info.length === 0) return [];
+      if (info.length == 0) return [];
       const pk = info.find(c => (c.pk | 0) > 0)?.name ?? 'id';
       const whereDel = args.include_deleted ? '' : `AND rs.deleted=0`;
       const sql = `
@@ -768,7 +757,6 @@ const resolvers = {
       const targets = (args.names ?? []).filter(n => n && n !== pk && !RESERVED_MAIN.has(n));
       if (!targets.length) return { ok: true };
 
-      // 최신 SQLite에서 직접 DROP COLUMN 시도
       let allOk = true;
       for (const n of targets) {
         try {
@@ -780,7 +768,6 @@ const resolvers = {
       }
       if (allOk) return { ok: true };
 
-      // 폴백: 재구성
       const cols = bundle.stmts.tableInfo(args.table);
       const kept = cols.filter(c => !targets.includes(c.name));
       const def = kept.map(c => {
@@ -802,14 +789,13 @@ const resolvers = {
       return { ok: true };
     },
 
-    // ✅ rename 보호: target 이름이 이미 존재하거나 id/PK/예약어로의 rename은 skip
     renameColumns: (_: unknown, args: { table: string; renames: Array<{ from: string; to: string }>; project?: string }, ctx: any) => {
       if (READONLY) return { ok: true };
       const bundle = bundleFrom(ctx, args.project);
       const info = bundle.stmts.tableInfo(args.table);
       if (info.length === 0) return { ok: true };
 
-      const reserved = new Set(['row_version', 'updated_at', 'deleted']); // defensive
+      const reserved = new Set(['row_version', 'updated_at', 'deleted']);
       const pk = info.find(c => (c.pk | 0) > 0)?.name;
       const exists = new Set(info.map(c => c.name));
 
@@ -884,15 +870,14 @@ const resolvers = {
       return { ok: true };
     },
 
-    // === upsertCells: 임시 row_key인데 실질 편집이 없으면 id만 선발급 + 감사/이벤트/row_state ===
+    // === upsertCells ===
     upsertCells: (_: unknown, args: { cells: Array<{ table: string; row_key: string; column: string; value?: string | null }>; project?: string }, ctx: any) => {
       const bundle = bundleFrom(ctx, args.project);
       if (READONLY) {
         const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
-        return { max_row_version: (mv?.v ?? 0) | 0, errors: ['READONLY'], conflicts: [], assigned: [] };
+        return { max_row_version: (mv?.v ?? 0) | 0, max_by_table: computeMaxByTable(bundle), errors: ['READONLY'], conflicts: [], assigned: [] };
       }
 
-      // 스키마 보장
       const perTable = new Map<string, Set<string>>();
       for (const e of args.cells) {
         ensureTable(bundle, e.table, 'id');
@@ -911,7 +896,7 @@ const resolvers = {
         const s = String(k).trim();
         if (s === '') return true;
         if (s === '0') return true;
-        if (/^-\d+$/.test(s)) return true; // 음수 임시키
+        if (/^-\d+$/.test(s)) return true;
         return false;
       }
 
@@ -927,7 +912,6 @@ const resolvers = {
       const errors: string[] = [];
       const assigned: Array<{ table: string; temp_row_key: string | null; new_id: string }> = [];
 
-      // 트랜잭션
       const tx = bundle.db.transaction(() => {
         for (const [, g] of groups) {
           const info = bundle.stmts.tableInfo(g.table);
@@ -949,13 +933,11 @@ const resolvers = {
           const ts = nowMs();
 
           if (g.row_key == null) {
-            // 신규: (A) 편집 없음 → id만 선발급, (B) 편집 있음 → id 발급 후 UPDATE
             if (!(pk === 'id' && (pkType === '' || pkType === 'INTEGER'))) {
               errors.push(`table ${g.table} has non-integer primary key; cannot auto-assign`);
               continue;
             }
 
-            // 공통: id 발급
             const infoIns = bundle.db.prepare(`INSERT INTO ${escapeIdent(g.table)} DEFAULT VALUES`).run();
             const newId = Number(infoIns.lastInsertRowid);
 
@@ -965,7 +947,6 @@ const resolvers = {
               bundle.db.prepare(`UPDATE ${escapeIdent(g.table)} SET ${sets} WHERE id=@id`).run(param);
             }
 
-            // 감사/이벤트/row_state 기록(편집이 없으면 cells='{}')
             bundle.stmts.auditInsert.run({
               ts, user: 'excel', table_name: g.table, row_key: String(newId),
               column: hasRealEdit ? '(new)' : '(alloc)', old_value: null, new_value: null, row_version: rv,
@@ -981,11 +962,9 @@ const resolvers = {
             assigned.push({ table: g.table, temp_row_key: g.tempKey ?? null, new_id: String(newId) });
 
             if (!hasRealEdit) {
-              // 편집이 전혀 없으면 여기서 끝
               continue;
             }
           } else {
-            // 기존 키
             const before = bundle.stmts.selectRowByPk(g.table, pk, g.row_key) ?? null;
 
             if (before) {
@@ -1024,27 +1003,27 @@ const resolvers = {
 
       const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
       const maxRow = (mv?.v ?? 0) | 0;
+      const maxByTable = computeMaxByTable(bundle);
       publishEvents(bundle, Math.max(0, maxRow - BROADCAST_BACKSCAN)).catch(() => { });
-      return { max_row_version: maxRow, errors: errors.length ? errors : null, conflicts: [], assigned };
+      return { max_row_version: maxRow, max_by_table: maxByTable, errors: errors.length ? errors : null, conflicts: [], assigned };
     },
 
-    // === upsertRows: PK 미지정 행 허용 → 서버가 id 발급 + 감사/이벤트/row_state + assigned ===
+    // === upsertRows ===
     upsertRows: (_: unknown, args: { table: string; rows: Array<Record<string, any>>; project?: string }, ctx: any) => {
       const bundle = bundleFrom(ctx, args.project);
       if (READONLY) {
         const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
-        return { max_row_version: (mv?.v ?? 0) | 0, errors: ['READONLY'], conflicts: [], assigned: [] };
+        return { max_row_version: (mv?.v ?? 0) | 0, max_by_table: computeMaxByTable(bundle), errors: ['READONLY'], conflicts: [], assigned: [] };
       }
 
       ensureTable(bundle, args.table, 'id');
 
-      // 컬럼 보강(모든 행 스캔)
       const keys = new Set<string>();
       for (const r of args.rows) for (const k of Object.keys(r)) if (k) keys.add(k);
       const info0 = bundle.stmts.tableInfo(args.table);
       const pk = info0.find(c => (c.pk | 0) > 0)?.name ?? 'id';
       keys.delete(pk);
-      keys.delete('__row'); // 로컬 표식
+      keys.delete('__row');
       ensureColumns(bundle, args.table, Array.from(keys));
 
       const errors: string[] = [];
@@ -1071,7 +1050,6 @@ const resolvers = {
           const ts = nowMs();
 
           if (!hasPk) {
-            // 새 행: PK=id INTEGER 인 경우만 자동 발급 (값이 없어도 허용)
             if (!(pk === 'id' && (pkType === '' || pkType === 'INTEGER'))) {
               errors.push(`upsertRows: table ${args.table} has non-integer PK; cannot auto-assign for rows without PK`);
               continue;
@@ -1138,8 +1116,9 @@ const resolvers = {
 
       const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
       const maxRow = (mv?.v ?? 0) | 0;
+      const maxByTable = computeMaxByTable(bundle);
       publishEvents(bundle, Math.max(0, maxRow - BROADCAST_BACKSCAN)).catch(() => { });
-      return { max_row_version: maxRow, errors: errors.length ? errors : null, conflicts: [], assigned };
+      return { max_row_version: maxRow, max_by_table: maxByTable, errors: errors.length ? errors : null, conflicts: [], assigned };
     },
 
     rebuildRowState: (_: unknown, args: { table?: string; project?: string }, ctx: any) => {
@@ -1239,20 +1218,16 @@ function rebuildTableWithAlters(
   const db = bundle.db;
   const q = (sql: string) => db.prepare(sql);
 
-  // ── 원본 테이블 DDL
   const readMaster = q(`SELECT sql FROM sqlite_master WHERE type='table' AND name=@t`).get({ t: table }) as { sql?: string } | undefined;
   const tblSql = (readMaster?.sql || '').trim();
 
-  // 특성 추출
   const hasAutoInc = /\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b/i.test(tblSql);
   const withoutRowid = /\bWITHOUT\s+ROWID\b/i.test(tblSql);
 
-  // 테이블 레벨 제약 추출(간단 파서)
   const tableLevelConstraints = (() => {
     const m = tblSql.match(/\(([\s\S]+)\)\s*(?:WITHOUT\s+ROWID)?\s*;?$/i);
     if (!m) return '';
     const body = m[1];
-    // 쉼표 분해(따옴표/괄호 고려)
     const parts = body.split(/,(?=(?:[^()"']|"[^"]*"|'[^']*')*$)/g).map(s => s.trim());
     const constraints = parts.filter(p =>
       /^(CONSTRAINT\b|CHECK\s*\(|UNIQUE\s*\(|FOREIGN\s+KEY\s*\()/i.test(p)
@@ -1260,7 +1235,6 @@ function rebuildTableWithAlters(
     return constraints.length ? ', ' + constraints.join(', ') : '';
   })();
 
-  // 사용자 생성 인덱스(origin='c')만 재생성
   const indexes = (q(`PRAGMA index_list(${escapeIdent(table)})`).all() as Array<{ name: string; unique: number; origin: string; partial: number }>)
     .filter(ix => ix.origin === 'c')
     .map(ix => {
@@ -1275,11 +1249,9 @@ function rebuildTableWithAlters(
       };
     });
 
-  // 트리거 원문 보관
   const triggers = q(`SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name=@t AND sql IS NOT NULL`)
     .all({ t: table }) as Array<{ name: string; sql: string }>;
 
-  // FK → 테이블 레벨 DDL로 재구성(복합키 포함)
   const fkRows = q(`PRAGMA foreign_key_list(${escapeIdent(table)})`).all() as Array<{
     id: number; seq: number; table: string; from: string; to: string; on_update: string; on_delete: string; match: string;
   }>;
@@ -1299,13 +1271,11 @@ function rebuildTableWithAlters(
   });
   const fkConstraintDDL = fkTableLevel.length ? ', ' + fkTableLevel.join(', ') : '';
 
-  // 컬럼 메타(table_xinfo가 있으면 우선)
   const xinfo = q(`PRAGMA table_xinfo(${escapeIdent(table)})`).all() as Array<{
     cid: number; name: string; type: string | null; notnull: number; dflt_value: any; pk: number; hidden: number;
   }>;
   const baseInfo = (xinfo.length ? xinfo : curInfo).slice();
 
-  // 변경 반영 컬럼 정의 구성
   function buildColDef(c: (typeof baseInfo)[number]) {
     const w = wants.get(c.name);
     const typ = (w?.toType ? sqlType(w.toType) : (c.type ?? '')).trim();
@@ -1317,7 +1287,7 @@ function rebuildTableWithAlters(
   }
 
   const newColsDef = baseInfo.map(buildColDef).join(', ');
-  const tableSuffix = `${tableLevelConstraints}${fkConstraintDDL}${withoutRowid ? ' WITHOUT ROWID' : ''}`;
+  const tableSuffix = `${(tblSql.includes('(') ? '' : '')}${fkConstraintDDL}${withoutRowid ? ' WITHOUT ROWID' : ''}`;
   const tmp = `_tmp_${table}_${Date.now().toString(36)}`;
 
   const names = baseInfo.map(c => c.name);
@@ -1332,7 +1302,7 @@ function rebuildTableWithAlters(
 
     const patchedColsDef = newColsDef.replace(
       /\bid\b\s+INTEGER\s+PRIMARY\s+KEY\b/i,
-      (m) => hasAutoInc ? `${m} AUTOINCREMENT` : m
+      (m) => /\bAUTOINCREMENT\b/i.test(tblSql) ? `${m} AUTOINCREMENT` : m
     );
 
     db.exec(`CREATE TABLE ${escapeIdent(tmp)} (${patchedColsDef}${tableSuffix ? ', ' + tableSuffix.replace(/^,\s*/, '') : ''});`);

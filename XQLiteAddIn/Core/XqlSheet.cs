@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Globalization;
 using static XQLite.AddIn.XqlCommon;
 using Excel = Microsoft.Office.Interop.Excel;
 
@@ -125,7 +126,7 @@ namespace XQLite.AddIn
 
             try
             {
-                // 빠른 유효성 검사: ws.Name 접근
+                // 빠른 유효성 검사
                 try { _ = ws.Name; }
                 catch (InvalidComObjectException) { return false; }
                 catch (COMException) { return false; }
@@ -135,14 +136,12 @@ namespace XQLite.AddIn
                 {
                     if (used.Value != null)
                     {
-                        try { var _ = used.Value.Address[true, true, Excel.XlReferenceStyle.xlA1, false]; } catch { }
-                        firstRow = used.Value.Row;
-                        firstCol = used.Value.Column;
-                        lastRow = firstRow + used.Value.Rows.Count - 1;
-                        lastCol = firstCol + used.Value.Columns.Count - 1;
-                        if (lastRow < firstRow) lastRow = firstRow;
-                        if (lastCol < firstCol) lastCol = firstCol;
-                        return true;
+                        try { _ = used.Value.Address[true, true, Excel.XlReferenceStyle.xlA1, false]; } catch { }
+                        firstRow = Math.Max(1, used.Value.Row);
+                        firstCol = Math.Max(1, used.Value.Column);
+                        lastRow = Math.Max(firstRow, firstRow + used.Value.Rows.Count - 1);
+                        lastCol = Math.Max(firstCol, firstCol + used.Value.Columns.Count - 1);
+                        if (firstRow <= lastRow && firstCol <= lastCol) return true;
                     }
                 }
 
@@ -151,11 +150,9 @@ namespace XQLite.AddIn
                 {
                     if (lastCell.Value != null)
                     {
-                        lastRow = lastCell.Value.Row;
-                        lastCol = lastCell.Value.Column;
+                        lastRow = Math.Max(1, lastCell.Value.Row);
+                        lastCol = Math.Max(1, lastCell.Value.Column);
                         firstRow = 1; firstCol = 1;
-                        if (lastRow < firstRow) lastRow = firstRow;
-                        if (lastCol < firstCol) lastCol = firstCol;
                         return true;
                     }
                 }
@@ -172,8 +169,8 @@ namespace XQLite.AddIn
                 {
                     if (finder.Value != null)
                     {
-                        lastRow = finder.Value.Row;
-                        lastCol = finder.Value.Column;
+                        lastRow = Math.Max(1, finder.Value.Row);
+                        lastCol = Math.Max(1, finder.Value.Column);
                         firstRow = 1; firstCol = 1;
                         return true;
                     }
@@ -217,7 +214,7 @@ namespace XQLite.AddIn
             for (int c = lastCol; c >= 1; --c)
             {
                 using var cell = SmartCom<Range>.Wrap(sh.Cells[hr, c] as Excel.Range);
-                string txt = (Convert.ToString(cell.Value?.Value2) ?? "").Trim();
+                string txt = (Convert.ToString(cell.Value?.Value2, CultureInfo.InvariantCulture) ?? "").Trim();
                 if (!string.IsNullOrEmpty(txt)) { last = c; break; }
             }
 
@@ -238,7 +235,7 @@ namespace XQLite.AddIn
                 int cols = header.Columns.Count;
                 for (int c = 1; c <= cols; c++)
                 {
-                    var raw = (Convert.ToString(v[1, c]) ?? string.Empty).Trim();
+                    var raw = (Convert.ToString(v[1, c], CultureInfo.InvariantCulture) ?? string.Empty).Trim();
                     if (string.IsNullOrEmpty(raw))
                     {
                         using var hc = SmartCom<Range>.Wrap(header.Cells[1, c] as Excel.Range);
@@ -252,7 +249,7 @@ namespace XQLite.AddIn
             for (int i = 1; i <= header.Columns.Count; i++)
             {
                 using var hc = SmartCom<Range>.Wrap(header.Cells[1, i] as Excel.Range);
-                var raw = ((hc.Value as Range)!.Value2 as string)?.Trim();
+                var raw = (Convert.ToString((hc.Value as Range)!.Value2, CultureInfo.InvariantCulture) ?? string.Empty).Trim();
                 names.Add(string.IsNullOrEmpty(raw) ? XqlCommon.ColumnIndexToLetter(hc.Value.Column) : raw!);
             }
             return names;
@@ -265,7 +262,7 @@ namespace XQLite.AddIn
             for (int i = 1; i <= header.Columns.Count; i++)
             {
                 using var hc = SmartCom<Range>.Wrap(header.Cells[1, i] as Excel.Range);
-                var name = ((hc.Value as Range)!.Value2 as string)?.Trim() ?? "";
+                var name = (Convert.ToString((hc.Value as Range)!.Value2, CultureInfo.InvariantCulture) ?? "").Trim();
                 var expect = XqlCommon.ColumnIndexToLetter(header.Column + i - 1);
                 if (!string.Equals(name, expect, StringComparison.Ordinal))
                     return false;
@@ -276,7 +273,6 @@ namespace XQLite.AddIn
         /// <summary>
         /// 테이블명으로 워크시트를 찾는다. (캐시 사용하지 않고 매번 통합문서 스캔)
         /// </summary>
-        // XqlSheet.cs
         internal static Excel.Worksheet? FindWorksheetByTable(Excel.Application app, string table, out XqlSheet.Meta? smeta)
         {
             smeta = null;
@@ -303,7 +299,6 @@ namespace XQLite.AddIn
                         if (hit != null) return hit;
                     }
                     catch { /* 다음 워크북 계속 */ }
-                    finally { /* RCW는 Excel 소유: 해제하지 않음 */ }
                 }
             }
             return null;
@@ -357,34 +352,56 @@ namespace XQLite.AddIn
         {
             if (app is null || string.IsNullOrWhiteSpace(sheetName)) return null;
 
-            Excel.Worksheet? match = null;
-            foreach (Excel.Worksheet? ws in app.Worksheets)
+            // ActiveWorkbook 우선
+            using (var awb = SmartCom<Excel.Workbook>.Wrap(app.ActiveWorkbook))
             {
-                if (ws is null) continue;
-                if (string.Equals(ws.Name, sheetName, StringComparison.Ordinal))
+                if (awb.Value != null)
                 {
-                    match = ws;
-                    break;
+                    foreach (Excel.Worksheet ws in awb.Value.Worksheets)
+                    {
+                        try { if (string.Equals(ws.Name, sheetName, StringComparison.Ordinal)) return ws; }
+                        catch { }
+                    }
                 }
             }
-            return match;
+
+            // 글로벌 검색
+            using (var books = SmartCom<Excel.Workbooks>.Wrap(app.Workbooks))
+            {
+                int n = books.Value?.Count ?? 0;
+                for (int i = 1; i <= n; i++)
+                {
+                    Excel.Workbook? wb = null;
+                    try
+                    {
+                        wb = books.Value![i];
+                        foreach (Excel.Worksheet ws in wb.Worksheets)
+                        {
+                            try { if (string.Equals(ws.Name, sheetName, StringComparison.Ordinal)) return ws; }
+                            catch { }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return null;
         }
 
         internal static Excel.ListObject? FindListObject(Excel.Worksheet ws, string listObjectName)
         {
             if (ws is null || string.IsNullOrWhiteSpace(listObjectName)) return null;
 
-            Excel.ListObject? match = null;
             foreach (Excel.ListObject? lo in ws.ListObjects)
             {
                 if (lo is null) continue;
-                if (string.Equals(lo.Name, listObjectName, StringComparison.Ordinal))
+                try
                 {
-                    match = lo;
-                    break;
+                    if (string.Equals(lo.Name, listObjectName, StringComparison.Ordinal))
+                        return lo;
                 }
+                catch { }
             }
-            return match;
+            return null;
         }
 
         internal static Excel.ListObject? FindListObjectContaining(Excel.Worksheet ws, Excel.Range? rng)
@@ -451,14 +468,29 @@ namespace XQLite.AddIn
             var app2 = ws.Application as Excel.Application;
             if (app2 != null)
             {
-                foreach (Excel.Worksheet w in app2.Worksheets)
+                using var books = SmartCom<Excel.Workbooks>.Wrap(app2.Workbooks);
+                int n = books.Value?.Count ?? 0;
+                for (int i = 1; i <= n; i++)
                 {
-                    foreach (Excel.ListObject lo2 in w.ListObjects)
+                    Excel.Workbook? wb = null;
+                    try
                     {
-                        if (string.Equals(lo2.Name, loName, StringComparison.Ordinal) ||
-                            string.Equals($"{w.Name}.{lo2.Name}", tableNameOrQualified, StringComparison.Ordinal))
-                            return lo2;
+                        wb = books.Value![i];
+                        foreach (Excel.Worksheet w in wb.Worksheets)
+                        {
+                            foreach (Excel.ListObject lo2 in w.ListObjects)
+                            {
+                                try
+                                {
+                                    if (string.Equals(lo2.Name, loName, StringComparison.Ordinal) ||
+                                        string.Equals($"{w.Name}.{lo2.Name}", tableNameOrQualified, StringComparison.Ordinal))
+                                        return lo2;
+                                }
+                                catch { }
+                            }
+                        }
                     }
+                    catch { }
                 }
             }
             return null;
@@ -475,7 +507,7 @@ namespace XQLite.AddIn
                 var v = header.Value.Value2 as object[,];
                 if (v == null) continue;
 
-                string first = Convert.ToString(v[1, 1]) ?? string.Empty;
+                string first = Convert.ToString(v[1, 1], CultureInfo.InvariantCulture) ?? string.Empty;
                 if (string.Equals(first, caption, StringComparison.Ordinal))
                 {
                     return lo;
@@ -484,7 +516,7 @@ namespace XQLite.AddIn
                 int cols = header.Value.Columns.Count;
                 var joined = string.Empty;
                 for (int i = 1; i <= cols; i++)
-                    joined += (i == 1 ? "" : "|") + (Convert.ToString(v[1, i]) ?? string.Empty);
+                    joined += (i == 1 ? "" : "|") + (Convert.ToString(v[1, i], CultureInfo.InvariantCulture) ?? string.Empty);
                 if (string.Equals(joined, caption, StringComparison.Ordinal))
                 {
                     return lo;
@@ -534,15 +566,16 @@ namespace XQLite.AddIn
 
                 foreach (var seg in parts.Skip(3))
                 {
-                    if (seg.StartsWith("H") && seg.Contains('C'))
+                    if (seg.StartsWith("H", StringComparison.Ordinal) && seg.Contains('C'))
                     {
                         var hc = seg.Substring(1).Split('C');
-                        hRow = int.Parse(hc[0]); hCol = int.Parse(hc[1]);
+                        hRow = int.Parse(hc[0], CultureInfo.InvariantCulture);
+                        hCol = int.Parse(hc[1], CultureInfo.InvariantCulture);
                     }
-                    else if (seg.StartsWith("dx=")) dc = ParseIntOrDefault(seg, 3);
-                    else if (seg.StartsWith("dr=")) dr = ParseIntOrDefault(seg, 3);
-                    else if (seg.StartsWith("dc=")) dc = ParseIntOrDefault(seg, 3);
-                    else if (seg.StartsWith("hdr=")) hdr = Unescape(seg.Substring(4));
+                    else if (seg.StartsWith("dx=", StringComparison.Ordinal)) dc = ParseIntOrDefault(seg, 3);
+                    else if (seg.StartsWith("dr=", StringComparison.Ordinal)) dr = ParseIntOrDefault(seg, 3);
+                    else if (seg.StartsWith("dc=", StringComparison.Ordinal)) dc = ParseIntOrDefault(seg, 3);
+                    else if (seg.StartsWith("hdr=", StringComparison.Ordinal)) hdr = Unescape(seg.Substring(4));
                 }
 
                 d = new RelDesc(kind, sheet, table, hRow, hCol, dr, dc, hdr);
@@ -568,7 +601,7 @@ namespace XQLite.AddIn
                 using var _ws = SmartCom<Excel.Worksheet>.Wrap(FindWorksheet(app, d.Sheet));
                 if (_ws.Value == null) return false;
 
-                // 1) ListObject 있으면 우선 사용
+                // 1) ListObject 우선
                 using var _lo = SmartCom<Excel.ListObject>.Wrap(
                     FindListObject(_ws.Value, d.Table) ?? FindListObjectByTable(_ws.Value, d.Table));
 
@@ -793,8 +826,7 @@ namespace XQLite.AddIn
         private static int ParseIntOrDefault(string s, int startIndex, int def = 0)
         {
             if (string.IsNullOrEmpty(s) || startIndex >= s.Length) return def;
-            if (int.TryParse(s.Substring(startIndex), System.Globalization.NumberStyles.Integer,
-                             System.Globalization.CultureInfo.InvariantCulture, out var v)) return v;
+            if (int.TryParse(s.Substring(startIndex), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v)) return v;
             return def;
         }
 
@@ -844,7 +876,7 @@ namespace XQLite.AddIn
                 for (int i = 1; i <= hdr.Columns.Count; i++)
                 {
                     using var c = SmartCom<Range>.Wrap(hdr.Cells[1, i]);
-                    var n = (c.Value!.Value2 as string)?.Trim();
+                    var n = (Convert.ToString(c.Value!.Value2, CultureInfo.InvariantCulture) ?? "").Trim();
                     if (!string.IsNullOrEmpty(n) &&
                         string.Equals(n, name, StringComparison.OrdinalIgnoreCase))
                         return hdr.Column + i - 1; // 절대 열번호
@@ -881,8 +913,8 @@ namespace XQLite.AddIn
             {
                 using var kCell = SmartCom<Range>.Wrap(sh.Cells[r, 1] as Excel.Range);
                 using var vCell = SmartCom<Range>.Wrap(sh.Cells[r, 2] as Excel.Range);
-                var k = Convert.ToString(kCell.Value?.Value2) ?? "";
-                var v = Convert.ToString(vCell.Value?.Value2) ?? "";
+                var k = Convert.ToString(kCell.Value?.Value2, CultureInfo.InvariantCulture) ?? "";
+                var v = Convert.ToString(vCell.Value?.Value2, CultureInfo.InvariantCulture) ?? "";
                 if (!string.IsNullOrWhiteSpace(k))
                     map[k] = v;
             }
@@ -983,7 +1015,7 @@ namespace XQLite.AddIn
             for (int i = 1; i <= header.Columns.Count; i++)
             {
                 using var hc = SmartCom<Range>.Wrap(header.Cells[1, i] as Excel.Range);
-                var name = (string?)(hc.Value as Range)!.Value2 ?? "";
+                var name = Convert.ToString((hc.Value as Range)!.Value2, CultureInfo.InvariantCulture) ?? "";
                 if (!string.IsNullOrWhiteSpace(name))
                     map[name] = name;
             }

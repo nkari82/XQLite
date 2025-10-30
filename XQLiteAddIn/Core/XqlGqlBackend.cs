@@ -1,4 +1,6 @@
-﻿// XqlGqlBackend.cs (async-first, index.ts 프로토콜 정렬 + 안정화 강화)
+﻿// XqlGqlBackend.cs (async-first, per-table max_row_version 지원 + 하위호환)
+// - rows/events/upserts 에서 max_by_table(JSON map) 선택적으로 수신
+// - 없으면 null로 처리되어 구버전 서버와 하위호환 유지
 
 using GraphQL;
 using GraphQL.Client.Http;
@@ -69,12 +71,13 @@ namespace XQLite.AddIn
     // =======================================================================
     internal sealed class XqlGqlBackend : IXqlBackend
     {
-        // ── GraphQL 문서 (index.ts 스키마 기준) ─────────────────────────────
+        // ── GraphQL 문서 (index.ts 스키마에 max_by_table 추가 예정) ─────────
 
         private const string Q_PULL = @"
         query($since:Int!){
           rows(since_version:$since){
             max_row_version
+            max_by_table
             patches { table row_key row_version deleted cells }
           }
         }";
@@ -83,6 +86,7 @@ namespace XQLite.AddIn
         subscription{
           events{
             max_row_version
+            max_by_table
             patches { table row_key row_version deleted cells }
           }
         }";
@@ -91,6 +95,7 @@ namespace XQLite.AddIn
         mutation($cells:[CellEditInput!]!){
           upsertCells(cells:$cells){
             max_row_version
+            max_by_table
             errors
             conflicts { table row_key column message server_version local_version }
             assigned { table temp_row_key new_id }
@@ -134,6 +139,7 @@ namespace XQLite.AddIn
         mutation($table:String!,$rows:[JSON!]!){
           upsertRows(table:$table, rows:$rows){
             max_row_version
+            max_by_table
             errors
             assigned { table temp_row_key new_id }
           }
@@ -509,15 +515,12 @@ namespace XQLite.AddIn
         // 행 단위 업서트 (PK 미포함 → 서버 자동발급 가정, 반영은 Pull/Subscription으로 수신)
         public async Task<UpsertResult> UpsertRows(string table, List<Dictionary<string, object?>> rows, CancellationToken ct = default)
         {
-            // ✅ 모든 값을 문자열로 직렬화 (서버 TEXT/스키마와 정합)
+            // 모든 값을 문자열로 직렬화 (서버 TEXT/스키마와 정합)
             var normRows = rows.Select(row =>
             {
                 var obj = new Dictionary<string, object?>(StringComparer.Ordinal);
                 foreach (var kv in row)
-                {
-                    // __row (클라 식별자)도 문자열로 보냄(서버에서 숫자 캐스팅하여 처리)
                     obj[kv.Key] = XqlCommon.ValueToString(kv.Value);
-                }
                 return (object)obj;
             }).ToList();
 
@@ -564,13 +567,13 @@ namespace XQLite.AddIn
 
         public async Task<UpsertResult> UpsertCells(IEnumerable<EditCell> cells, CancellationToken ct = default)
         {
-            // ✅ value와 row_key를 반드시 문자열화
+            // value/row_key 문자열화
             var payload = cells.Select(c => new
             {
                 table = c.Table,
                 row_key = XqlCommon.ValueToString(c.RowKey) ?? "",
                 column = c.Column,
-                value = XqlCommon.ValueToString(c.Value)  // GraphQL: value:String
+                value = XqlCommon.ValueToString(c.Value)
             }).ToArray();
 
             var req = new GraphQLRequest { Query = MUT_UPSERT_CELLS, Variables = new { cells = payload } };
@@ -589,13 +592,16 @@ namespace XQLite.AddIn
         // ── Parser ───────────────────────────────────────────────────────────
         private static UpsertResult ParseUpsert(JObject? data)
         {
-            var res = new UpsertResult { MaxRowVersion = 0, Errors = new List<string>(), Conflicts = new List<Conflict>(), Assigned = null };
+            var res = new UpsertResult { MaxRowVersion = 0, Errors = new List<string>(), Conflicts = new List<Conflict>(), Assigned = null, MaxByTable = null };
             if (data == null) return res;
 
             var root = data["upsertCells"] ?? data["upsertRows"];
             if (root is not JObject u) return res;
 
             res.MaxRowVersion = (long?)u["max_row_version"] ?? 0;
+
+            // per-table
+            res.MaxByTable = ParseMaxByTable(u["max_by_table"]);
 
             if (u["assigned"] is JArray aa)
             {
@@ -613,7 +619,6 @@ namespace XQLite.AddIn
 
             if (u["errors"] is JArray errs)
                 foreach (var e in errs) res.Errors!.Add(e?.ToString() ?? "");
-
             if (res.Errors != null && res.Errors.Count == 0) res.Errors = null;
 
             if (u["conflicts"] is JArray cts)
@@ -639,13 +644,14 @@ namespace XQLite.AddIn
 
         private static PullResult ParsePull(JObject? data)
         {
-            var res = new PullResult { MaxRowVersion = 0, Patches = new List<RowPatch>() };
+            var res = new PullResult { MaxRowVersion = 0, Patches = new List<RowPatch>(), MaxByTable = null };
             if (data == null) return res;
 
             var root = data["rows"] as JObject;
             if (root == null) return res;
 
             res.MaxRowVersion = (long?)root["max_row_version"] ?? 0;
+            res.MaxByTable = ParseMaxByTable(root["max_by_table"]);
 
             if (root["patches"] is JArray pts)
             {
@@ -672,7 +678,7 @@ namespace XQLite.AddIn
 
         private static ServerEvent ParseSub(JObject? data)
         {
-            var ev = new ServerEvent { MaxRowVersion = 0, Patches = new List<RowPatch>() };
+            var ev = new ServerEvent { MaxRowVersion = 0, Patches = new List<RowPatch>(), MaxByTable = null };
             if (data == null) return ev;
 
             var root = data["events"] as JObject;
@@ -681,6 +687,7 @@ namespace XQLite.AddIn
             if (root == null) return ev;
 
             ev.MaxRowVersion = (long?)root["max_row_version"] ?? 0;
+            ev.MaxByTable = ParseMaxByTable(root["max_by_table"]);
 
             if (root["patches"] is JArray pts)
             {
@@ -705,6 +712,36 @@ namespace XQLite.AddIn
             return ev;
         }
 
+        private static Dictionary<string, long>? ParseMaxByTable(JToken? tok)
+        {
+            // 기대형태: JSON object { "tableA": 123, "tableB": 456 }
+            if (tok == null || tok.Type == JTokenType.Null) return null;
+            if (tok is not JObject jo) return null;
+
+            var dict = new Dictionary<string, long>(StringComparer.Ordinal);
+            foreach (var p in jo.Properties())
+            {
+                var name = (p.Name ?? "").Trim();
+                if (name.Length == 0) continue;
+
+                long v = 0;
+                if (p.Value is JValue jv)
+                {
+                    if (jv.Type == JTokenType.Integer) v = jv.ToObject<long>();
+                    else if (jv.Type == JTokenType.String && long.TryParse((string)jv.Value, out var t)) v = t;
+                    else if (jv.Type == JTokenType.Boolean) v = (bool)jv ? 1 : 0;
+                }
+                else if (p.Value is JObject inner && inner["max_row_version"] != null)
+                {
+                    // 혹시 서버가 { table: { max_row_version: 123 } } 형태로 줄 수도 있음 — 관대하게 처리
+                    v = inner["max_row_version"]!.ToObject<long>();
+                }
+
+                dict[name] = Math.Max(0, v);
+            }
+            return dict.Count == 0 ? null : dict;
+        }
+
         private static bool ParseDeleted(JToken? tok)
         {
             if (tok == null || tok.Type == JTokenType.Null) return false;
@@ -714,21 +751,16 @@ namespace XQLite.AddIn
             return false;
         }
 
-        // XqlGqlBackend.cs  — IXqlBackend 구현 내부에 추가
         private static string MapType(string? kind)
         {
-            // 허용 키워드(대소문자 무시): INT, INTEGER, REAL, FLOAT, DOUBLE, TEXT, STRING, BOOL, BOOLEAN, DATE, DATETIME, JSON
             if (string.IsNullOrWhiteSpace(kind)) return "TEXT";
             var k = kind!.Trim().ToUpperInvariant();
-
-            // 넉넉히 허용, 서버는 SQLite affinity로 변환
             if (k is "INT" or "INTEGER") return "INTEGER";
             if (k is "REAL" or "FLOAT" or "DOUBLE" or "NUMERIC") return "REAL";
-            if (k is "BOOL" or "BOOLEAN") return "INTEGER";       // SQLite에서는 0/1 정수로
-            if (k is "DATE" or "DATETIME" or "TIMESTAMP") return "INTEGER"; // epoch ms(정수)
+            if (k is "BOOL" or "BOOLEAN") return "INTEGER";
+            if (k is "DATE" or "DATETIME" or "TIMESTAMP") return "INTEGER";
             if (k is "JSON") return "JSON";
             if (k is "TEXT" or "STRING") return "TEXT";
-
             return "TEXT";
         }
     }
@@ -819,6 +851,7 @@ namespace XQLite.AddIn
     internal sealed class UpsertResult
     {
         public long MaxRowVersion;
+        public Dictionary<string, long>? MaxByTable;   // ← 추가
         public List<string>? Errors;
         public List<Conflict>? Conflicts;
         public List<AssignedId>? Assigned;
@@ -827,12 +860,14 @@ namespace XQLite.AddIn
     internal sealed class PullResult
     {
         public long MaxRowVersion;
+        public Dictionary<string, long>? MaxByTable;   // ← 추가
         public List<RowPatch>? Patches;
     }
 
     internal sealed class ServerEvent
     {
         public long MaxRowVersion;
+        public Dictionary<string, long>? MaxByTable;   // ← 추가
         public List<RowPatch>? Patches;
     }
 }
