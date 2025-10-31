@@ -379,6 +379,7 @@ namespace XQLite.AddIn
             try { return (c.Text() ?? "").Trim(); } catch { return ""; }
         }
 
+        // internal
         internal static void SetHeaderTooltips(Excel.Range header, IReadOnlyDictionary<int, string> tips)
         {
             if (header == null || tips == null || tips.Count == 0) return;
