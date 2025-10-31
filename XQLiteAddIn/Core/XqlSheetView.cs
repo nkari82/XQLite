@@ -174,9 +174,9 @@ namespace XQLite.AddIn
         }
 
         // ───────────────────────── Public API (Ribbon에서 호출) — 얇은 래퍼만 남김
-        public static bool InstallHeader() => RunHeaderPipeline(HeaderOp.Install);
-        public static void RefreshHeader() => RunHeaderPipeline(HeaderOp.Refresh);
-        public static void RemoveHeader() => RunHeaderPipeline(HeaderOp.Remove);
+        internal static bool InstallHeader() => RunHeaderPipeline(HeaderOp.Install);
+        internal static void RefreshHeader() => RunHeaderPipeline(HeaderOp.Refresh);
+        internal static void RemoveHeader() => RunHeaderPipeline(HeaderOp.Remove);
 
         // ───────────────────────── 기존/보조 로직 (그대로 유지 또는 안전성 보강)
 
@@ -227,7 +227,7 @@ namespace XQLite.AddIn
             return tips;
         }
 
-        public static void ShowHeaderInfo()
+        internal static void ShowHeaderInfo()
         {
             var app = (Excel.Application)ExcelDnaUtil.Application;
             using var wsW = SmartCom<Worksheet>.Wrap((Excel.Worksheet)app.ActiveSheet);
@@ -271,7 +271,7 @@ namespace XQLite.AddIn
         }
 
         // ───────────────────────── Header Resolve / Marker
-        public static Excel.Range? ResolveHeader(Excel.Worksheet ws, Excel.Range? sel, XqlSheet sheet)
+        internal static Excel.Range? ResolveHeader(Excel.Worksheet ws, Excel.Range? sel, XqlSheet sheet)
         {
             if (ws == null) return null;
             if (sel != null)
@@ -287,7 +287,7 @@ namespace XQLite.AddIn
             return null;
         }
 
-        public static bool TryGetHeaderSelectedColumn(Excel.Worksheet ws, out Excel.Range? headerCell, out string? colName)
+        internal static bool TryGetHeaderSelectedColumn(Excel.Worksheet ws, out Excel.Range? headerCell, out string? colName)
         {
             headerCell = null; colName = null;
             if (ws == null) return false;
@@ -322,7 +322,7 @@ namespace XQLite.AddIn
             return true;
         }
 
-        public static bool EnsureHeaderColumnSelectionOrWarn(Excel.Worksheet ws, string title = "XQLite")
+        internal static bool EnsureHeaderColumnSelectionOrWarn(Excel.Worksheet ws, string title = "XQLite")
         {
             if (TryGetHeaderSelectedColumn(ws, out _, out _))
                 return true;
@@ -437,7 +437,7 @@ namespace XQLite.AddIn
             }
         }
 
-        public static void RefreshTooltipsIfHeaderEdited(Excel.Worksheet ws, Excel.Range target)
+        internal static void RefreshTooltipsIfHeaderEdited(Excel.Worksheet ws, Excel.Range target)
         {
             if (ws == null || target == null) return;
             var sheetSvc = XqlAddIn.Sheet; if (sheetSvc == null) return;
@@ -611,7 +611,7 @@ namespace XQLite.AddIn
         }
 
         // ─────────────────────────────────────────────────────────────────
-        public static void MarkTouchedCell(Excel.Range rg)
+        internal static void MarkTouchedCell(Excel.Range rg)
         {
             if (rg == null) return;
             try
@@ -623,7 +623,7 @@ namespace XQLite.AddIn
             catch { /* ignore */ }
         }
 
-        public static void MarkInvalidCell(Excel.Range rg)
+        internal static void MarkInvalidCell(Excel.Range rg)
         {
             if (rg == null) return;
             try
@@ -635,8 +635,8 @@ namespace XQLite.AddIn
             catch { /* ignore */ }
         }
 
-        public static void TryClearInvalidMark(Excel.Range rg) => TryClearColor(rg, 0x00CCCCFF);
-        public static void TryClearTouchedMark(Excel.Range rg) => TryClearColor(rg, 0x00CCFFCC);
+        internal static void TryClearInvalidMark(Excel.Range rg) => TryClearColor(rg, 0x00CCCCFF);
+        internal static void TryClearTouchedMark(Excel.Range rg) => TryClearColor(rg, 0x00CCFFCC);
         private static void TryClearColor(Excel.Range rg, int colorBgr)
         {
             if (rg == null) return;
@@ -650,7 +650,7 @@ namespace XQLite.AddIn
             catch { /* ignore */ }
         }
 
-        public static void RecoverSummaryBegin()
+        internal static void RecoverSummaryBegin()
         {
             lock (_sumLock)
             {
@@ -660,7 +660,7 @@ namespace XQLite.AddIn
             }
         }
 
-        public static void RecoverSummaryPush(string table, int affected, int conflicts, int errors)
+        internal static void RecoverSummaryPush(string table, int affected, int conflicts, int errors)
         {
             lock (_sumLock)
             {
@@ -672,7 +672,7 @@ namespace XQLite.AddIn
             }
         }
 
-        public static void RecoverSummaryShow(string? title = "Recover Summary")
+        internal static void RecoverSummaryShow(string? title = "Recover Summary")
         {
             _ = XqlCommon.OnExcelThreadAsync(() =>
             {
@@ -732,7 +732,7 @@ namespace XQLite.AddIn
             });
         }
 
-        public static void AppendConflicts(IEnumerable<object>? conflicts)
+        internal static void AppendConflicts(IEnumerable<object>? conflicts)
         {
             if (conflicts == null) return;
             var items = conflicts.ToList();
@@ -827,7 +827,7 @@ namespace XQLite.AddIn
         }
 
         // ───────────────────────── 통합 엔트리: 헤더(plan) + 행 패치(patches)
-        public static void ApplyPlanAndPatches(IReadOnlyDictionary<string, List<string>>? plan, IReadOnlyList<RowPatch>? patches)
+        internal static void ApplyPlanAndPatches(IReadOnlyDictionary<string, List<string>>? plan, IReadOnlyList<RowPatch>? patches)
         {
             if ((plan == null || plan.Count == 0) && (patches == null || patches.Count == 0))
                 return;
@@ -1156,12 +1156,12 @@ namespace XQLite.AddIn
             return map;
         }
 
-        public static void InvalidateHeaderCache(string sheetName)
+        internal static void InvalidateHeaderCache(string sheetName)
         {
             _hdrCache.TryRemove(sheetName, out _);
         }
 
-        public static void RegisterTableSheet(string table, string sheetName)
+        internal static void RegisterTableSheet(string table, string sheetName)
         {
             if (!string.IsNullOrWhiteSpace(table) && !string.IsNullOrWhiteSpace(sheetName))
                 _tableToSheet[table] = sheetName;
@@ -1898,7 +1898,7 @@ namespace XQLite.AddIn
             public string Owner { get; set; } = "";
         }
 
-        public static void ApplyCollabLocks(string sheetName, IEnumerable<CollabLock> locks, string? myOwner = null)
+        internal static void ApplyCollabLocks(string sheetName, IEnumerable<CollabLock> locks, string? myOwner = null)
         {
             if (string.IsNullOrWhiteSpace(sheetName)) return;
             var items = locks?.ToList() ?? new();
