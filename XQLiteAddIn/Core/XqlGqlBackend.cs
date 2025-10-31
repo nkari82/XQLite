@@ -227,11 +227,18 @@ namespace XQLite.AddIn
         // ── 상태 갱신 ────────────────────────────────────────────────────────
         private void SetState(IXqlBackend.ConnState st, string? detail = null)
         {
-            if (State == st && detail == StateDetail) return;
+            // 🔧 변경: 상태가 '실제로' 바뀔 때만 이벤트 발생
+            bool changed = (State != st);
+
             State = st;
             StateDetail = detail;
-            if (st == IXqlBackend.ConnState.Online) LastOkUtc = DateTime.UtcNow;
-            try { StateChanged?.Invoke(st, detail); } catch { }
+            if (st == IXqlBackend.ConnState.Online)
+                LastOkUtc = DateTime.UtcNow;
+
+            if (changed)
+            {
+                try { StateChanged?.Invoke(st, detail); } catch { }
+            }
         }
 
         public async Task<long> Ping(CancellationToken ct = default)

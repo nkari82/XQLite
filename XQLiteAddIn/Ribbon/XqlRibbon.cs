@@ -174,8 +174,13 @@ namespace XQLite.AddIn
 #pragma warning restore CS4014
                         try
                         {
+                            // Interactive Excel이 사용자 입력을 허용하는지 대화상자 표시 중, 매크로 실행 중, 일부 편집 잠금 상태
+                            // Ready   내부 계산/ 렌더링 / 시트 전환 등 대기 중인지    셀 편집 중, 계산 중, 대화상자 열림, 파일 열기 직후 등
                             var app = (Excel.Application)ExcelDnaUtil.Application;
-                            app.StatusBar = XqlStatus_GetLabel(null!);
+                            if (app.Interactive && app.Ready)
+                            {
+                                app.StatusBar = XqlStatus_GetLabel(null!);
+                            }
                         }
                         catch { }
                     });

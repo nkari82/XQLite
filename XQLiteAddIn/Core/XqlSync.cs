@@ -43,22 +43,24 @@ namespace XQLite.AddIn
             _pushIntervalMs = Math.Max(250, pushIntervalMs);
             _pullIntervalMs = Math.Max(1000, pullIntervalMs);
 
-            _pushTimer = new Timer(_ => SafeFlushUpserts(), null, Timeout.Infinite, Timeout.Infinite);
-            _pullTimer = new Timer(_ => _ = SafePull(), null, Timeout.Infinite, Timeout.Infinite);
+            _pushTimer = new Timer(_ => FlushUpserts(), null, Timeout.Infinite, Timeout.Infinite);
+            _pullTimer = new Timer(_ => Pull(), null, Timeout.Infinite, Timeout.Infinite);
         }
 
         public void Start()
         {
+
             if (_disposed || _started) return;
             _started = true;
 
             _cts = new CancellationTokenSource();
 
-            _pushTimer.Change(_pushIntervalMs, _pushIntervalMs);
-            _pullTimer.Change(_pullIntervalMs, _pullIntervalMs);
-
             // 구독 시작 — 서버가 per-table 패치/버전도 보낼 수 있음(선택)
             _backend.StartSubscription(OnServerEvent, MaxRowVersion);
+
+
+            _pushTimer.Change(_pushIntervalMs, _pushIntervalMs);
+            _pullTimer.Change(_pullIntervalMs, _pullIntervalMs);
 
             // 시작 직후 1회: 안정화 버퍼 후 부트스트랩 공유 경로
             _ = Task.Run(async () =>
@@ -520,9 +522,10 @@ namespace XQLite.AddIn
             catch { }
         }
 
-        private void SafeFlushUpserts()
+        private void FlushUpserts()
         {
             if (!_started || _disposed) return;
+
             try
             {
                 if (!_pushSem.Wait(0)) return;
@@ -545,7 +548,12 @@ namespace XQLite.AddIn
             while (_conflicts.Count > CONFLICT_MAX) _conflicts.TryDequeue(out _);
         }
 
-        private async Task<PullResult?> SafePull(long? sinceOverride = null)
+        private void Pull()
+        {
+            _ = PullCore();
+        }
+
+        private async Task<PullResult?> PullCore(long? sinceOverride = null)
         {
             if (!_started || _disposed) return null;
             try
