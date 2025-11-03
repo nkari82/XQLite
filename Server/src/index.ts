@@ -538,6 +538,10 @@ const typeDefs = /* GraphQL */ `
     acquireLock(cell: String!, by: String!, project: String): Ok!
     releaseLocksBy(by: String!, project: String): Ok!
     rebuildRowState(table: String, project: String): Ok!
+
+    # ← 추가: 시트 삭제/리네임 대응
+    dropTable(name: String!): Boolean!
+    renameTable(old: String!, fresh: String!): Boolean!
   }
 
   type Subscription {
@@ -834,7 +838,7 @@ const resolvers = {
       }
       if (wants.size === 0) return { ok: true };
 
-      rebuildTableWithAlters(bundle, args.table, info, wants);
+      rebuildTableWithAlters(bundle, args.table, info as any, wants);
       return { ok: true };
     },
 
@@ -868,6 +872,46 @@ const resolvers = {
       const maxRow = (mv?.v ?? 0) | 0;
       publishEvents(bundle, Math.max(0, maxRow - BROADCAST_BACKSCAN)).catch(() => { });
       return { ok: true };
+    },
+
+    // === 추가: 테이블 삭제/리네임 ===
+    dropTable: (_: unknown, args: { name: string }, ctx: any): boolean => {
+      if (READONLY) return true;
+      const bundle = bundleFrom(ctx);
+
+      if (!tableExists(bundle, args.name)) return true;
+
+      try {
+        bundle.db.exec(`DROP TABLE ${escapeIdent(args.name)}`);
+        // row_state 정리(이벤트 히스토리는 보존)
+        bundle.db.prepare(`DELETE FROM admin._row_state WHERE table_name=@t`).run({ t: args.name });
+        return true;
+      } catch (e) {
+        console.error('dropTable failed:', e);
+        return false;
+      }
+    },
+
+    renameTable: (_: unknown, args: { old: string; fresh: string }, ctx: any): boolean => {
+      if (READONLY) return true;
+      const bundle = bundleFrom(ctx);
+
+      const src = args.old;
+      const dst = args.fresh;
+      if (src === dst) return true;
+      if (!tableExists(bundle, src)) return false;
+      if (tableExists(bundle, dst)) return false; // 충돌 방지
+
+      try {
+        bundle.db.exec(`ALTER TABLE ${escapeIdent(src)} RENAME TO ${escapeIdent(dst)}`);
+        // row_state의 테이블명도 함께 변경
+        bundle.db.prepare(`UPDATE admin._row_state SET table_name=@dst WHERE table_name=@src`)
+          .run({ src, dst });
+        return true;
+      } catch (e) {
+        console.error('renameTable failed:', e);
+        return false;
+      }
     },
 
     // === upsertCells ===
@@ -1167,6 +1211,20 @@ const resolvers = {
     },
   },
 };
+
+// ────────────────────────────────────────────────────────────
+// helpers for drop/rename
+// ────────────────────────────────────────────────────────────
+function tableExists(bundle: DBBundle, name: string): boolean {
+  try {
+    const row = bundle.db.prepare(
+      `SELECT name FROM sqlite_master WHERE type='table' AND name=? LIMIT 1`
+    ).get(name) as { name?: string } | undefined;
+    return !!row;
+  } catch {
+    return false;
+  }
+}
 
 // ────────────────────────────────────────────────────────────
 // Server

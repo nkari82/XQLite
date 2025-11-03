@@ -59,6 +59,10 @@ namespace XQLite.AddIn
         // Rows snapshot(JSON 배열 → RowPatch 변환)
         Task<List<RowPatch>> FetchRowsSnapshot(string table, CancellationToken ct = default);
 
+        // 테이블 삭제/리네임 (시트 삭제/리네임과 동기)
+        Task<bool> TryDropTable(string table, CancellationToken ct = default);
+        Task<bool> TryRenameTable(string oldName, string newName, CancellationToken ct = default);
+
         // 상태
         event Action<ConnState, string?>? StateChanged;
         ConnState State { get; }
@@ -71,8 +75,7 @@ namespace XQLite.AddIn
     // =======================================================================
     internal sealed class XqlGqlBackend : IXqlBackend
     {
-        // ── GraphQL 문서 (index.ts 스키마에 max_by_table 추가 예정) ─────────
-
+        // ── GraphQL 문서 (index.ts 스키마에 max_by_table 추가됨) ─────────
         private const string Q_PULL = @"
         query($since:Int!){
           rows(since_version:$since){
@@ -143,6 +146,16 @@ namespace XQLite.AddIn
             errors
             assigned { table temp_row_key new_id }
           }
+        }";
+
+        private const string MUT_DROP_TABLE = @"
+        mutation($name:String!){
+            dropTable(name:$name)
+        }";
+
+        private const string MUT_RENAME_TABLE = @"
+        mutation($old:String!,$fresh:String!){
+            renameTable(old:$old, fresh:$fresh)
         }";
 
         private const string Q_META = @"query{ meta }";
@@ -227,9 +240,7 @@ namespace XQLite.AddIn
         // ── 상태 갱신 ────────────────────────────────────────────────────────
         private void SetState(IXqlBackend.ConnState st, string? detail = null)
         {
-            // 🔧 변경: 상태가 '실제로' 바뀔 때만 이벤트 발생
             bool changed = (State != st);
-
             State = st;
             StateDetail = detail;
             if (st == IXqlBackend.ConnState.Online)
@@ -347,7 +358,6 @@ namespace XQLite.AddIn
                     }
                     catch (Exception ex)
                     {
-                        // 이벤트 파싱 실패는 재연결 트리거로 보지 않음
                         SetState(IXqlBackend.ConnState.Degraded, "sub parse: " + ex.GetType().Name);
                     }
                 },
@@ -522,7 +532,6 @@ namespace XQLite.AddIn
         // 행 단위 업서트 (PK 미포함 → 서버 자동발급 가정, 반영은 Pull/Subscription으로 수신)
         public async Task<UpsertResult> UpsertRows(string table, List<Dictionary<string, object?>> rows, CancellationToken ct = default)
         {
-            // 모든 값을 문자열로 직렬화 (서버 TEXT/스키마와 정합)
             var normRows = rows.Select(row =>
             {
                 var obj = new Dictionary<string, object?>(StringComparer.Ordinal);
@@ -574,7 +583,6 @@ namespace XQLite.AddIn
 
         public async Task<UpsertResult> UpsertCells(IEnumerable<EditCell> cells, CancellationToken ct = default)
         {
-            // value/row_key 문자열화
             var payload = cells.Select(c => new
             {
                 table = c.Table,
@@ -606,8 +614,6 @@ namespace XQLite.AddIn
             if (root is not JObject u) return res;
 
             res.MaxRowVersion = (long?)u["max_row_version"] ?? 0;
-
-            // per-table
             res.MaxByTable = ParseMaxByTable(u["max_by_table"]);
 
             if (u["assigned"] is JArray aa)
@@ -721,7 +727,6 @@ namespace XQLite.AddIn
 
         private static Dictionary<string, long>? ParseMaxByTable(JToken? tok)
         {
-            // 기대형태: JSON object { "tableA": 123, "tableB": 456 }
             if (tok == null || tok.Type == JTokenType.Null) return null;
             if (tok is not JObject jo) return null;
 
@@ -740,7 +745,6 @@ namespace XQLite.AddIn
                 }
                 else if (p.Value is JObject inner && inner["max_row_version"] != null)
                 {
-                    // 혹시 서버가 { table: { max_row_version: 123 } } 형태로 줄 수도 있음 — 관대하게 처리
                     v = inner["max_row_version"]!.ToObject<long>();
                 }
 
@@ -770,6 +774,30 @@ namespace XQLite.AddIn
             if (k is "TEXT" or "STRING") return "TEXT";
             return "TEXT";
         }
+
+        // ── 테이블 삭제/리네임 (시트 삭제/리네임과 동기) ─────────────────────
+        public async Task<bool> TryDropTable(string table, CancellationToken ct = default)
+        {
+            var req = new GraphQLRequest { Query = MUT_DROP_TABLE, Variables = new { name = table } };
+            try
+            {
+                var resp = await SendMutationSafeAsync<JObject>(req, ct).ConfigureAwait(false);
+                return resp.Data?["dropTable"]?.Value<bool>() ?? false;
+            }
+            catch { return false; }
+        }
+
+        public async Task<bool> TryRenameTable(string oldName, string newName, CancellationToken ct = default)
+        {
+            var req = new GraphQLRequest { Query = MUT_RENAME_TABLE, Variables = new { old = oldName, fresh = newName } };
+            try
+            {
+                var resp = await SendMutationSafeAsync<JObject>(req, ct).ConfigureAwait(false);
+                return resp.Data?["renameTable"]?.Value<bool>() ?? false;
+            }
+            catch { return false; }
+        }
+
     }
 
     // =======================================================================

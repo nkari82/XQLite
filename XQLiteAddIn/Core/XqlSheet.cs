@@ -80,9 +80,9 @@ namespace XQLite.AddIn
         private const string ShadowSheetName = ".xql_shadow"; // VeryHidden
 
         // ───────────────────────── Meta registry
-        public bool TryGetSheet(string sheetName, out Meta sm) => _sheets.TryGetValue(sheetName, out sm!);
+        internal bool TryGetSheet(string sheetName, out Meta sm) => _sheets.TryGetValue(sheetName, out sm!);
 
-        public Meta GetOrCreateSheet(string sheetName, string defaultKeyColumn = "id")
+        internal Meta GetOrCreateSheet(string sheetName, string defaultKeyColumn = "id")
         {
             if (!_sheets.TryGetValue(sheetName, out var sm))
             {
@@ -93,7 +93,7 @@ namespace XQLite.AddIn
         }
 
         /// <summary>컬럼 목록을 받아 없으면 기본 타입으로 생성.</summary>
-        public IReadOnlyList<string> EnsureColumns(string sheetName, IEnumerable<string> columnNames,
+        internal IReadOnlyList<string> EnsureColumns(string sheetName, IEnumerable<string> columnNames,
             ColumnKind defaultKind = ColumnKind.Text, bool defaultNullable = true)
         {
             var sm = GetOrCreateSheet(sheetName);
@@ -817,6 +817,36 @@ namespace XQLite.AddIn
             catch { /* ignore */ }
         }
 
+        // === 추가: 이름 키로 직접 접근(시트 리네임/삭제용) ===
+        private static bool TryGetHeaderMarkerByKey(Excel.Workbook wb, string headerKey, out Excel.Range headerRange)
+        {
+            headerRange = null!;
+            try
+            {
+                using var wbn = SmartCom<Names>.Wrap(wb.Names);
+                using var nmWB = SmartCom<Name>.Wrap(TryFindName(wbn.Value!, headerKey));
+                if (nmWB.Value == null) return false;
+
+                Excel.Range? rg = null;
+                try { rg = nmWB.Value.RefersToRange; } catch { rg = null; }
+                if (rg == null) return false;
+
+                headerRange = SmartCom<Range>.Wrap(rg).Detach()!;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static void ClearHeaderMarkerByKey(Excel.Workbook wb, string headerKey)
+        {
+            try
+            {
+                using var wbn = SmartCom<Names>.Wrap(wb.Names);
+                TryDeleteName(wbn.Value!, headerKey);
+            }
+            catch { }
+        }
+
         internal static bool IsSameRange(Excel.Range a, Excel.Range b)
             => a.Worksheet.Name == b.Worksheet.Name && a.Row == b.Row && a.Column == b.Column
                && a.Rows.Count == b.Rows.Count && a.Columns.Count == b.Columns.Count;
@@ -1020,6 +1050,140 @@ namespace XQLite.AddIn
                     map[name] = name;
             }
             return map;
+        }
+
+        // ───────────────────────── 여기부터: 시트 리네임/삭제 처리 추가 ─────────────────────────
+
+        /// <summary>
+        /// (이벤트 훅) 시트 이름이 변경될 때 호출.
+        /// - 서버 테이블명 rename (성공 시 로컬 메타 갱신)
+        /// - 헤더 마커 이름(_XQL_HDR_*)도 old→new로 재발급
+        /// </summary>
+        /// <param name="ws">변경된 Worksheet (이 시점엔 ws.Name == newName)</param>
+        /// <param name="oldName">이전 시트명</param>
+        /// <param name="newName">새 시트명</param>
+        /// <param name="tryRenameTable">서버 콜백 (oldTable, newTable) => true/false</param>
+        /// <returns>처리 성공 여부(부분성공도 true)</returns>
+        internal bool HandleSheetRenamed(Excel.Worksheet ws, string oldName, string newName, Func<string, string, bool>? tryRenameTable)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(oldName) || string.IsNullOrWhiteSpace(newName)) return false;
+                var wb = (Excel.Workbook)ws.Parent;
+
+                // 1) 메타: old 키를 new 키로 이전 (존재시)
+                string oldTable = oldName;
+                if (_sheets.TryGetValue(oldName, out var meta))
+                {
+                    oldTable = string.IsNullOrWhiteSpace(meta.TableName) ? oldName : meta.TableName;
+                }
+
+                // 2) 서버 rename 우선 시도
+                try
+                {
+                    if (tryRenameTable != null)
+                    {
+                        // 서버 rename 실패하더라도 로컬은 계속(부분 성공 허용)
+                        _ = tryRenameTable(oldTable, newName);
+                    }
+                }
+                catch { /* ignore server error */ }
+
+                // 3) 헤더 마커 이름 키도 교체: _XQL_HDR_old → _XQL_HDR_new
+                var oldKey = HeaderNameOf(oldName);
+                var newKey = HeaderNameOf(newName);
+                if (TryGetHeaderMarkerByKey(wb, oldKey, out var oldHeaderRange))
+                {
+                    // 동일 범위로 새 이름 추가 후 구 키 삭제
+                    try
+                    {
+                        using var wbn = SmartCom<Names>.Wrap(wb.Names);
+                        var sheetName = ws.Name.Replace("'", "''");
+                        var addr = oldHeaderRange.Address[true, true, Excel.XlReferenceStyle.xlA1, false];
+                        var refersTo = $"='{sheetName}'!{addr}";
+                        // 새 키 생성
+                        using var _ = SmartCom<Name>.Wrap(wbn.Value!.Add(Name: newKey, RefersTo: refersTo));
+                        // 구 키 제거
+                        ClearHeaderMarkerByKey(wb, oldKey);
+                        try
+                        {
+                            var nm = TryFindName(wbn.Value!, newKey);
+                            if (nm != null) nm.Visible = false;
+                        }
+                        catch { }
+                    }
+                    catch { /* fallback below */ }
+                }
+                else
+                {
+                    // 마커가 없으면 현 헤더 범위 계산해서 새 키로 생성
+                    try
+                    {
+                        var hdr = GetHeaderRange(ws);
+                        SetHeaderMarker(ws, hdr);
+                    }
+                    catch { }
+                }
+
+                // 4) 메타 레지스트리 키 이전/보정
+                if (_sheets.TryGetValue(oldName, out var metaOld))
+                {
+                    _sheets.Remove(oldName);
+                    metaOld.TableName = newName;
+                    _sheets[newName] = metaOld;
+                }
+                else
+                {
+                    // 없으면 생성해 두되 TableName=newName 으로 동기화
+                    var m = GetOrCreateSheet(newName);
+                    m.TableName = newName;
+                }
+
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// (이벤트 훅) 시트가 제거될 때 호출.
+        /// - 서버 테이블 drop
+        /// - 헤더 마커/메타 엔트리 정리
+        /// </summary>
+        internal bool HandleSheetDeleted(Excel.Workbook wb, string sheetName, Func<string, bool>? tryDropTable)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(sheetName)) return false;
+
+                string table = sheetName;
+                if (_sheets.TryGetValue(sheetName, out var meta))
+                {
+                    table = string.IsNullOrWhiteSpace(meta.TableName) ? sheetName : meta.TableName;
+                }
+
+                // 1) 서버 테이블 삭제
+                try
+                {
+                    if (tryDropTable != null)
+                        _ = tryDropTable(table);
+                }
+                catch { /* ignore server error */ }
+
+                // 2) 헤더 마커 제거
+                ClearHeaderMarkerByKey(wb, HeaderNameOf(sheetName));
+
+                // 3) 메타 레지스트리에서 제거
+                _sheets.Remove(sheetName);
+
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
     }
 }
