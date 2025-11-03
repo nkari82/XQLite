@@ -143,31 +143,13 @@ namespace XQLite.AddIn
                     using var appW = SmartCom<Excel.Application>.Wrap((Excel.Application)ExcelDnaUtil.Application);
                     if (appW.Value == null) return new Dictionary<string, string>(StringComparer.Ordinal);
 
-                    using var booksW = SmartCom<Workbooks>.Wrap(appW.Value.Workbooks);
-                    Excel.Workbook? wbHit = null;
-
-                    try
+                    Dictionary<string, string> kv = new(StringComparer.Ordinal);
+                    _ = XqlCommon.WithWorkbook(appW.Value, workbookFullName, wb =>
                     {
-                        int count = booksW.Value?.Count ?? 0;
-                        for (int i = 1; i <= count; i++)
-                        {
-                            Excel.Workbook? cur = null;
-                            try
-                            {
-                                cur = booksW.Value![i];
-                                if (string.Equals(cur.FullName, workbookFullName, StringComparison.OrdinalIgnoreCase))
-                                {
-                                    wbHit = cur; cur = null; break;
-                                }
-                            }
-                            finally { }
-                        }
-
-                        wbHit ??= appW.Value.ActiveWorkbook;
-                        return wbHit != null ? XqlSheet.StateReadAll(wbHit)
-                                             : new Dictionary<string, string>(StringComparer.Ordinal);
-                    }
-                    finally { }
+                        kv = XqlSheet.StateReadAll(wb);
+                        return 0;
+                    });
+                    return kv;
                 }).GetAwaiter().GetResult();
             }
             catch
@@ -265,14 +247,8 @@ namespace XQLite.AddIn
                     if (!HasAnyTableAdvanced(pr?.MaxByTable) && (pr?.Patches?.Count ?? 0) == 0)
                     {
                         // 그래도 MaxRowVersion/MaxByTable은 동기화
-                        if (pr?.MaxRowVersion > 0) InterlockedMax(ref _maxRowVersionGlobal, pr.MaxRowVersion);
-                        if (pr?.MaxByTable is { Count: > 0 })
-                        {
-                            foreach (var kv in pr.MaxByTable)
-                                _maxRowVersionByTable.AddOrUpdate(kv.Key, kv.Value, (_, oldv) => Math.Max(oldv, kv.Value));
-                            var maxAmong = _maxRowVersionByTable.Count > 0 ? _maxRowVersionByTable.Values.Max() : 0;
-                            if (maxAmong > 0) InterlockedMax(ref _maxRowVersionGlobal, maxAmong);
-                        }
+                        UpdateVersions(ref _maxRowVersionGlobal, _maxRowVersionByTable, pr?.MaxRowVersion, pr?.MaxByTable);
+
                         _pullErr = 0; _pullBackoffUntilMs = 0;
                         _state.LastMaxRowVersion = MaxRowVersion; PersistState();
                         return; // ✅ UI를 건드리지 않고 끝
@@ -283,15 +259,7 @@ namespace XQLite.AddIn
                     if (filtered is { Count: > 0 })
                         XqlSheetView.ApplyPlanAndPatches(null, filtered);
 
-                    // 버전 갱신
-                    if (pr?.MaxRowVersion > 0) InterlockedMax(ref _maxRowVersionGlobal, pr.MaxRowVersion);
-                    if (pr?.MaxByTable is { Count: > 0 })
-                    {
-                        foreach (var kv in pr.MaxByTable)
-                            _maxRowVersionByTable.AddOrUpdate(kv.Key, kv.Value, (_, oldv) => Math.Max(oldv, kv.Value));
-                        var maxAmong = _maxRowVersionByTable.Count > 0 ? _maxRowVersionByTable.Values.Max() : 0;
-                        if (maxAmong > 0) InterlockedMax(ref _maxRowVersionGlobal, maxAmong);
-                    }
+                    UpdateVersions(ref _maxRowVersionGlobal, _maxRowVersionByTable, pr?.MaxRowVersion, pr?.MaxByTable);
 
                     _pullErr = 0; _pullBackoffUntilMs = 0;
                     _state.LastMaxRowVersion = MaxRowVersion; PersistState();
@@ -436,6 +404,7 @@ namespace XQLite.AddIn
         // ----- 내부 유틸/헬퍼 -----
 
         private static string Key(EditCell e) => $"{e.Table}\n{XqlCommon.ValueToString(e.RowKey)}\n{e.Column}";
+        private static string Key(string table, object rowKey, string column) => $"{table}\n{XqlCommon.ValueToString(rowKey)}\n{column}";
 
         private bool IsSameAsLast(string k, string? v)
             => _lastPushedLru.TryGetValue(k, out var ent) && ent.val == v;
@@ -465,6 +434,14 @@ namespace XQLite.AddIn
             }
         }
 
+        // LRU 래퍼(가독성)
+        private bool TryGetLastSentValue(string key, out string? val)
+        {
+            if (_lastPushedLru.TryGetValue(key, out var ent)) { val = ent.val; return true; }
+            val = null; return false;
+        }
+        private void SetLastSentValue(string key, string? val) => RememberPushed(key, val);
+
         private void PersistState()
         {
             try
@@ -492,30 +469,11 @@ namespace XQLite.AddIn
                     using var appW = SmartCom<Excel.Application>.Wrap((Excel.Application)ExcelDnaUtil.Application);
                     if (appW.Value == null) return 0;
 
-                    using var booksW = SmartCom<Workbooks>.Wrap(appW.Value.Workbooks);
-                    Excel.Workbook? wbHit = null;
-
-                    try
+                    _ = XqlCommon.WithWorkbook(appW.Value, _workbookFullName, wb =>
                     {
-                        int count = booksW.Value?.Count ?? 0;
-                        for (int i = 1; i <= count; i++)
-                        {
-                            Excel.Workbook? cur = null;
-                            try
-                            {
-                                cur = booksW.Value![i];
-                                if (string.Equals(cur.FullName, _workbookFullName, StringComparison.OrdinalIgnoreCase))
-                                {
-                                    wbHit = cur; cur = null; break;
-                                }
-                            }
-                            finally { }
-                        }
-
-                        wbHit ??= appW.Value.ActiveWorkbook;
-                        if (wbHit != null) XqlSheet.StateSetMany(wbHit, kv);
-                    }
-                    finally { }
+                        XqlSheet.StateSetMany(wb, kv);
+                        return 0;
+                    });
                     return 0;
                 });
             }
@@ -568,6 +526,99 @@ namespace XQLite.AddIn
             }
         }
 
+        // ===== 단일 파이프라인: 한 번에 디듀프/스킵/전송/사후처리 =====
+        private async Task<int> ProcessPendingEditsOnce(int maxBatch)
+        {
+            // 1) 큐에서 뽑기
+            var pulled = new List<EditCell>(Math.Min(maxBatch * 2, 4096));
+            for (int i = 0; i < maxBatch && _outbox.TryDequeue(out var e); i++)
+                pulled.Add(e);
+            if (pulled.Count == 0) return 0;
+
+            // 2) 전송중 키는 보류 재큐, 키별 최신값만 남김
+            var sendMap = new Dictionary<string, EditCell>(pulled.Count, StringComparer.Ordinal);
+            var defer = new List<EditCell>(pulled.Count);
+            foreach (var e in pulled)
+            {
+                var key = Key(e);
+                if (_pendingKeys.ContainsKey(key)) { defer.Add(e); continue; }
+                sendMap[key] = e; // 최신값 우선
+            }
+            foreach (var d in defer) _outbox.Enqueue(d);
+
+            // 3) “직전 성공 값”과 동일하면 스킵(정규화 값 기준)
+            var toSend = new List<EditCell>(sendMap.Count);
+            foreach (var kv in sendMap)
+            {
+                var e = kv.Value;
+                var norm = XqlCommon.Canonicalize(e.Value);
+                if (TryGetLastSentValue(kv.Key, out var last) && last == norm) continue;
+                toSend.Add(new EditCell(e.Table, e.RowKey, e.Column, e.Value));
+            }
+            if (toSend.Count == 0) return 0;
+
+            // 4) pending 마킹
+            foreach (var e in toSend) _pendingKeys.TryAdd(Key(e), 1);
+
+            UpsertResult? resp = null;
+            bool success = false;
+
+            try
+            {
+                resp = await _backend.UpsertCells(toSend, _cts.Token).ConfigureAwait(false);
+
+                // 에러/컨플릭트는 충돌큐 적재
+                if (resp?.Errors is { Count: > 0 })
+                    foreach (var err in resp.Errors) PushConflict(Conflict.System("upsert", err));
+                if (resp?.Conflicts is { Count: > 0 })
+                    foreach (var cf in resp.Conflicts) PushConflict(cf);
+
+                success = !((resp?.Errors?.Count ?? 0) > 0 || (resp?.Conflicts?.Count ?? 0) > 0);
+
+                // 버전 갱신
+                if (resp?.MaxRowVersion > 0)
+                    InterlockedMax(ref _maxRowVersionGlobal, resp.MaxRowVersion);
+                if (resp?.MaxByTable is { Count: > 0 })
+                {
+                    foreach (var t in resp.MaxByTable)
+                        _maxRowVersionByTable.AddOrUpdate(t.Key, t.Value, (_, oldv) => Math.Max(oldv, t.Value));
+                    var maxAmong = _maxRowVersionByTable.Count > 0 ? _maxRowVersionByTable.Values.Max() : 0;
+                    if (maxAmong > 0) InterlockedMax(ref _maxRowVersionGlobal, maxAmong);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // 전체 재큐
+                foreach (var e in toSend) _outbox.Enqueue(e);
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                foreach (var e in toSend) _outbox.Enqueue(e);
+                PushConflict(Conflict.System("upsert.core", ex.Message));
+                success = false;
+            }
+            finally
+            {
+                foreach (var e in toSend) _pendingKeys.TryRemove(Key(e), out _);
+            }
+
+            if (!success)
+            {
+                // 실패시 이미 재큐 완료
+                return 0;
+            }
+
+            // 5) 성공: “직전 성공 값” 기억(LRU)
+            foreach (var e in toSend)
+                SetLastSentValue(Key(e), XqlCommon.Canonicalize(e.Value));
+
+            // 상태 저장(간헐)
+            PersistState();
+
+            return toSend.Count;
+        }
+
         private async Task FlushUpsertsCore()
         {
             try
@@ -577,83 +628,10 @@ namespace XQLite.AddIn
                 long deadline = XqlCommon.NowMs() + UPSERT_SLICE_MS;
                 do
                 {
-                    var batch = DrainDedupCells(_outbox, UPSERT_CHUNK);
-                    if (batch.Count == 0) break;
-
-                    // 전송 전에 pending 마킹
-                    var keys = new List<string>(batch.Count);
-                    foreach (var e in batch)
-                    {
-                        var k = Key(e);
-                        keys.Add(k);
-                        _pendingKeys.TryAdd(k, 1);
-                    }
-
-                    bool success = false;
-                    UpsertResult? resp = null;
-
-                    try
-                    {
-                        resp = await _backend.UpsertCells(batch, _cts.Token).ConfigureAwait(false);
-
-                        var hasErrors = resp?.Errors is { Count: > 0 };
-                        var hasConflicts = resp?.Conflicts is { Count: > 0 };
-                        success = !(hasErrors || hasConflicts);
-
-                        if (hasErrors)
-                            foreach (var e in resp!.Errors!)
-                                PushConflict(Conflict.System("upsert", e));
-
-                        if (hasConflicts)
-                            foreach (var c in resp!.Conflicts!)
-                                PushConflict(c);
-
-                        // 버전 갱신(전역 + per-table 선택적)
-                        if (resp?.MaxRowVersion > 0)
-                            InterlockedMax(ref _maxRowVersionGlobal, resp.MaxRowVersion);
-
-                        if (resp?.MaxByTable is { Count: > 0 })
-                        {
-                            foreach (var kv in resp.MaxByTable)
-                                _maxRowVersionByTable.AddOrUpdate(kv.Key, kv.Value, (_, __) => Math.Max(__, kv.Value));
-
-                            var maxAmongTables = _maxRowVersionByTable.Count > 0 ? _maxRowVersionByTable.Values.Max() : 0;
-                            if (maxAmongTables > 0)
-                                InterlockedMax(ref _maxRowVersionGlobal, maxAmongTables);
-                        }
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        Requeue(_outbox, batch);
-                        return;
-                    }
-                    catch (Exception ex)
-                    {
-                        Requeue(_outbox, batch);
-                        PushConflict(Conflict.System("upsert.core", ex.Message));
-                        success = false;
-                    }
-                    finally
-                    {
-                        // pending 해제 (성공/실패 공통)
-                        foreach (var k in keys) _pendingKeys.TryRemove(k, out _);
-                    }
-
-                    if (!success)
-                    {
-                        // 보수적: 실패/컨플릭트 시 전체 재큐
-                        Requeue(_outbox, batch);
-                        break;
-                    }
-
-                    // 성공: LRU 갱신
-                    foreach (var e in batch)
-                        RememberPushed(Key(e), XqlCommon.Canonicalize(e.Value));
-
-                    // 상태 저장(간헐)
-                    PersistState();
-
-                } while (!_outbox.IsEmpty && XqlCommon.NowMs() < deadline);
+                    var pushed = await ProcessPendingEditsOnce(UPSERT_CHUNK).ConfigureAwait(false);
+                    if (pushed == 0) break;
+                }
+                while (!_outbox.IsEmpty && XqlCommon.NowMs() < deadline);
             }
             catch (Exception ex)
             {
@@ -728,43 +706,44 @@ namespace XQLite.AddIn
             }
         }
 
-        // ----- 배치 빌드/재큐 -----
+        internal static void UpdateVersions(
+            ref long globalMax,
+            System.Collections.Concurrent.ConcurrentDictionary<string, long> perTable,
+            long? incomingGlobal,
+            IReadOnlyDictionary<string, long>? incomingByTable)
+        {
+            try
+            {
+                if (incomingByTable is { Count: > 0 })
+                {
+                    foreach (var kv in incomingByTable)
+                        perTable.AddOrUpdate(kv.Key, kv.Value, (_, oldv) => Math.Max(oldv, kv.Value));
+                }
 
+                // 전역 후보 = (기존 globalMax, incomingGlobal, perTable.Values.Max()) 중 최댓값
+                long maxAmongTables = 0;
+                try { if (perTable.Count > 0) maxAmongTables = perTable.Values.Max(); } catch { }
+
+                long best = Math.Max(globalMax, Math.Max(incomingGlobal ?? 0, maxAmongTables));
+                if (best > globalMax)
+                {
+                    long cur;
+                    do
+                    {
+                        cur = System.Threading.Volatile.Read(ref globalMax);
+                        if (best <= cur) break;
+                    }
+                    while (System.Threading.Interlocked.CompareExchange(ref globalMax, best, cur) != cur);
+                }
+            }
+            catch { /* 무음 */ }
+        }
+
+        // ----- 배치 빌드/재큐 -----
         private static void Requeue(ConcurrentQueue<EditCell> q, List<EditCell> items)
         {
             foreach (var e in items)
                 q.Enqueue(e);
-        }
-
-        /// <summary>
-        /// 큐에서 최대 max개를 꺼내면서
-        /// 1) 전송 중인 키는 제외하고 지연 재큐
-        /// 2) 같은 키는 마지막(최신) 값만 남김
-        /// </summary>
-        private List<EditCell> DrainDedupCells(ConcurrentQueue<EditCell> q, int max)
-        {
-            var temp = new List<EditCell>(Math.Min(max * 2, 4096));
-            for (int i = 0; i < max && q.TryDequeue(out var e); i++) temp.Add(e);
-            if (temp.Count == 0) return temp;
-
-            var defer = new List<EditCell>(temp.Count);
-            var map = new Dictionary<string, EditCell>(temp.Count, StringComparer.Ordinal);
-
-            foreach (var e in temp)
-            {
-                var k = Key(e);
-                if (_pendingKeys.ContainsKey(k))
-                {
-                    defer.Add(e); // 전송중: 이번 배치에서 제외
-                    continue;
-                }
-                map[k] = e; // 최신 값 우선
-            }
-
-            if (defer.Count > 0)
-                Requeue(q, defer);
-
-            return map.Values.ToList();
         }
 
         // ----- Excel UI 작업들 -----

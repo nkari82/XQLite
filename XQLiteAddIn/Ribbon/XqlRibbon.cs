@@ -167,22 +167,7 @@ namespace XQLite.AddIn
                 be.StateChanged += (_, __) =>
                     ExcelAsyncUtil.QueueAsMacro(() =>
                     {
-                        try { _ribbon?.InvalidateControl("btnStatus"); } catch { }
-                        try { _ribbon?.InvalidateControl("btnCommit"); } catch { }
-#pragma warning disable CS4014
-                        RefreshCommitEnabled(); // 반환값 사용 안 함
-#pragma warning restore CS4014
-                        try
-                        {
-                            // Interactive Excel이 사용자 입력을 허용하는지 대화상자 표시 중, 매크로 실행 중, 일부 편집 잠금 상태
-                            // Ready   내부 계산/ 렌더링 / 시트 전환 등 대기 중인지    셀 편집 중, 계산 중, 대화상자 열림, 파일 열기 직후 등
-                            var app = (Excel.Application)ExcelDnaUtil.Application;
-                            if (app.Interactive && app.Ready)
-                            {
-                                app.StatusBar = XqlStatus_GetLabel(null!);
-                            }
-                        }
-                        catch { }
+                        RefreshUi(statusButton: true, commitButton: true, commitEval: true, statusBar: true);
                     });
             }
 
@@ -530,7 +515,7 @@ namespace XQLite.AddIn
                     using var header = SmartCom<Excel.Range>.Wrap(XqlSheetView.ResolveHeader(ws.Value, sel?.Value, sheet));
                     if (header?.Value == null) { MessageBox.Show("헤더를 선택하거나 표 헤더에서 실행하세요.", "XQLite"); return 0; }
 
-                    using var hit = SmartCom<Excel.Range>.Wrap(sel?.Value != null ? SafeIntersect(ws.Value.Application, header.Value, sel.Value) : null);
+                    using var hit = SmartCom<Excel.Range>.Wrap(sel?.Value != null ? XqlCommon.Intersect(ws.Value.Application, header.Value, sel.Value) : null);
                     using var cell = SmartCom<Excel.Range>.Acquire(() =>
                         (Excel.Range)((hit?.Value != null && hit.Value.Cells.Count >= 1) ? hit.Value.Cells[1, 1] : header.Value.Cells[1, 1]));
 
@@ -564,10 +549,38 @@ namespace XQLite.AddIn
             });
         }
 
-        // ─────────────── helpers ───────────────
-        private static Excel.Range? SafeIntersect(Excel.Application app, Excel.Range a, Excel.Range b)
+        // XqlRibbon 내부 어딘가(Helpers 섹션) 추가
+        private void RefreshUi(bool statusButton = true, bool commitButton = true, bool commitEval = true, bool statusBar = true)
         {
-            try { return app.Intersect(a, b) as Excel.Range; } catch { return null; }
+            try
+            {
+                if (statusButton) _ribbon?.InvalidateControl("btnStatus");
+            }
+            catch { /* ignore */ }
+
+            try
+            {
+                if (commitButton) _ribbon?.InvalidateControl("btnCommit");
+            }
+            catch { /* ignore */ }
+
+            if (commitEval)
+            {
+#pragma warning disable CS4014
+                RefreshCommitEnabled(); // fire-and-forget
+#pragma warning restore CS4014
+            }
+
+            if (!statusBar) return;
+
+            try
+            {
+                var app = (Excel.Application)ExcelDnaUtil.Application;
+                if (app != null && app.Interactive && app.Ready)
+                    app.StatusBar = XqlStatus_GetLabel(null!);
+            }
+            catch { /* ignore */ }
         }
+
     }
 }

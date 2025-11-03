@@ -150,27 +150,8 @@ namespace XQLite.AddIn
 
             using (new XqlCommon.ExcelBatchScope(app))
             {
-                Excel.Range newHeaderRaw;
-                List<string> names;
-
-                // ✅ 스펙이 있으면 그 순서/구성으로 “강제 정렬”
-                if (spec is HeaderSpec s && s.Columns != null && s.Columns.Count > 0)
-                {
-                    newHeaderRaw = UpdateHeaderToColumns(ws, hdrW.Value!, sm, ws.Name, s.Columns);
-                    names = s.Columns.ToList();
-                }
-                else
-                {
-                    // ✅ 아니면 현 헤더를 정리: id 1열 보정 + 이름 재구성
-                    (newHeaderRaw, names) = EnsureIdFirstAndRebuildHeader(ws, hdrW.Value!, keyName);
-                    sheetSvc.EnsureColumns(ws.Name, names);
-                }
-
-                using var newHeaderW = SmartCom<Range>.Wrap(newHeaderRaw);
-
-                // 메타 컬럼 보장 + UI 적용 + 마커
-                ApplyHeaderUi(ws, newHeaderW.Value!, sm, withValidation: true);
-                XqlSheet.SetHeaderMarker(ws, newHeaderW.Value!);
+                var (finalHeader, names) =
+                    NormalizeHeaderAndMark(ws, hdrW.Value!, sm, ws.Name, (spec as HeaderSpec?)?.Columns);
             }
 
             InvalidateHeaderCache(ws.Name);
@@ -322,7 +303,7 @@ namespace XQLite.AddIn
             try { sel = (Excel.Range)ws.Application.Selection; } catch { }
             if (sel == null) return false;
 
-            var inter = XqlCommon.IntersectSafe(ws, hdr, sel);
+            var inter = XqlCommon.Intersect(ws, hdr, sel);
             if (inter == null) return false;
 
             int cells = 1;
@@ -442,7 +423,7 @@ namespace XQLite.AddIn
                     var hdr = lo?.HeaderRowRange;
                     if (hdr != null)
                     {
-                        using var hit = SmartCom<Range>.Wrap(XqlCommon.IntersectSafe(ws, hdr, target));
+                        using var hit = SmartCom<Range>.Wrap(XqlCommon.Intersect(ws, hdr, target));
                         isHeaderEdit = hit.Value != null;
                     }
                 }
@@ -497,34 +478,8 @@ namespace XQLite.AddIn
 
                 try { if (h.Value != null) h.Value.Locked = isIdCol; } catch { }
 
-                Excel.Range? target = null;
                 int absColForThis = hdrCol0 + i - 1;
-
-                if (lo?.DataBodyRange != null)
-                {
-                    try
-                    {
-                        var body = lo.DataBodyRange;
-                        if (body != null && body.Rows.Count > 0)
-                        {
-                            int rel = absColForThis - body.Column + 1;
-                            if (rel >= 1 && rel <= body.Columns.Count)
-                                target = (Excel.Range)body.Columns[rel];
-                        }
-                    }
-                    catch { target = null; }
-                }
-
-                if (target == null)
-                {
-                    try
-                    {
-                        var tl = (Excel.Range)ws.Cells[firstDataRow, absColForThis];
-                        var br = (Excel.Range)ws.Cells[Math.Max(firstDataRow, lastDataRow), absColForThis];
-                        target = ws.Range[tl, br];
-                    }
-                    catch { target = null; }
-                }
+                var target = ResolveColumnDataRange(ws, header, lo, absColForThis, firstDataRow, lastDataRow);
 
                 if (target != null && target.Rows.Count > 0)
                 {
@@ -851,6 +806,64 @@ namespace XQLite.AddIn
 
                 return (object?)null;
             });
+        }
+
+        private static Excel.Range? ResolveColumnDataRange(
+            Excel.Worksheet ws, Excel.Range header, Excel.ListObject? lo, int absCol,
+            int firstDataRow, int lastDataRow)
+        {
+            // 테이블 바디 우선
+            if (lo?.DataBodyRange != null)
+            {
+                try
+                {
+                    var body = lo.DataBodyRange;
+                    if (body != null && body.Rows.Count > 0)
+                    {
+                        int rel = absCol - body.Column + 1;
+                        if (rel >= 1 && rel <= body.Columns.Count)
+                            return (Excel.Range)body.Columns[rel];
+                    }
+                }
+                catch { /* ignore */ }
+            }
+
+            // 일반 범위
+            try
+            {
+                var tl = (Excel.Range)ws.Cells[firstDataRow, absCol];
+                var br = (Excel.Range)ws.Cells[Math.Max(firstDataRow, lastDataRow), absCol];
+                return ws.Range[tl, br];
+            }
+            catch { return null; }
+        }
+
+        // XqlSheetView 내부, private helpers 영역
+        private static (Excel.Range header, List<string> names) NormalizeHeaderAndMark(
+            Excel.Worksheet ws, Excel.Range currentHeader, XqlSheet.Meta smeta,
+            string tableName, IList<string>? specColumnsOrNull)
+        {
+            // 1) 헤더 구성 확정: 스펙 우선, 없으면 id 1열 보정 + 이름 재구성
+            Excel.Range newHeader;
+            List<string> names;
+
+            if (specColumnsOrNull is { Count: > 0 })
+            {
+                newHeader = UpdateHeaderToColumns(ws, currentHeader, smeta, tableName, specColumnsOrNull);
+                names = specColumnsOrNull.ToList();
+            }
+            else
+            {
+                var keyName = string.IsNullOrWhiteSpace(smeta.KeyColumn) ? "id" : smeta.KeyColumn!;
+                (newHeader, names) = EnsureIdFirstAndRebuildHeader(ws, currentHeader, keyName);
+                XqlAddIn.Sheet?.EnsureColumns(ws.Name, names);
+            }
+
+            // 2) UI + 마커 일괄
+            ApplyHeaderUi(ws, newHeader, smeta, withValidation: true);
+            XqlSheet.SetHeaderMarker(ws, newHeader);
+
+            return (newHeader, names);
         }
 
         /// <summary>

@@ -475,12 +475,6 @@ namespace XQLite.AddIn
             catch { return false; }
         }
 
-        internal static Excel.Range? IntersectSafe(Excel.Worksheet ws, Excel.Range a, Excel.Range b)
-        {
-            try { return ws.Application.Intersect(a, b); }
-            catch { return null; }
-        }
-
         /// <summary>
         /// Excel 화면/이벤트/알림을 일시적으로 끄고, 계산을 수동으로 전환하는 배치 스코프.
         /// 캡처에 성공한 속성만 복구합니다.
@@ -705,6 +699,115 @@ namespace XQLite.AddIn
                 ZipFile.CreateFromDirectory(dir, outZip, CompressionLevel.Fastest, includeBaseDirectory: false);
             }
             catch { }
+        }
+
+        /// <summary>
+        /// FullName 일치 워크북을 우선 찾고, 없으면 ActiveWorkbook을 반환.
+        /// 실패 시 null. SmartCom으로 감싸지지 않은 RCW를 반환하니 호출측에서 SmartCom으로 감싸서 쓰세요.
+        /// </summary>
+        internal static Excel.Workbook? FindWorkbookByFullNameOrActive(Excel.Application app, string? fullName)
+        {
+            Excel.Workbook? wbHit = null;
+            try
+            {
+                using var booksW = SmartCom<Excel.Workbooks>.Wrap(app.Workbooks);
+                int count = booksW.Value?.Count ?? 0;
+
+                // FullName으로 스캔
+                if (!string.IsNullOrWhiteSpace(fullName) && count > 0)
+                {
+                    for (int i = 1; i <= count; i++)
+                    {
+                        Excel.Workbook? cur = null;
+                        try
+                        {
+                            cur = booksW.Value![i];
+                            if (string.Equals(cur.FullName, fullName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                wbHit = cur; cur = null; break;
+                            }
+                        }
+                        finally { /* cur는 RCW라 해제는 SmartCom가 아님 → GC 위임 */ }
+                    }
+                }
+
+                // 못 찾았으면 ActiveWorkbook
+                wbHit ??= app.ActiveWorkbook;
+            }
+            catch { /* ignore */ }
+            return wbHit;
+        }
+
+        /// <summary>
+        /// 워크북을 찾아 함수 f를 실행(예: 상태 K/V 읽기·쓰기). 실패 시 0 반환.
+        /// 내부에서 Excel 스레드 마샬링은 하지 않습니다(필요하면 바깥에서 OnExcelThreadAsync로 감싸세요).
+        /// </summary>
+        internal static int WithWorkbook(Excel.Application app, string? fullName, Func<Excel.Workbook, int> f)
+        {
+            Excel.Workbook? wb = null;
+            try
+            {
+                wb = FindWorkbookByFullNameOrActive(app, fullName);
+                if (wb == null) return 0;
+                return f(wb);
+            }
+            catch { return 0; }
+        }
+
+        // header: 헤더 1행 Range, firstDataRow = header.Row + 1, headerColCount = header.Columns.Count
+        internal static int TryGetLastDataRow(Excel.Worksheet ws, Excel.Range header, int firstDataRow, int headerColCount)
+        {
+            if (ws == null || header == null) return firstDataRow;
+            int last = firstDataRow - 1;
+
+            try
+            {
+                var lo = XqlSheet.FindListObjectContaining(ws, header);
+                var body = lo?.DataBodyRange;
+                if (body != null && body.Rows.Count > 0)
+                    return body.Row + body.Rows.Count - 1;
+            }
+            catch { /* ignore */ }
+
+            for (int c = 0; c < Math.Max(1, headerColCount); c++)
+            {
+                try
+                {
+                    int absCol = header.Column + c;
+                    using var lastCell = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)ws.Cells[ws.Rows.Count, absCol]);
+                    using var hit = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)lastCell.Value!.End[Excel.XlDirection.xlUp]);
+                    if (hit?.Value != null)
+                    {
+                        int candidate = hit.Value.Row;
+                        if (candidate >= firstDataRow && candidate > last) last = candidate;
+                    }
+                }
+                catch { /* per-col ignore */ }
+            }
+
+            if (last < firstDataRow)
+            {
+                try
+                {
+                    using var used = SmartCom<Excel.Range>.Wrap(ws.UsedRange);
+                    try { _ = used?.Value?.Address[true, true, Excel.XlReferenceStyle.xlA1, false]; } catch { }
+                    int usedLast = (used?.Value?.Row ?? 1) + (used?.Value?.Rows.Count ?? 1) - 1;
+                    last = Math.Max(last, usedLast);
+                }
+                catch { }
+            }
+            return Math.Max(last, firstDataRow);
+        }
+
+
+        internal static Excel.Range? Intersect(Excel.Application app, Excel.Range a, Excel.Range b)
+        {
+            try { return app.Intersect(a, b) as Excel.Range; } catch { return null; }
+        }
+
+        internal static Excel.Range? Intersect(Excel.Worksheet ws, Excel.Range a, Excel.Range b)
+        {
+            try { return ws.Application.Intersect(a, b); } catch { return null; }
         }
 
         // =====================================================================

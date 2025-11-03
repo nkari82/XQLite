@@ -1,4 +1,4 @@
-﻿// XqlBackup.cs — SmartCom<T> 적용
+﻿// XqlBackup.cs — SmartCom<T> 적용 + 단일 열거 함수로 정리
 using ExcelDna.Integration;
 using Newtonsoft.Json;
 using System;
@@ -33,9 +33,6 @@ namespace XQLite.AddIn
 
         // ============================================================
         // 1) Diagnostics Export
-        //   - meta.json
-        //   - sheets/*.csv
-        //   - server/meta.json, server/audit_log.json (가능시)
         // ============================================================
         public async Task ExportDiagnostics(string outZipPath)
         {
@@ -93,8 +90,6 @@ namespace XQLite.AddIn
 
         // ============================================================
         // 2) Recover
-        //   - 원칙: Excel 파일 = 동기화된 DB 원본
-        //   - 절차: 스키마 생성/보강 → 배치 업서트 → (신규) id 배정 반영 → 요약
         // ============================================================
         public async Task RecoverFromExcel(int batchSize = 500)
         {
@@ -105,13 +100,11 @@ namespace XQLite.AddIn
                 // 요약 집계 시작
                 XqlSheetView.RecoverSummaryBegin();
 
-                foreach (var sheetName in GetWorkbookSheets(app))
+                foreach (var (sheetName, sm) in EnumerateRegisteredSheets(app))
                 {
-                    if (!_sheet.TryGetSheet(sheetName, out var sm)) continue;
-
                     await EnsureTableSchema(sheetName, sm).ConfigureAwait(false);
 
-                    // 표/헤더 스냅샷 + 행 로딩 (Excel 스레드 접근은 내부에서만)
+                    // 표/헤더 스냅샷 + 행 로딩
                     var snap = ReadSheetSnapshot(app, sheetName, sm);
                     if (snap.Rows.Count == 0) continue;
 
@@ -154,10 +147,10 @@ namespace XQLite.AddIn
                             catch { /* 시트가 닫혔거나 사용자가 이동한 경우 무시 */ }
                         }
 
-                        // 요약
+                        // 요약 (업서트한 '셀' 개수 기준)
                         int conflicts = res?.Conflicts?.Count ?? 0;
                         int errors = res?.Errors?.Count ?? 0;
-                        int affected = edits.Count; // 업서트한 '셀' 개수
+                        int affected = edits.Count;
                         XqlSheetView.RecoverSummaryPush(table, affected, conflicts, errors);
                     }
                 }
@@ -172,7 +165,6 @@ namespace XQLite.AddIn
 
         // ============================================================
         // 3) Export DB (가능한 경우)
-        //   - 서버 풀 덤프가 없다면 CSV 기반 진단 zip과 동일하게 동작
         // ============================================================
         public async Task ExportDb(string outZipPath)
         {
@@ -274,21 +266,12 @@ namespace XQLite.AddIn
 
             using var used = SmartCom<Excel.Range>.Wrap(ws.Value.UsedRange);
 
-            // 헤더 탐색: 마커 → 표 헤더 → 폴백
-            using var header = SmartCom<Excel.Range>.Acquire(() =>
-            {
-                if (XqlSheet.TryGetHeaderMarker(ws.Value, out var mk)) return mk;
-                Excel.ListObject? lo = null;
-                try { lo = ws.Value.ListObjects?.Count > 0 ? ws.Value.ListObjects[1] : null; }
-                catch { lo = null; }
-                if (lo?.HeaderRowRange != null) return lo.HeaderRowRange;
-                return XqlSheet.GetHeaderRange(ws.Value);
-            });
-
+            // ✅ 헤더 탐색은 공용 함수 재사용: 중복 제거
+            using var header = SmartCom<Excel.Range>.Wrap(XqlSheetView.GetHeaderOrFallback(ws.Value!));
             if (header?.Value == null) return snap;
 
-            // UsedRange 끝 행 계산 (Value 접근 전 Address-touch는 SmartCom 필요 없음)
-            int lastRow = 0;
+            // UsedRange 끝 행 계산 (Address touch)
+            int lastRow;
             try { lastRow = used?.Value != null ? (used.Value.Row + used.Value.Rows.Count - 1) : (ws.Value.UsedRange.Row + ws.Value.UsedRange.Rows.Count - 1); }
             catch { lastRow = ws.Value.UsedRange.Row + ws.Value.UsedRange.Rows.Count - 1; }
 
@@ -399,11 +382,12 @@ namespace XQLite.AddIn
         private string SerializeMeta()
         {
             var meta = new Dictionary<string, object?>(StringComparer.Ordinal);
-            // 시트별 메타
+            var app = (Excel.Application)ExcelDnaUtil.Application;
+
+            // 시트별 메타 — 등록된 시트만 단일 열거로 수집
             var sheets = new List<object>();
-            foreach (var name in GetAllRegisteredSheets())
+            foreach (var (name, sm) in EnumerateRegisteredSheets(app))
             {
-                if (!_sheet.TryGetSheet(name, out var sm)) continue;
                 var cols = sm.Columns.Select(kv => new
                 {
                     name = kv.Key,
@@ -426,9 +410,8 @@ namespace XQLite.AddIn
         private void ExportAllSheetsCsv(string outDir)
         {
             var app = (Excel.Application)ExcelDnaUtil.Application;
-            foreach (var sheetName in GetWorkbookSheets(app))
+            foreach (var (sheetName, sm) in EnumerateRegisteredSheets(app))
             {
-                if (!_sheet.TryGetSheet(sheetName, out var sm)) continue;
                 var snap = ReadSheetSnapshot(app, sheetName, sm);
                 var rows = snap.Rows.Select(r => r.Values).ToList();
                 var outPath = Path.Combine(outDir, $"{SafeFileName(sheetName)}.csv");
@@ -436,29 +419,24 @@ namespace XQLite.AddIn
             }
         }
 
-        private static IEnumerable<string> GetWorkbookSheets(Excel.Application app)
+        /// <summary>
+        /// 워크북의 “등록된 메타가 있는” 시트만 단일 경로로 열거.
+        /// (중복: GetWorkbookSheets + GetAllRegisteredSheets → 하나로 통합)
+        /// </summary>
+        private IEnumerable<(string SheetName, XqlSheet.Meta Meta)> EnumerateRegisteredSheets(Excel.Application app)
         {
-            var list = new List<string>();
             using var sheets = SmartCom<Excel.Sheets>.Wrap(app.Worksheets);
-            try
+            int count = 0;
+            try { count = sheets?.Value?.Count ?? 0; } catch { count = 0; }
+            for (int i = 1; i <= count; i++)
             {
-                int count = sheets?.Value?.Count ?? 0;
-                for (int i = 1; i <= count; i++)
-                {
-                    using var w = SmartCom<Excel.Worksheet>.Acquire(() => (Excel.Worksheet?)sheets!.Value![i]);
-                    if (w?.Value != null) list.Add(w.Value.Name);
-                }
-            }
-            catch { /* ignore */ }
-            return list;
-        }
+                using var w = SmartCom<Excel.Worksheet>.Acquire(() => (Excel.Worksheet?)sheets!.Value![i]);
+                var name = w?.Value?.Name;
+                if (string.IsNullOrWhiteSpace(name)) continue;
 
-        private IEnumerable<string> GetAllRegisteredSheets()
-        {
-            // 워크북 시트명과 메타 매칭
-            var app = (Excel.Application)ExcelDnaUtil.Application;
-            foreach (var name in GetWorkbookSheets(app))
-                if (_sheet.TryGetSheet(name, out _)) yield return name;
+                if (_sheet.TryGetSheet(name!, out var sm) && sm != null)
+                    yield return (name!, sm);
+            }
         }
 
         private static void WriteCsv(string path, List<Dictionary<string, object?>> rows)

@@ -137,7 +137,7 @@ namespace XQLite.AddIn
                         string colName;
                         if (hasHeader)
                         {
-                            var inter = XqlCommon.IntersectSafe(wsW.Value!, headerW.Value!, sel);
+                            var inter = XqlCommon.Intersect(wsW.Value!, headerW.Value!, sel);
                             if (inter != null && inter.Cells.Count == 1)
                             {
                                 // 헤더 한 칸을 찍은 경우 → 텍스트를 열 이름으로

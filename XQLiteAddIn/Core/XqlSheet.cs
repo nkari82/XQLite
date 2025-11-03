@@ -416,12 +416,12 @@ namespace XQLite.AddIn
                 bool hit = false;
                 if (header.Value != null)
                 {
-                    using var inter1 = SmartCom<Range>.Wrap(XqlCommon.IntersectSafe(ws, rng, header.Value));
+                    using var inter1 = SmartCom<Range>.Wrap(XqlCommon.Intersect(ws, rng, header.Value));
                     hit |= inter1.Value != null;
                 }
                 if (!hit && body.Value != null)
                 {
-                    using var inter2 = SmartCom<Range>.Wrap(XqlCommon.IntersectSafe(ws, rng, body.Value));
+                    using var inter2 = SmartCom<Range>.Wrap(XqlCommon.Intersect(ws, rng, body.Value));
                     hit |= inter2.Value != null;
                 }
                 if (hit) return lo;
