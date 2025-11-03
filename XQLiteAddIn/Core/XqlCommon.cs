@@ -30,7 +30,7 @@ namespace XQLite.AddIn
         /// - 비-UI 스레드 → QueueAsMacro로 hop
         /// - work 내부에서 획득한 COM은 반드시 ReleaseCom로 정리하세요.
         /// </summary>
-        public static Task<T> OnExcelThreadAsync<T>(
+        internal static Task<T> OnExcelThreadAsync<T>(
             Func<T> work,
             int? timeoutMs = null,
             CancellationToken ct = default)
@@ -83,7 +83,7 @@ namespace XQLite.AddIn
             return tcs.Task;
         }
 
-        public static Task OnExcelThreadAsync(Action work, int? timeoutMs = null, CancellationToken ct = default)
+        internal static Task OnExcelThreadAsync(Action work, int? timeoutMs = null, CancellationToken ct = default)
             => OnExcelThreadAsync<object?>(() => { work(); return null; }, timeoutMs, ct);
 
         /// <summary>
@@ -93,7 +93,7 @@ namespace XQLite.AddIn
         /// - applyOnUi   : 결과를 UI에 반영 (Excel 개체 접근 가능)
         /// 각 단계 사이에 CancellationToken을 체크합니다.
         /// </summary>
-        public static async Task BridgeAsync<TSnap, TResult>(
+        internal static async Task BridgeAsync<TSnap, TResult>(
             Func<TSnap> captureOnUi,
             Func<TSnap, CancellationToken, Task<TResult>> workOnBg,
             Action<TResult> applyOnUi,
@@ -149,13 +149,62 @@ namespace XQLite.AddIn
             }
         }
 
+        internal static int GetLastDataRowUnified(Excel.Worksheet ws, Excel.Range header, int firstDataRow, int headerColCount)
+        {
+            if (ws == null || header == null) return firstDataRow - 1;
+
+            // 1) 테이블이 있으면 DataBodyRange 우선
+            try
+            {
+                var lo = XqlSheet.FindListObjectContaining(ws, header);
+                var body = lo?.DataBodyRange;
+                if (body != null && body.Rows.Count > 0)
+                    return Math.Max(body.Row + body.Rows.Count - 1, firstDataRow - 1);
+            }
+            catch { /* ignore */ }
+
+            // 2) 각 컬럼 끝에서 위로 스캔
+            int last = firstDataRow - 1;
+            for (int i = 0; i < Math.Max(1, headerColCount); i++)
+            {
+                try
+                {
+                    int absCol = header.Column + i;
+                    using var lastCell = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)ws.Cells[ws.Rows.Count, absCol]);
+                    if (lastCell?.Value == null) continue;
+
+                    using var hit = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)lastCell.Value.End[Excel.XlDirection.xlUp]);
+                    if (hit?.Value == null) continue;
+
+                    int candidate = hit.Value.Row;
+                    if (candidate >= firstDataRow && candidate > last) last = candidate;
+                }
+                catch { /* per-col ignore */ }
+            }
+
+            // 3) 보조: UsedRange
+            if (last < firstDataRow)
+            {
+                try
+                {
+                    using var used = SmartCom<Excel.Range>.Wrap(ws.UsedRange);
+                    try { _ = used?.Value?.Address[true, true, Excel.XlReferenceStyle.xlA1, false]; } catch { }
+                    int usedLast = (used?.Value?.Row ?? 1) + (used?.Value?.Rows.Count ?? 1) - 1;
+                    last = Math.Max(last, usedLast);
+                }
+                catch { /* ignore */ }
+            }
+
+            return Math.Max(last, firstDataRow - 1);
+        }
+
         // =====================================================================
         // Time / Math
         // =====================================================================
 
-        public static long NowMs() => (Stopwatch.GetTimestamp() * 1000L) / Stopwatch.Frequency;
+        internal static long NowMs() => (Stopwatch.GetTimestamp() * 1000L) / Stopwatch.Frequency;
 
-        public static T Clamp<T>(T value, T min, T max) where T : IComparable<T>
+        internal static T Clamp<T>(T value, T min, T max) where T : IComparable<T>
         {
             if (min.CompareTo(max) > 0) (min, max) = (max, min);
             if (value.CompareTo(min) < 0) return min;
@@ -163,7 +212,7 @@ namespace XQLite.AddIn
             return value;
         }
 
-        public static void InterlockedMax(ref long target, long value)
+        internal static void InterlockedMax(ref long target, long value)
         {
             while (true)
             {
@@ -209,7 +258,7 @@ namespace XQLite.AddIn
             return needQuote ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
         }
 
-        public static string? ValueToString(object? v)
+        internal static string? ValueToString(object? v)
         {
             if (v == null || v is DBNull) return null;
 
@@ -237,7 +286,7 @@ namespace XQLite.AddIn
             }
         }
 
-        public static string? Canonicalize(object? v)
+        internal static string? Canonicalize(object? v)
         {
             if (v == null || v is DBNull) return null;
 

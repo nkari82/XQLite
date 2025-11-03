@@ -3,9 +3,10 @@ using ExcelDna.Integration;
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows.Forms;
+using static XQLite.AddIn.XqlCommon;
 using Excel = Microsoft.Office.Interop.Excel;
 using Timer = System.Threading.Timer;
-using static XQLite.AddIn.XqlCommon;
 
 namespace XQLite.AddIn
 {
@@ -105,81 +106,98 @@ namespace XQLite.AddIn
             catch { return false; }
         }
 
-        /// <summary>현재 선택의 컬럼을 상대키로 계산해 획득</summary>
-        public async Task<bool> AcquireCurrentColumn()
+        // 내부에서만 쓰이므로 internal 로 제한
+        internal async Task AcquireCurrent(bool wholeColumn)
         {
-            // 1) UI 스냅샷(키 계산)만 Excel 스레드에서
-            var key = await OnExcelThreadAsync<string?>(() =>
-            {
-                using var app = SmartCom<Excel.Application>.Wrap((Excel.Application)ExcelDnaUtil.Application);
-
-                using var rng = SmartCom<Excel.Range>.Wrap(app.Value?.Selection as Excel.Range);
-                if (rng?.Value == null) return null;
-
-                using var ws = SmartCom<Excel.Worksheet>.Wrap((Excel.Worksheet)rng.Value.Worksheet);
-                using var lo = SmartCom<Excel.ListObject>.Wrap(rng.Value.ListObject ?? XqlSheet.FindListObjectContaining(ws.Value!, rng.Value));
-                if (lo?.Value?.HeaderRowRange == null) return null;
-
-                // 선택 좌상단 기준 컬럼 인덱스
-                int colIndex = Math.Max(0, Math.Min(rng.Value.Column - lo.Value.HeaderRowRange.Column, lo.Value.ListColumns.Count - 1));
-
-                using var headerCell = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)lo.Value.HeaderRowRange.Cells[1, colIndex + 1]);
-                var headerName = (headerCell?.Value?.Value2 as string)?.Trim();
-                if (string.IsNullOrEmpty(headerName))
-                    headerName = ColumnIndexToLetter(headerCell!.Value!.Column);
-
-                string tableName = XqlTableNameMap.Map(lo.Value.Name, ws.Value!.Name);
-                int hRow = lo.Value.HeaderRowRange.Row;
-                int hCol = lo.Value.HeaderRowRange.Column;
-                int colOffset = colIndex;
-
-                return XqlSheet.ColumnKey(ws.Value!.Name, tableName, hRow, hCol, colOffset, headerName!);
-            }).ConfigureAwait(false);
-
-            if (string.IsNullOrEmpty(key)) return false;
-
-            // 2) 서버 호출은 백그라운드
             try
             {
-                await _backend.AcquireLock(key!, _nickname).ConfigureAwait(false);
-                return true;
+                // 1) Excel 선택 영역에서 리소스 키 도출
+                var app = (Excel.Application)ExcelDnaUtil.Application;
+                using var wsW = XqlCommon.SmartCom<Excel.Worksheet>.Wrap(app.ActiveSheet as Excel.Worksheet);
+                if (wsW.Value == null) { MessageBox.Show("워크시트를 찾을 수 없습니다.", "XQLite"); return; }
+
+                // 현재 선택
+                Excel.Range? sel = null;
+                try { sel = (Excel.Range)app.Selection; } catch { }
+                if (sel == null) { MessageBox.Show("선택 영역이 없습니다.", "XQLite"); return; }
+
+                // 헤더/테이블 상황에 맞춰 col / cell 키 산출
+                // (기존 AcquireCurrentCell / AcquireCurrentColumn 에서 하던 분기 로직을 한곳으로 모음)
+                string resourceKey, display;
+                {
+                    // 헤더가 있으면 헤더 기준으로, 없으면 셀 주소 기준으로
+                    using var headerW = XqlCommon.SmartCom<Excel.Range>.Wrap(
+                        XQLite.AddIn.XqlSheetView.GetHeaderOrFallback(wsW.Value!)
+                    );
+                    var hasHeader = headerW.Value != null;
+
+                    if (wholeColumn)
+                    {
+                        // 열 리소스 키: "col::<sheet>::<header-name or col-letter>"
+                        string colName;
+                        if (hasHeader)
+                        {
+                            var inter = XqlCommon.IntersectSafe(wsW.Value!, headerW.Value!, sel);
+                            if (inter != null && inter.Cells.Count == 1)
+                            {
+                                // 헤더 한 칸을 찍은 경우 → 텍스트를 열 이름으로
+                                var hcell = (Excel.Range)inter.Cells[1, 1];
+                                colName = Convert.ToString(hcell.Value2)?.Trim()
+                                          ?? XqlCommon.ColumnIndexToLetter(hcell.Column);
+                            }
+                            else
+                            {
+                                // 본문에서 선택 → 헤더 열 찾기
+                                colName = XqlCommon.ColumnIndexToLetter(sel.Column);
+                                try
+                                {
+                                    using var hcell = XqlCommon.SmartCom<Excel.Range>.Wrap((Excel.Range)headerW.Value!.Cells[1, sel.Column - headerW.Value!.Column + 1]);
+                                    var txt = Convert.ToString(hcell.Value?.Value2)?.Trim();
+                                    if (!string.IsNullOrWhiteSpace(txt)) colName = txt!;
+                                }
+                                catch { /* fallback 유지 */ }
+                            }
+                        }
+                        else
+                        {
+                            // 헤더 없음 → 열 문자로
+                            colName = XqlCommon.ColumnIndexToLetter(sel.Column);
+                        }
+
+                        resourceKey = $"col::{wsW.Value!.Name}::{colName}";
+                        display = $"{wsW.Value!.Name}.{colName}";
+                    }
+                    else
+                    {
+                        // 셀 리소스 키: "cell::<sheet>::R{r}C{c}"
+                        int r = sel.Row, c = sel.Column;
+                        resourceKey = $"cell::{wsW.Value!.Name}::R{r}C{c}";
+                        display = $"{wsW.Value!.Name}!R{r}C{c}";
+                    }
+                }
+
+                // 2) 백엔드에 Acquire 요청
+                var be = XqlAddIn.Backend as XqlGqlBackend;
+                if (be == null) { MessageBox.Show("백엔드가 준비되지 않았습니다.", "XQLite"); return; }
+
+                var ok = await Acquire(resourceKey).ConfigureAwait(false);
+
+                // 3) 결과 UI 피드백
+                ExcelAsyncUtil.QueueAsMacro(() =>
+                {
+                    try
+                    {
+                        var msg = ok ? $"잠금 획득: {display}" : $"잠금 실패: {display}";
+                        // 상태줄은 편집/대화상자 중에는 건드리지 않음 (Ready/Interactive 가드)
+                        var app2 = (Excel.Application)ExcelDnaUtil.Application;
+                        if (app2.Interactive && app2.Ready) app2.StatusBar = msg;
+                    }
+                    catch { /* ignore */ }
+                });
             }
-            catch
+            catch (Exception ex)
             {
-                return false;
-            }
-        }
-
-        /// <summary>현재 선택한 셀을 상대키로 계산해 획득</summary>
-        public async Task<bool> AcquireCurrentCell()
-        {
-            // 1) UI 스냅샷(키 계산)만 Excel 스레드에서
-            var key = await OnExcelThreadAsync<string?>(() =>
-            {
-                using var app = SmartCom<Excel.Application>.Wrap((Excel.Application)ExcelDnaUtil.Application);
-                using var rng = SmartCom<Excel.Range>.Wrap(app.Value?.Selection as Excel.Range);
-                if (rng?.Value == null) return null;
-
-                using var ws = SmartCom<Excel.Worksheet>.Wrap((Excel.Worksheet)rng.Value.Worksheet);
-                using var lo = SmartCom<Excel.ListObject>.Wrap(rng.Value.ListObject ?? XqlSheet.FindListObjectContaining(ws.Value!, rng.Value));
-                if (lo?.Value?.HeaderRowRange == null) return null;
-
-                int hRow = lo.Value.HeaderRowRange.Row, hCol = lo.Value.HeaderRowRange.Column;
-                int dr = rng.Value.Row - (hRow + 1), dc = rng.Value.Column - hCol;
-                return XqlSheet.CellKey(ws.Value!.Name, XqlTableNameMap.Map(lo.Value.Name, ws.Value!.Name), hRow, hCol, dr, dc);
-            }).ConfigureAwait(false);
-
-            if (string.IsNullOrEmpty(key)) return false;
-
-            // 2) 서버 호출은 백그라운드
-            try
-            {
-                await _backend.AcquireLock(key!, _nickname).ConfigureAwait(false);
-                return true;
-            }
-            catch
-            {
-                return false;
+                MessageBox.Show("Acquire 실패: " + ex.Message, "XQLite");
             }
         }
 

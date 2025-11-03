@@ -735,7 +735,7 @@ namespace XQLite.AddIn
                 if (p.Value is JValue jv)
                 {
                     if (jv.Type == JTokenType.Integer) v = jv.ToObject<long>();
-                    else if (jv.Type == JTokenType.String && long.TryParse((string)jv.Value, out var t)) v = t;
+                    else if (jv.Type == JTokenType.String && long.TryParse((string)jv.Value!, out var t)) v = t;
                     else if (jv.Type == JTokenType.Boolean) v = (bool)jv ? 1 : 0;
                 }
                 else if (p.Value is JObject inner && inner["max_row_version"] != null)

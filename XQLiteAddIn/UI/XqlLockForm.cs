@@ -78,13 +78,10 @@ namespace XQLite.AddIn
                 if (Collab == null) { Warn("Collab not ready."); return; }
 
                 // 선택된 컬럼으로 상대키 생성 → Acquire (Collab 내부에서 마이그레이션 처리)
-                if (await Collab.AcquireCurrentColumn().ConfigureAwait(false))
-                {
-                    var key = TryCurrentColumnKeyOrNull();
-                    if (!string.IsNullOrWhiteSpace(key)) PushRecent(key!, "locked");
-                    Info("Column locked.");
-                }
-                else Warn("Lock failed.");
+                await Collab.AcquireCurrent(true).ConfigureAwait(false);
+                var key = TryCurrentColumnKeyOrNull();
+                if (!string.IsNullOrWhiteSpace(key)) PushRecent(key!, "locked");
+                Info("Column locked.");
             }
             catch (Exception ex) { Warn("Lock error: " + ex.Message); }
             RefreshList();
@@ -96,13 +93,10 @@ namespace XQLite.AddIn
             {
                 if (Collab == null) { Warn("Collab not ready."); return; }
 
-                if (await Collab.AcquireCurrentCell().ConfigureAwait(false))
-                {
-                    var key = TryCurrentCellKeyOrNull();
-                    if (!string.IsNullOrWhiteSpace(key)) PushRecent(key!, "locked");
-                    Info("Cell locked.");
-                }
-                else Warn("Lock failed.");
+                await Collab.AcquireCurrent(false).ConfigureAwait(false);
+                var key = TryCurrentCellKeyOrNull();
+                if (!string.IsNullOrWhiteSpace(key)) PushRecent(key!, "locked");
+                Info("Cell locked.");
             }
             catch (Exception ex) { Warn("Lock error: " + ex.Message); }
             RefreshList();

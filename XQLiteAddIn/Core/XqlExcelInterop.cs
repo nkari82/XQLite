@@ -97,7 +97,7 @@ namespace XQLite.AddIn
                     if (keyIdx1 <= 0) keyIdx1 = 1;
 
                     int firstDataRow = header.Value.Row + 1;
-                    int lastDataRow = GetLastDataRow(wsW.Value, header.Value, firstDataRow, headers.Count);
+                    int lastDataRow = XqlCommon.GetLastDataRowUnified(wsW.Value, header.Value, firstDataRow, headers.Count);
                     if (lastDataRow < firstDataRow)
                     {
                         // 동형 익명 객체 재생성(컴파일 안전)
@@ -468,57 +468,6 @@ namespace XQLite.AddIn
             public string? Key;
             public List<string>? HeaderNames;
             public XqlSheet.Meta? Meta;
-        }
-
-        private static int GetLastDataRow(Excel.Worksheet ws, Excel.Range header, int firstDataRow, int headerColCount)
-        {
-            if (ws == null || header == null) return firstDataRow - 1;
-
-            try
-            {
-                var lo = XqlSheet.FindListObjectContaining(ws, header);
-                var body = lo?.DataBodyRange;
-                if (body != null)
-                {
-                    int r = body.Row + body.Rows.Count - 1;
-                    return Math.Max(r, firstDataRow - 1);
-                }
-            }
-            catch { }
-
-            int last = firstDataRow - 1;
-            for (int i = 0; i < Math.Max(1, headerColCount); i++)
-            {
-                try
-                {
-                    int absCol = header.Column + i;
-                    using var lastCell = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)ws.Cells[ws.Rows.Count, absCol]);
-                    if (lastCell?.Value == null) continue;
-
-                    using var hit = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)lastCell.Value.End[Excel.XlDirection.xlUp]);
-                    if (hit?.Value == null) continue;
-
-                    int candidate = hit.Value.Row;
-                    if (candidate < firstDataRow) continue;
-
-                    if (candidate > last) last = candidate;
-                }
-                catch { }
-            }
-
-            if (last < firstDataRow)
-            {
-                try
-                {
-                    using var used = SmartCom<Excel.Range>.Wrap(ws.UsedRange);
-                    try { _ = used?.Value?.Address[true, true, Excel.XlReferenceStyle.xlA1, false]; } catch { }
-                    int usedLast = (used?.Value?.Row ?? 1) + (used?.Value?.Rows.Count ?? 1) - 1;
-                    last = Math.Max(last, usedLast);
-                }
-                catch { }
-            }
-
-            return last;
         }
 
         private static List<string> NormalizeHeaderNamesWithLetters(Excel.Range header, IList<string> names)

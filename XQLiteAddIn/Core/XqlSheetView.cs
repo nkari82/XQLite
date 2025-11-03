@@ -64,30 +64,6 @@ namespace XQLite.AddIn
             }
         }
 
-        // 스펙을 받는 오버로드 (필요 시 직접 사용)
-        private static bool RunHeaderPipeline(HeaderOp op, HeaderSpec? spec)
-        {
-            var app = (Excel.Application)ExcelDnaUtil.Application;
-            using var wsW = SmartCom<Worksheet>.Wrap((Excel.Worksheet)app.ActiveSheet);
-            if (wsW.Value == null) return false;
-
-            try
-            {
-                return ExecuteHeaderPipeline(app, wsW.Value!, op, spec);
-            }
-            catch (Exception ex)
-            {
-                var msg = op switch
-                {
-                    HeaderOp.Install => "InstallHeader failed: ",
-                    HeaderOp.Refresh => "RefreshHeader failed: ",
-                    _ => "RemoveHeader failed: "
-                };
-                MessageBox.Show(msg + ex.Message, Caption);
-                return false;
-            }
-        }
-
         // 스펙을 받아서 컬럼 순서를 “강제”할 수도 있는 본체
         private static bool ExecuteHeaderPipeline(Excel.Application app, Excel.Worksheet ws, HeaderOp op, HeaderSpec? spec)
         {
@@ -126,9 +102,37 @@ namespace XQLite.AddIn
             }
 
             // Install은 설치 후보(선택 1행 우선), Refresh는 마커/폴백
-            Excel.Range? hdrCandidate = op == HeaderOp.Install
-                ? GetHeaderCandidateForInstall(ws)
-                : GetHeaderOrFallback(ws);
+            Excel.Range? hdrCandidate;
+            if (op == HeaderOp.Install)
+            {
+                if (XqlSheet.TryGetHeaderMarker(ws, out var hdr0)) hdrCandidate = hdr0;
+                else
+                {
+                    var sel0 = GetSelection(ws);
+                    if (sel0 != null)
+                    {
+                        try
+                        {
+                            int top = sel0.Row;
+                            int rows = sel0.Rows.Count;
+                            int cols = sel0.Columns.Count;
+                            if (top == 1 && rows == 1 && cols >= 1)
+                            {
+                                using var s = SmartCom<Range>.Wrap((Excel.Range)ws.Cells[1, sel0.Column]);
+                                using var e = SmartCom<Range>.Wrap((Excel.Range)ws.Cells[1, sel0.Column + cols - 1]);
+                                hdrCandidate = SmartCom<Range>.Wrap(ws.Range[s.Value, e.Value]).Detach();
+                            }
+                            else hdrCandidate = XqlSheet.GetHeaderRange(ws);
+                        }
+                        catch { hdrCandidate = XqlSheet.GetHeaderRange(ws); }
+                    }
+                    else hdrCandidate = XqlSheet.GetHeaderRange(ws);
+                }
+            }
+            else
+            {
+                hdrCandidate = GetHeaderOrFallback(ws);
+            }
 
             using var hdrW = SmartCom<Range>.Wrap(hdrCandidate);
             if (hdrW.Value == null)
@@ -198,10 +202,8 @@ namespace XQLite.AddIn
             }
             catch { /* ignore */ }
 
-            return ColumnTooltipFallback();
+            return "TEXT • NULL OK";
         }
-
-        private static string ColumnTooltipFallback() => "TEXT • NULL OK";
 
         internal static IReadOnlyDictionary<int, string> BuildHeaderTooltips(XqlSheet.Meta sm, Excel.Range header)
         {
@@ -287,7 +289,28 @@ namespace XQLite.AddIn
             return null;
         }
 
-        internal static bool TryGetHeaderSelectedColumn(Excel.Worksheet ws, out Excel.Range? headerCell, out string? colName)
+        internal static bool TryGetSelectedHeaderNameOrWarn(
+            Excel.Worksheet ws, out string? colName, string title = "XQLite")
+        {
+            colName = null;
+            if (!TryGetHeaderSelectedColumn(ws, out _, out var name))
+            {
+                try
+                {
+                    MessageBox.Show(
+                        "컬럼 타입은 '헤더의 한 셀'을 선택한 상태에서만 변경할 수 있습니다.\r\n" +
+                        "헤더(1행)에서 해당 컬럼명을 클릭하고 다시 시도하세요.",
+                        title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                catch { /* ignore */ }
+                return false;
+            }
+            colName = name;
+            return true;
+        }
+
+
+        private static bool TryGetHeaderSelectedColumn(Excel.Worksheet ws, out Excel.Range? headerCell, out string? colName)
         {
             headerCell = null; colName = null;
             if (ws == null) return false;
@@ -322,47 +345,6 @@ namespace XQLite.AddIn
             return true;
         }
 
-        internal static bool EnsureHeaderColumnSelectionOrWarn(Excel.Worksheet ws, string title = "XQLite")
-        {
-            if (TryGetHeaderSelectedColumn(ws, out _, out _))
-                return true;
-
-            try
-            {
-                MessageBox.Show("컬럼 타입은 '헤더의 한 셀'을 선택한 상태에서만 변경할 수 있습니다.\r\n" +
-                                "헤더(1행)에서 해당 컬럼명을 클릭하고 다시 시도하세요.",
-                                title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-            catch { /* ignore UI errors */ }
-            return false;
-        }
-
-        // 설치 최초 후보(선택 1행 폭 유지 → 없으면 1행 기본)
-        private static Excel.Range? GetHeaderCandidateForInstall(Excel.Worksheet ws)
-        {
-            if (ws == null) return null;
-            if (XqlSheet.TryGetHeaderMarker(ws, out var hdr)) return hdr;
-
-            var sel = GetSelection(ws);
-            if (sel != null)
-            {
-                try
-                {
-                    int top = sel.Row;
-                    int rows = sel.Rows.Count;
-                    int cols = sel.Columns.Count;
-                    if (top == 1 && rows == 1 && cols >= 1)
-                    {
-                        using var s = SmartCom<Range>.Wrap((Excel.Range)ws.Cells[1, sel.Column]);
-                        using var e = SmartCom<Range>.Wrap((Excel.Range)ws.Cells[1, sel.Column + cols - 1]);
-                        return SmartCom<Range>.Wrap(ws.Range[s.Value, e.Value]).Detach();
-                    }
-                }
-                catch { /* ignore */ }
-            }
-            return XqlSheet.GetHeaderRange(ws);
-        }
-
         private static Excel.Range? GetSelection(Excel.Worksheet ws)
         {
             try { return (Excel.Range)ws.Application.Selection; }
@@ -379,7 +361,6 @@ namespace XQLite.AddIn
             try { return (c.Text() ?? "").Trim(); } catch { return ""; }
         }
 
-        // internal
         internal static void SetHeaderTooltips(Excel.Range header, IReadOnlyDictionary<int, string> tips)
         {
             if (header == null || tips == null || tips.Count == 0) return;
@@ -496,7 +477,7 @@ namespace XQLite.AddIn
             var lo = XqlSheet.FindListObjectContaining(ws, header);
 
             int firstDataRow = hdrRow + 1;
-            int lastDataRow = GetLastDataRowSafe(ws, header, firstDataRow, colCount);
+            int lastDataRow = XqlCommon.GetLastDataRowUnified(ws, header, firstDataRow, colCount);
             if (lastDataRow < firstDataRow) lastDataRow = firstDataRow;
 
             for (int i = 1; i <= colCount; i++)
@@ -566,49 +547,6 @@ namespace XQLite.AddIn
             }
 
             ApplyProtectionForHeaderAndIdOnly(ws, header, sm);
-
-            static int GetLastDataRowSafe(Excel.Worksheet w, Excel.Range hdr, int firstRow, int headerColCount)
-            {
-                try
-                {
-                    var loX = XqlSheet.FindListObjectContaining(w, hdr);
-                    var body = loX?.DataBodyRange;
-                    if (body != null && body.Rows.Count > 0)
-                        return body.Row + body.Rows.Count - 1;
-                }
-                catch { /* ignore */ }
-
-                int last = firstRow - 1;
-                for (int c = 0; c < Math.Max(1, headerColCount); c++)
-                {
-                    try
-                    {
-                        int absCol = hdr.Column + c;
-                        using var lastCell = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)w.Cells[w.Rows.Count, absCol]);
-                        if (lastCell?.Value == null) continue;
-
-                        using var hit = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)lastCell.Value.End[Excel.XlDirection.xlUp]);
-                        if (hit?.Value == null) continue;
-
-                        int candidate = hit.Value.Row;
-                        if (candidate >= firstRow && candidate > last) last = candidate;
-                    }
-                    catch { /* per-col ignore */ }
-                }
-
-                if (last < firstRow)
-                {
-                    try
-                    {
-                        using var used = SmartCom<Excel.Range>.Wrap(w.UsedRange);
-                        try { _ = used?.Value?.Address[true, true, Excel.XlReferenceStyle.xlA1, false]; } catch { }
-                        int usedLast = (used?.Value?.Row ?? 1) + (used?.Value?.Rows.Count ?? 1) - 1;
-                        last = Math.Max(last, usedLast);
-                    }
-                    catch { }
-                }
-                return Math.Max(last, firstRow);
-            }
         }
 
         // ─────────────────────────────────────────────────────────────────
@@ -868,7 +806,16 @@ namespace XQLite.AddIn
                         var cols = cols0?.Where(s => !string.IsNullOrWhiteSpace(s)).ToList() ?? new List<string>();
                         if (cols.Count == 0) continue;
 
-                        EnsureHeaderForTable(app, table, cols); // ← 내부에서 ExecuteHeaderPipeline(HeaderOp.Refresh, spec) 사용
+                        // inlined EnsureHeaderForTable
+                        using (var wsW2 = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheet(app, table) ?? (Excel.Worksheet)app.Worksheets.Add(After: app.Worksheets[app.Worksheets.Count])))
+                        {
+                            if (wsW2.Value != null)
+                            {
+                                try { if (wsW2.Value.Name != table) wsW2.Value.Name = table; } catch { }
+                                var spec = new HeaderSpec(cols);
+                                ExecuteHeaderPipeline(app, wsW2.Value, HeaderOp.Refresh, spec);
+                            }
+                        }
                     }
                 }
 
@@ -1043,129 +990,6 @@ namespace XQLite.AddIn
             RegisterTableSheet(tableName, ws.Name);
 
             return newHeader.Detach()!;
-        }
-
-        // ✅ 시트 보장 + 파이프라인 재사용(스펙 적용 Refresh)
-        private static void EnsureHeaderForTable(Excel.Application app, string table, List<string> columns)
-        {
-            using var wsW = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheet(app, table) ?? CreateSheet(app, table));
-            if (wsW.Value == null) return;
-
-            var spec = new HeaderSpec(columns);
-            ExecuteHeaderPipeline(app, wsW.Value!, HeaderOp.Refresh, spec); // 헤더/툴팁/유효성/보호/마커까지 일괄
-        }
-
-        // 시트 생성 유틸
-        private static Excel.Worksheet CreateSheet(Excel.Application app, string name)
-        {
-            var sheets = app.Worksheets;
-            var last = (Excel.Worksheet)sheets[sheets.Count];
-            var newWs = (Excel.Worksheet)sheets.Add(After: last);
-            try { newWs.Name = name; } catch { }
-            return newWs;
-        }
-
-        // ✅ 서버 스키마 → 메타 반영 헬퍼
-        private static void ApplyServerColumnsToMeta(XqlSheet.Meta smeta, IEnumerable<ColumnInfo> infos)
-        {
-            if (smeta == null || infos == null) return;
-
-            string? pkName = infos.FirstOrDefault(c => c.pk)?.name;
-            if (!string.IsNullOrWhiteSpace(pkName))
-                smeta.KeyColumn = pkName!;
-            if (string.IsNullOrWhiteSpace(smeta.KeyColumn))
-                smeta.KeyColumn = "id";
-
-            foreach (var info in infos)
-            {
-                var n = (info.name ?? "").Trim();
-                if (n.Length == 0) continue;
-
-                var t = (info.type ?? "").Trim().ToUpperInvariant();
-                var ct = smeta.Columns.TryGetValue(n, out var cur) && cur != null ? cur : new XqlSheet.ColumnType();
-                ct.Kind = t switch
-                {
-                    "INT" or "INTEGER" => XqlSheet.ColumnKind.Int,
-                    "REAL" or "FLOAT" or "DOUBLE" or "NUMERIC" => XqlSheet.ColumnKind.Real,
-                    "BOOL" or "BOOLEAN" => XqlSheet.ColumnKind.Bool,
-                    "DATE" or "DATETIME" or "TIMESTAMP" => XqlSheet.ColumnKind.Date,
-                    "JSON" => XqlSheet.ColumnKind.Json,
-                    _ => XqlSheet.ColumnKind.Text
-                };
-                ct.Nullable = !info.notnull;
-
-                smeta.SetColumn(n, ct);
-            }
-        }
-
-        private static void AppendFingerprintsForPatches(Excel.Application app, IReadOnlyList<RowPatch> patches)
-        {
-            try
-            {
-                var wb = app.ActiveWorkbook;
-                var items = new List<(string table, string rowKey, string colUid, string fp)>(Math.Max(64, patches.Count));
-
-                foreach (var grp in patches.GroupBy(p => p.Table, StringComparer.Ordinal))
-                {
-                    using var wsW = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(app, grp.Key, out var smeta));
-                    if (wsW.Value == null) continue;
-
-                    var lo = XqlSheet.FindListObjectByTable(wsW.Value, grp.Key);
-                    using var headerW = SmartCom<Range>.Wrap(lo?.HeaderRowRange ?? XqlSheet.GetHeaderRange(wsW.Value));
-                    if (headerW.Value == null) continue;
-
-                    var uidMap = GetUidMapCached(wsW.Value, headerW.Value);
-
-                    foreach (var rp in grp)
-                    {
-                        if (rp.Deleted || rp.Cells == null || rp.Cells.Count == 0) continue;
-                        foreach (var kv in rp.Cells)
-                        {
-                            var col = kv.Key;
-                            if (!uidMap.TryGetValue(col, out var uid) || string.IsNullOrEmpty(uid)) continue;
-                            var fp = XqlCommon.Fingerprint(kv.Value);
-                            items.Add((grp.Key, Convert.ToString(rp.RowKey) ?? "", uid, fp));
-                        }
-                    }
-                }
-
-                if (items.Count > 0) XqlSheet.ShadowAppendFingerprints(wb, items);
-            }
-            catch { /* 무음 */ }
-        }
-
-        // 문자열/맵 캐시 (COM X)
-        internal static bool TryGetCachedSheetForTable(string table, out string sheetName)
-            => _tableToSheet.TryGetValue(table, out sheetName!);
-
-        internal static void CacheTableToSheet(string table, string sheetName)
-        {
-            if (!string.IsNullOrWhiteSpace(table) && !string.IsNullOrWhiteSpace(sheetName))
-                _tableToSheet[table] = sheetName;
-        }
-
-        private static Dictionary<string, string> GetUidMapCached(Excel.Worksheet ws, Excel.Range header)
-        {
-            string addr;
-            try { addr = header.Address[true, true, Excel.XlReferenceStyle.xlA1, Type.Missing, Type.Missing]; }
-            catch { addr = $"{ws.Name}:{header.Row}:{header.Column}:{header.Columns.Count}"; }
-
-            if (_hdrCache.TryGetValue(ws.Name, out var e) && e.addr == addr) return e.map;
-
-            var map = XqlSheet.BuildColUidMap(ws, header);
-            _hdrCache[ws.Name] = (addr, map);
-            return map;
-        }
-
-        internal static void InvalidateHeaderCache(string sheetName)
-        {
-            _hdrCache.TryRemove(sheetName, out _);
-        }
-
-        internal static void RegisterTableSheet(string table, string sheetName)
-        {
-            if (!string.IsNullOrWhiteSpace(table) && !string.IsNullOrWhiteSpace(sheetName))
-                _tableToSheet[table] = sheetName;
         }
 
         private static int AppendNewRow(Excel.Worksheet ws, int firstDataRow, Excel.ListObject? lo)
@@ -1892,11 +1716,101 @@ namespace XQLite.AddIn
             EnsureSheetProtectedUiOnly(ws);
         }
 
-        // ───────────────────────── 미래 대비: 콜라보 락 반영 훅
-        internal sealed class CollabLock
+        // ✅ 서버 스키마 → 메타 반영 헬퍼
+        private static void ApplyServerColumnsToMeta(XqlSheet.Meta smeta, IEnumerable<ColumnInfo> infos)
         {
-            public string ResourceKey { get; set; } = "";
-            public string Owner { get; set; } = "";
+            if (smeta == null || infos == null) return;
+
+            string? pkName = infos.FirstOrDefault(c => c.pk)?.name;
+            if (!string.IsNullOrWhiteSpace(pkName))
+                smeta.KeyColumn = pkName!;
+            if (string.IsNullOrWhiteSpace(smeta.KeyColumn))
+                smeta.KeyColumn = "id";
+
+            foreach (var info in infos)
+            {
+                var n = (info.name ?? "").Trim();
+                if (n.Length == 0) continue;
+
+                var t = (info.type ?? "").Trim().ToUpperInvariant();
+                var ct = smeta.Columns.TryGetValue(n, out var cur) && cur != null ? cur : new XqlSheet.ColumnType();
+                ct.Kind = t switch
+                {
+                    "INT" or "INTEGER" => XqlSheet.ColumnKind.Int,
+                    "REAL" or "FLOAT" or "DOUBLE" or "NUMERIC" => XqlSheet.ColumnKind.Real,
+                    "BOOL" or "BOOLEAN" => XqlSheet.ColumnKind.Bool,
+                    "DATE" or "DATETIME" or "TIMESTAMP" => XqlSheet.ColumnKind.Date,
+                    "JSON" => XqlSheet.ColumnKind.Json,
+                    _ => XqlSheet.ColumnKind.Text
+                };
+                ct.Nullable = !info.notnull;
+
+                smeta.SetColumn(n, ct);
+            }
+        }
+
+        private static void AppendFingerprintsForPatches(Excel.Application app, IReadOnlyList<RowPatch> patches)
+        {
+            try
+            {
+                var wb = app.ActiveWorkbook;
+                var items = new List<(string table, string rowKey, string colUid, string fp)>(Math.Max(64, patches.Count));
+
+                foreach (var grp in patches.GroupBy(p => p.Table, StringComparer.Ordinal))
+                {
+                    using var wsW = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(app, grp.Key, out var smeta));
+                    if (wsW.Value == null) continue;
+
+                    var lo = XqlSheet.FindListObjectByTable(wsW.Value, grp.Key);
+                    using var headerW = SmartCom<Range>.Wrap(lo?.HeaderRowRange ?? XqlSheet.GetHeaderRange(wsW.Value));
+                    if (headerW.Value == null) continue;
+
+                    var uidMap = GetUidMapCached(wsW.Value, headerW.Value);
+
+                    foreach (var rp in grp)
+                    {
+                        if (rp.Deleted || rp.Cells == null || rp.Cells.Count == 0) continue;
+                        foreach (var kv in rp.Cells)
+                        {
+                            var col = kv.Key;
+                            if (!uidMap.TryGetValue(col, out var uid) || string.IsNullOrEmpty(uid)) continue;
+                            var fp = XqlCommon.Fingerprint(kv.Value);
+                            items.Add((grp.Key, Convert.ToString(rp.RowKey) ?? "", uid, fp));
+                        }
+                    }
+                }
+
+                if (items.Count > 0) XqlSheet.ShadowAppendFingerprints(wb, items);
+            }
+            catch { /* 무음 */ }
+        }
+
+        // ───────────────────────── 캐시/매핑
+        internal static bool TryGetCachedSheetForTable(string table, out string sheetName)
+            => _tableToSheet.TryGetValue(table, out sheetName!);
+
+        internal static void InvalidateHeaderCache(string sheetName)
+        {
+            _hdrCache.TryRemove(sheetName, out _);
+        }
+
+        internal static void RegisterTableSheet(string table, string sheetName)
+        {
+            if (!string.IsNullOrWhiteSpace(table) && !string.IsNullOrWhiteSpace(sheetName))
+                _tableToSheet[table] = sheetName;
+        }
+
+        private static Dictionary<string, string> GetUidMapCached(Excel.Worksheet ws, Excel.Range header)
+        {
+            string addr;
+            try { addr = header.Address[true, true, Excel.XlReferenceStyle.xlA1, Type.Missing, Type.Missing]; }
+            catch { addr = $"{ws.Name}:{header.Row}:{header.Column}:{header.Columns.Count}"; }
+
+            if (_hdrCache.TryGetValue(ws.Name, out var e) && e.addr == addr) return e.map;
+
+            var map = XqlSheet.BuildColUidMap(ws, header);
+            _hdrCache[ws.Name] = (addr, map);
+            return map;
         }
 
         internal static void ApplyCollabLocks(string sheetName, IEnumerable<CollabLock> locks, string? myOwner = null)
@@ -1953,6 +1867,12 @@ namespace XQLite.AddIn
                 EnsureSheetProtectedUiOnly(wsW.Value);
                 return (object?)null;
             });
+        }
+
+        internal sealed class CollabLock
+        {
+            public string ResourceKey { get; set; } = "";
+            public string Owner { get; set; } = "";
         }
     }
 }
