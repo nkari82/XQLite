@@ -545,7 +545,7 @@ const typeDefs = /* GraphQL */ `
   }
 
   type Subscription {
-    events: RowsResult!
+    events(since_version: Int, project: String): RowsResult!  # ← 클라 SUB_ROWS와 일치
   }
 `;
 
@@ -1205,8 +1205,36 @@ const resolvers = {
   },
 
   Subscription: {
+    // 클라: subscription($since:Long){ events(since_version:$since){ ... } }
     events: {
-      subscribe: () => pubsub.subscribe('rows-events'),
+      // 초기 한 번 rows(since_version) 결과를 흘려보내고, 이후 pubsub 이벤트를 계속 전달
+      subscribe: async function* (_: unknown, args: { since_version?: number; project?: string }, ctx: any) {
+        const bundle = bundleFrom(ctx, args.project);
+        const since = capInt32(Number(args.since_version ?? 0));
+
+        // 1) 초기 payload
+        const list = bundle.stmts.selectEventsSince.all({ since }) as Array<{
+          row_version: number; ts: number; table_name: string; row_key: string; deleted: number; cells: string;
+        }>;
+        const patches: PatchT[] = list.map(r => ({
+          table: r.table_name,
+          row_key: r.row_key,
+          row_version: r.row_version,
+          updated_at: r.ts,
+          deleted: r.deleted | 0,
+          cells: JSON.parse(r.cells || '{}'),
+        }));
+        const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
+        const max = (mv?.v ?? 0) | 0;
+        const maxByTable = computeMaxByTable(bundle);
+
+        yield { max_row_version: max, max_by_table: maxByTable, patches };
+
+        // 2) 이후 실시간 스트림
+        for await (const payload of pubsub.subscribe('rows-events')) {
+          yield payload;
+        }
+      },
       resolve: (payload: RowsResultT) => payload,
     },
   },

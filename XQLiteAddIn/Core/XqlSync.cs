@@ -49,7 +49,6 @@ namespace XQLite.AddIn
 
         public void Start()
         {
-
             if (_disposed || _started) return;
             _started = true;
 
@@ -57,7 +56,6 @@ namespace XQLite.AddIn
 
             // 구독 시작 — 서버가 per-table 패치/버전도 보낼 수 있음(선택)
             _backend.StartSubscription(OnServerEvent, MaxRowVersion);
-
 
             _pushTimer.Change(_pushIntervalMs, _pushIntervalMs);
             _pullTimer.Change(_pullIntervalMs, _pullIntervalMs);
@@ -100,6 +98,9 @@ namespace XQLite.AddIn
         /// <summary>사용자 편집 enqueue(동일 값 연속 전송 방지). id는 클라이언트 편집 무시.</summary>
         public void EnqueueIfChanged(string table, string rowKey, string column, object? value)
         {
+            // 🔒 내부 관리 시트/테이블 패스(.xql_* 등)
+            if (string.IsNullOrWhiteSpace(table) || table.StartsWith(".", StringComparison.Ordinal)) return;
+
             if (!string.IsNullOrEmpty(column) && column.Equals("id", StringComparison.OrdinalIgnoreCase))
                 return; // PK는 서버 관리
 
@@ -246,12 +247,43 @@ namespace XQLite.AddIn
                     // per-table 증가가 없고, 패치도 없으면 완전 노-옵(UI 불접근)
                     if (!HasAnyTableAdvanced(pr?.MaxByTable) && (pr?.Patches?.Count ?? 0) == 0)
                     {
+                        // ★ 추가: 증분이어도 현재 활성 시트가 부트스트랩 필요하면 원샷 부트스트랩 수행
+                        try
+                        {
+                            var ui2 = await OnExcelThreadAsync(() =>
+                            {
+                                var app2 = ExcelDnaUtil.Application as Excel.Application;
+                                using var wsW2 = SmartCom<Excel.Worksheet>.Wrap(app2?.ActiveSheet);
+                                if (wsW2?.Value == null)
+                                    return (needs: false, sheetName: "", table: "", key: "");
+
+                                var sm2 = _sheet.GetOrCreateSheet(wsW2.Value.Name);
+                                var table2 = string.IsNullOrWhiteSpace(sm2.TableName) ? wsW2.Value.Name : sm2.TableName!;
+                                var key2 = string.IsNullOrWhiteSpace(sm2.KeyColumn) ? "id" : sm2.KeyColumn!;
+                                bool needs2 = XqlSheet.NeedsBootstrap(wsW2.Value);
+                                return (needs: needs2, sheetName: wsW2.Value.Name, table: table2, key: key2);
+                            }).ConfigureAwait(false);
+
+                            if (ui2.needs)
+                            {
+                                var hdrInfo2 = await EnsureHeaderFromServerAsync(ui2.sheetName, ui2.table, ui2.key, allowCreate: false)
+                                                        .ConfigureAwait(false);
+                                if (hdrInfo2 != null)
+                                {
+                                    var (header2, serverTable2) = hdrInfo2.Value;
+                                    var snap2 = await _backend.FetchRowsSnapshot(serverTable2, _cts.Token).ConfigureAwait(false);
+                                    await ApplySnapshotToSheetAsync(ui2.sheetName, serverTable2, header2, snap2).ConfigureAwait(false);
+                                }
+                            }
+                        }
+                        catch { /* ignore and proceed with version update */ }
+
                         // 그래도 MaxRowVersion/MaxByTable은 동기화
                         UpdateVersions(ref _maxRowVersionGlobal, _maxRowVersionByTable, pr?.MaxRowVersion, pr?.MaxByTable);
 
                         _pullErr = 0; _pullBackoffUntilMs = 0;
                         _state.LastMaxRowVersion = MaxRowVersion; PersistState();
-                        return; // ✅ UI를 건드리지 않고 끝
+                        return; // ✅ UI를 건드리지 않고(또는 부트스트랩 완료 후) 끝
                     }
 
                     // 실제로 진전 있는 테이블만 패치 적용

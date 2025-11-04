@@ -146,7 +146,6 @@ namespace XQLite.AddIn
 
             var sm = sheetSvc.GetOrCreateSheet(ws.Name);
             if (string.IsNullOrWhiteSpace(sm.KeyColumn)) sm.KeyColumn = "id";
-            var keyName = sm.KeyColumn!;
 
             using (new XqlCommon.ExcelBatchScope(app))
             {
@@ -643,35 +642,77 @@ namespace XQLite.AddIn
 
                 try
                 {
-                    XqlSheet.TryGetUsedBounds(wsW.Value, out var fr, out var fc, out var lr, out var lc);
-                    bool needHeader = (lr <= 1) || (((Excel.Range)wsW.Value.Cells[1, 1]).Value2 == null);
-
-                    if (needHeader)
+                    // 표 존재 여부를 이름으로 우선 확인
+                    Excel.ListObject? lo = null;
+                    try
                     {
+                        lo = wsW.Value.ListObjects
+                             .Cast<Excel.ListObject?>()
+                             .FirstOrDefault(t => string.Equals(t?.Name, "_XQL_Conflicts_Table", StringComparison.OrdinalIgnoreCase));
+                    }
+                    catch { lo = null; }
+
+                    if (lo == null)
+                    {
+                        // 헤더 및 표 최초 생성
                         string[] headers = { "Timestamp", "Table", "RowKey", "Column", "Local", "Server", "Type", "Message", "Sheet", "Address" };
                         for (int i = 0; i < headers.Length; i++)
                             ((Excel.Range)wsW.Value.Cells[1, i + 1]).Value2 = headers[i];
-                        using var hdr = SmartCom<Range>.Wrap(wsW.Value.Range[wsW.Value.Cells[1, 1], wsW.Value.Cells[1, headers.Length]]);
-                        try { wsW.Value.ListObjects.Add(Excel.XlListObjectSourceType.xlSrcRange, hdr.Value, Type.Missing, Excel.XlYesNoGuess.xlYes); } catch { }
-                        lr = Math.Max(lr, 1);
-                    }
 
-                    XqlSheet.TryGetUsedBounds(wsW.Value, out fr, out fc, out lr, out lc);
-                    int last = lr;
+                        using var hdr = SmartCom<Range>.Wrap(wsW.Value.Range[wsW.Value.Cells[1, 1], wsW.Value.Cells[1, headers.Length]]);
+                        try
+                        {
+                            lo = wsW.Value.ListObjects.Add(Excel.XlListObjectSourceType.xlSrcRange, hdr.Value, Type.Missing, Excel.XlYesNoGuess.xlYes);
+                            try { lo.Name = "_XQL_Conflicts_Table"; } catch { /* ignore */ }
+                        }
+                        catch { /* 표 생성 실패 시 표 없이 일반 범위에 작성 */ }
+                    }
 
                     foreach (var cf in items)
                     {
-                        int next = Math.Max(2, last + 1);
-                        using var row = SmartCom<Range>.Wrap(wsW.Value.Range[wsW.Value.Cells[next, 1], wsW.Value.Cells[next, 10]]);
+                        Excel.Range rowRange;
+
+                        if (lo != null)
+                        {
+                            // 표 내부에 행 추가
+                            Excel.ListRow? lr = null;
+                            try { lr = lo.ListRows.Add(); } catch { lr = null; }
+
+                            if (lr?.Range != null)
+                                rowRange = lr.Range;
+                            else
+                            {
+                                // 표 추가 실패 시 범위 폴백
+                                XqlSheet.TryGetUsedBounds(wsW.Value, out var fr, out var fc, out var lr2, out var lc2);
+                                int next = Math.Max(2, (lr2 <= 1 ? 1 : lr2) + 1);
+                                rowRange = wsW.Value.Range[wsW.Value.Cells[next, 1], wsW.Value.Cells[next, 10]];
+                            }
+                        }
+                        else
+                        {
+                            // 표가 없으면 마지막 행 계산 후 직접 작성
+                            XqlSheet.TryGetUsedBounds(wsW.Value, out var fr, out var fc, out var lr2, out var lc2);
+                            int next = Math.Max(2, (lr2 <= 1 ? 1 : lr2) + 1);
+                            rowRange = wsW.Value.Range[wsW.Value.Cells[next, 1], wsW.Value.Cells[next, 10]];
+                        }
+
+                        using var row = SmartCom<Range>.Wrap(rowRange);
 
                         string ts = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
                         string tbl = Prop(cf, "Table");
                         string rk = Prop(cf, "RowKey");
                         string col = Prop(cf, "Column");
-                        string loc = Prop(cf, "Local") is string ? Prop(cf, "Local") : ToStr(PropObj(cf, "Local"));
-                        string srv = Prop(cf, "Server") is string ? Prop(cf, "Server") : ToStr(PropObj(cf, "Server"));
-                        string typ = Prop(cf, "Type");
                         string msg = Prop(cf, "Message");
+
+                        string kind = Prop(cf, "Kind");
+
+                        // 구버전/옵셔널 대비 백업 경로 포함
+                        string localVer = Prop(cf, "LocalVersion");
+                        if (string.IsNullOrWhiteSpace(localVer)) localVer = Prop(cf, "Local");
+
+                        string serverVer = Prop(cf, "ServerVersion");
+                        if (string.IsNullOrWhiteSpace(serverVer)) serverVer = Prop(cf, "Server");
+
                         string sh = Prop(cf, "Sheet");
                         string addr = Prop(cf, "Address");
 
@@ -679,9 +720,9 @@ namespace XQLite.AddIn
                         ((Excel.Range)row.Value!.Cells[1, 2]).Value2 = tbl;
                         ((Excel.Range)row.Value!.Cells[1, 3]).Value2 = rk;
                         ((Excel.Range)row.Value!.Cells[1, 4]).Value2 = col;
-                        ((Excel.Range)row.Value!.Cells[1, 5]).Value2 = loc;
-                        ((Excel.Range)row.Value!.Cells[1, 6]).Value2 = srv;
-                        ((Excel.Range)row.Value!.Cells[1, 7]).Value2 = typ;
+                        ((Excel.Range)row.Value!.Cells[1, 5]).Value2 = localVer;   // ✅ LocalVersion
+                        ((Excel.Range)row.Value!.Cells[1, 6]).Value2 = serverVer;  // ✅ ServerVersion
+                        ((Excel.Range)row.Value!.Cells[1, 7]).Value2 = kind;       // ✅ Kind
                         ((Excel.Range)row.Value!.Cells[1, 8]).Value2 = msg;
                         ((Excel.Range)row.Value!.Cells[1, 9]).Value2 = sh;
                         ((Excel.Range)row.Value!.Cells[1, 10]).Value2 = addr;
@@ -703,8 +744,6 @@ namespace XQLite.AddIn
                             }
                             catch { }
                         }
-
-                        last = next;
                     }
                 }
                 catch { }
@@ -715,8 +754,6 @@ namespace XQLite.AddIn
                     => Convert.ToString(PropObj(o, name), CultureInfo.InvariantCulture) ?? "";
                 static object? PropObj(object o, string name)
                     => o.GetType().GetProperty(name, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase)?.GetValue(o);
-                static string ToStr(object? v)
-                    => Convert.ToString(v, CultureInfo.InvariantCulture) ?? "";
             });
         }
 
@@ -901,9 +938,8 @@ namespace XQLite.AddIn
                 catch { }
             }
 
-            using var used = SmartCom<Excel.Range>.Wrap(ws.UsedRange as Excel.Range);
-            var start = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0]);
-            var end = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0 + Math.Max(0, cols0 - 1)]);
+            using var start = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0]);
+            using var end = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0 + Math.Max(0, cols0 - 1)]);
             using var newHeaderW = SmartCom<Excel.Range>.Wrap(ws.Range[start.Value, end.Value]);
 
             var newNames = BuildHeaderNames(newHeaderW.Value!);
@@ -1213,11 +1249,11 @@ namespace XQLite.AddIn
                         // 외곽 4변만
                         var idxs = new[]
                         {
-                    Excel.XlBordersIndex.xlEdgeLeft,
-                    Excel.XlBordersIndex.xlEdgeTop,
-                    Excel.XlBordersIndex.xlEdgeRight,
-                    Excel.XlBordersIndex.xlEdgeBottom
-                };
+                            Excel.XlBordersIndex.xlEdgeLeft,
+                            Excel.XlBordersIndex.xlEdgeTop,
+                            Excel.XlBordersIndex.xlEdgeRight,
+                            Excel.XlBordersIndex.xlEdgeBottom
+                        };
 
                         foreach (var idx in idxs)
                         {
@@ -1593,12 +1629,13 @@ namespace XQLite.AddIn
                 {
                     try
                     {
+                        // 간단/안전한 불식: =FALSE
                         v.Add(
-                            Excel.XlDVType.xlValidateCustom,
-                            Excel.XlDVAlertStyle.xlValidAlertStop,
-                            Type.Missing,
-                            "=1=0",    // 로케일 독립
-                            Type.Missing);
+                        Excel.XlDVType.xlValidateCustom,
+                        Excel.XlDVAlertStyle.xlValidAlertStop,
+                        Type.Missing,
+                        "=FALSE",
+                        Type.Missing);
                         v.ErrorTitle = "편집 차단";
                         v.ErrorMessage = "ID 열은 서버가 관리합니다.";
                         v.ShowError = true;
@@ -1606,7 +1643,7 @@ namespace XQLite.AddIn
                     }
                     catch
                     {
-                        // 실패 시 최소한 잠금은 건다
+                        // 실패 시 최소한 잠금만 유지
                         try { r.Locked = true; } catch { }
                         try { r.Validation?.Delete(); } catch { }
                     }
@@ -1643,7 +1680,6 @@ namespace XQLite.AddIn
             // ★ 범위를 블록으로 잘라 Validation.Add/속성 설정을 수행하는 헬퍼
             static void ApplyValidationChunked(Excel.Range whole, Action<Excel.Validation> apply)
             {
-                const int BLOCK_ROWS = 8192; // 안전 블록 크기
                 int rows = 1, cols = 1, top = 1, left = 1;
                 try { rows = whole.Rows.Count; } catch { }
                 try { cols = whole.Columns.Count; } catch { }
@@ -1653,28 +1689,41 @@ namespace XQLite.AddIn
                 var ws = whole.Worksheet as Excel.Worksheet;
                 if (ws == null || rows <= 0 || cols <= 0) return;
 
-                for (int r0 = 0; r0 < rows; r0 += BLOCK_ROWS)
+                // 큰 범위에서 0x800A03EC가 나면 단계적으로 더 잘게 쪼개 재시도
+                int[] steps = new[] { 8192, 2048, 512, 128 };
+
+                foreach (var step in steps)
                 {
-                    int r1 = Math.Min(rows - 1, r0 + BLOCK_ROWS - 1);
-                    Excel.Range? block = null;
-                    try
+                    bool allOk = true;
+                    for (int r0 = 0; r0 < rows; r0 += step)
                     {
-                        var tl = (Excel.Range)ws.Cells[top + r0, left];
-                        var br = (Excel.Range)ws.Cells[top + r1, left + cols - 1];
-                        block = ws.Range[tl, br];
+                        int r1 = Math.Min(rows - 1, r0 + step - 1);
+                        Excel.Range? block = null;
+                        try
+                        {
+                            var tl = (Excel.Range)ws.Cells[top + r0, left];
+                            var br = (Excel.Range)ws.Cells[top + r1, left + cols - 1];
+                            block = ws.Range[tl, br];
 
-                        // 이전 검증 흔적 제거 (블록 단위로도 한 번 더)
-                        try { block.Validation?.Delete(); } catch { }
+                            // 잔존 검증 제거
+                            try { block.Validation?.Delete(); } catch { }
 
-                        var v = block.Validation;
-                        if (v != null) apply(v);
+                            // Excel 내부 상태(클립보드/편집) 영향 최소화
+                            try { ws.Application.CutCopyMode = 0; } catch { }
+
+                            var v = block.Validation;
+                            if (v != null) apply(v);
+                        }
+                        catch
+                        {
+                            // 이 단계에서 실패 → 더 작은 블록 단계로 재시도
+                            allOk = false;
+                        }
+                        finally { XqlCommon.ReleaseCom(block); }
                     }
-                    catch
-                    {
-                        // 블록 실패는 무음 (다음 블록 진행)
-                    }
-                    finally { XqlCommon.ReleaseCom(block); }
+                    if (allOk) return; // 이 단계에서 성공했으면 종료
                 }
+                // 모든 단계 실패: 유효성은 포기(락으로 보호됨)
             }
         }
 

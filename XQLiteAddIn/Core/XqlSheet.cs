@@ -3,9 +3,10 @@ using Microsoft.Office.Interop.Excel;
 using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
-using System.Globalization;
+using System.Xml.Linq;
 using static XQLite.AddIn.XqlCommon;
 using Excel = Microsoft.Office.Interop.Excel;
 
@@ -114,10 +115,6 @@ namespace XQLite.AddIn
         }
 
         // ───────────────────────── UsedRange 안전 접근 유틸
-        /// <summary>
-        /// UsedRange의 경계(첫행/첫열/끝행/끝열)를 안전하게 얻는다.
-        /// 실패 시 최소값(1,1,1,1)로 채우며 false 반환. 성공 시 true.
-        /// </summary>
         internal static bool TryGetUsedBounds(Excel.Worksheet ws,
             out int firstRow, out int firstCol, out int lastRow, out int lastCol)
         {
@@ -183,10 +180,6 @@ namespace XQLite.AddIn
         }
 
         // ───────────────────────── Header (1행)
-        /// <summary>
-        /// 1행 헤더 Range와 트림된 헤더 텍스트 리스트를 반환.
-        /// 반환된 header는 호출자가 해제 책임(Detach)로 가져감.
-        /// </summary>
         internal static (Excel.Range header, List<string> names) GetHeaderAndNames(Excel.Worksheet ws)
         {
             TryGetUsedBounds(ws, out var fr, out var fc, out var lr, out var lc);
@@ -201,9 +194,6 @@ namespace XQLite.AddIn
             return (detached, names);
         }
 
-        /// <summary>
-        /// 헤더 Fallback: 1행 전체 중에서 마지막 실제 텍스트가 있는 열까지를 헤더로 간주.
-        /// </summary>
         internal static Excel.Range GetHeaderRange(Excel.Worksheet sh)
         {
             TryGetUsedBounds(sh, out _, out _, out _, out var lc);
@@ -223,7 +213,6 @@ namespace XQLite.AddIn
             return SmartCom<Range>.Wrap(sh.Range[s.Value, e.Value]).Detach()!;
         }
 
-        /// <summary>헤더 Range에서 트림된 컬럼명 배열을 뽑아낸다. 빈 값은 A/B/C…로 대체.</summary>
         internal static List<string> ComputeHeaderNames(Excel.Range header)
         {
             var names = new List<string>(Math.Max(1, header?.Columns.Count ?? 0));
@@ -255,7 +244,6 @@ namespace XQLite.AddIn
             return names;
         }
 
-        /// <summary>헤더가 A/B/C… 기본 글자들로만 구성되어 있는지 판별.</summary>
         internal static bool IsFallbackLetterHeader(Excel.Range header)
         {
             if (header == null || header.Columns.Count == 0) return true;
@@ -270,89 +258,11 @@ namespace XQLite.AddIn
             return true;
         }
 
-        /// <summary>
-        /// 테이블명으로 워크시트를 찾는다. (캐시 사용하지 않고 매번 통합문서 스캔)
-        /// </summary>
-        internal static Excel.Worksheet? FindWorksheetByTable(Excel.Application app, string table, out XqlSheet.Meta? smeta)
-        {
-            smeta = null;
-            if (app is null) return null;
-
-            // 1) ActiveWorkbook 우선
-            using (var wbW = SmartCom<Excel.Workbook>.Wrap(app.ActiveWorkbook))
-            {
-                var hit = ScanWorkbookForTable(wbW.Value, table, out smeta);
-                if (hit != null) return hit;
-            }
-
-            // 2) 전체 Workbooks 안전 순회
-            using (var booksW = SmartCom<Excel.Workbooks>.Wrap(app.Workbooks))
-            {
-                int n = booksW.Value?.Count ?? 0;
-                for (int i = 1; i <= n; i++)
-                {
-                    Excel.Workbook? wb = null;
-                    try
-                    {
-                        wb = booksW.Value![i];
-                        var hit = ScanWorkbookForTable(wb, table, out smeta);
-                        if (hit != null) return hit;
-                    }
-                    catch { /* 다음 워크북 계속 */ }
-                }
-            }
-            return null;
-
-            static Excel.Worksheet? ScanWorkbookForTable(Excel.Workbook? wb, string table, out XqlSheet.Meta? meta)
-            {
-                meta = null; if (wb == null) return null;
-                try
-                {
-                    foreach (Excel.Worksheet w in wb.Worksheets)
-                    {
-                        try
-                        {
-                            if (XqlAddIn.Sheet!.TryGetSheet(w.Name, out var m))
-                            {
-                                var t = string.IsNullOrWhiteSpace(m.TableName) ? w.Name : m.TableName!;
-                                if (string.Equals(t, table, StringComparison.OrdinalIgnoreCase)) { meta = m; return w; }
-                            }
-                            else if (string.Equals(w.Name, table, StringComparison.OrdinalIgnoreCase))
-                            { meta = XqlAddIn.Sheet!.GetOrCreateSheet(w.Name); return w; }
-                        }
-                        catch { /* skip damaged sheet */ }
-                    }
-                }
-                catch { }
-                return null;
-            }
-        }
-
-        /// <summary>
-        /// 이 시트가 부트스트랩(헤더/데이터 초기화)이 필요한 상태인지 판단.
-        /// 마커 없음 OR 사실상 비어있음 OR 1행이 A/B/C…만 있을 때 true.
-        /// </summary>
-        internal static bool NeedsBootstrap(Excel.Worksheet ws)
-        {
-            try
-            {
-                if (TryGetHeaderMarker(ws, out var hdr)) { using var _ = SmartCom<Range>.Wrap(hdr); return false; }
-
-                if (!TryGetUsedBounds(ws, out var fr, out var fc, out var lr, out var lc)) return false;
-                if (fr == lr && fc == lc) return true; // 사실상 비어있음(1셀)
-
-                using var header = SmartCom<Range>.Wrap(GetHeaderRange(ws));
-                return IsFallbackLetterHeader((header.Value as Range)!);
-            }
-            catch { return false; }
-        }
-
         // ───────────────────────── Finders (name/sheet/listobject)
         internal static Excel.Worksheet? FindWorksheet(Excel.Application app, string sheetName)
         {
             if (app is null || string.IsNullOrWhiteSpace(sheetName)) return null;
 
-            // ActiveWorkbook 우선
             using (var awb = SmartCom<Excel.Workbook>.Wrap(app.ActiveWorkbook))
             {
                 if (awb.Value != null)
@@ -365,7 +275,6 @@ namespace XQLite.AddIn
                 }
             }
 
-            // 글로벌 검색
             using (var books = SmartCom<Excel.Workbooks>.Wrap(app.Workbooks))
             {
                 int n = books.Value?.Count ?? 0;
@@ -507,7 +416,7 @@ namespace XQLite.AddIn
                 var v = header.Value.Value2 as object[,];
                 if (v == null) continue;
 
-                string first = Convert.ToString(v[1, 1], CultureInfo.InvariantCulture) ?? string.Empty;
+                string first = (Convert.ToString(v[1, 1], CultureInfo.InvariantCulture) ?? string.Empty).Trim();
                 if (string.Equals(first, caption, StringComparison.Ordinal))
                 {
                     return lo;
@@ -516,7 +425,7 @@ namespace XQLite.AddIn
                 int cols = header.Value.Columns.Count;
                 var joined = string.Empty;
                 for (int i = 1; i <= cols; i++)
-                    joined += (i == 1 ? "" : "|") + (Convert.ToString(v[1, i], CultureInfo.InvariantCulture) ?? string.Empty);
+                    joined += (i == 1 ? "" : "|") + ((Convert.ToString(v[1, i], CultureInfo.InvariantCulture) ?? string.Empty).Trim());
                 if (string.Equals(joined, caption, StringComparison.Ordinal))
                 {
                     return lo;
@@ -569,13 +478,28 @@ namespace XQLite.AddIn
                     if (seg.StartsWith("H", StringComparison.Ordinal) && seg.Contains('C'))
                     {
                         var hc = seg.Substring(1).Split('C');
-                        hRow = int.Parse(hc[0], CultureInfo.InvariantCulture);
-                        hCol = int.Parse(hc[1], CultureInfo.InvariantCulture);
+                        if (hc.Length == 2)
+                        {
+                            _ = int.TryParse(hc[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out hRow);
+                            _ = int.TryParse(hc[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out hCol);
+                        }
                     }
-                    else if (seg.StartsWith("dx=", StringComparison.Ordinal)) dc = ParseIntOrDefault(seg, 3);
-                    else if (seg.StartsWith("dr=", StringComparison.Ordinal)) dr = ParseIntOrDefault(seg, 3);
-                    else if (seg.StartsWith("dc=", StringComparison.Ordinal)) dc = ParseIntOrDefault(seg, 3);
-                    else if (seg.StartsWith("hdr=", StringComparison.Ordinal)) hdr = Unescape(seg.Substring(4));
+                    else if (seg.StartsWith("dx=", StringComparison.Ordinal))
+                    {
+                        dc = ParseIntOrDefault(seg, 3);
+                    }
+                    else if (seg.StartsWith("dr=", StringComparison.Ordinal))
+                    {
+                        dr = ParseIntOrDefault(seg, 3);
+                    }
+                    else if (seg.StartsWith("dc=", StringComparison.Ordinal))
+                    {
+                        dc = ParseIntOrDefault(seg, 3);
+                    }
+                    else if (seg.StartsWith("hdr=", StringComparison.Ordinal))
+                    {
+                        hdr = Unescape(seg.Substring(4));
+                    }
                 }
 
                 d = new RelDesc(kind, sheet, table, hRow, hCol, dr, dc, hdr);
@@ -584,9 +508,6 @@ namespace XQLite.AddIn
             catch { return false; }
         }
 
-        /// <summary>
-        /// 리소스 키(col/cell)를 Range로 해석. ListObject가 없으면 헤더 마커 → 폴백 헤더로 앵커를 찾는다.
-        /// </summary>
         internal static bool TryResolve(
             Excel.Application app,
             RelDesc d,
@@ -601,7 +522,6 @@ namespace XQLite.AddIn
                 using var _ws = SmartCom<Excel.Worksheet>.Wrap(FindWorksheet(app, d.Sheet));
                 if (_ws.Value == null) return false;
 
-                // 1) ListObject 우선
                 using var _lo = SmartCom<Excel.ListObject>.Wrap(
                     FindListObject(_ws.Value, d.Table) ?? FindListObjectByTable(_ws.Value, d.Table));
 
@@ -616,7 +536,6 @@ namespace XQLite.AddIn
                 }
                 else
                 {
-                    // 2) 헤더 마커 → 3) 폴백 헤더
                     Excel.Range? hdr = null;
                     if (TryGetHeaderMarker(_ws.Value, out var m)) hdr = m;
                     hdr ??= GetHeaderRange(_ws.Value);
@@ -681,9 +600,6 @@ namespace XQLite.AddIn
             catch { return null; }
         }
 
-        /// <summary>
-        /// 셀 값 검증(형/제약). 존재하지 않는 시트/컬럼이면 통과(보수적으로 허용).
-        /// </summary>
         internal ValidationResult ValidateCell(string sheet, string col, object? value)
         {
             if (!_sheets.TryGetValue(sheet, out var sm))
@@ -692,11 +608,9 @@ namespace XQLite.AddIn
             if (!sm.Columns.TryGetValue(col, out var ct))
                 return ValidationResult.Ok();
 
-            // NotNull
             if (!ct.Nullable && XqlCommon.IsNullish(value))
                 return ValidationResult.Fail(ErrCode.E_NULL_NOT_ALLOWED, "Null/empty is not allowed.");
 
-            // 타입별 검증
             switch (ct.Kind)
             {
                 case ColumnKind.Int:
@@ -789,11 +703,9 @@ namespace XQLite.AddIn
             using var wbn = SmartCom<Names>.Wrap(wb.Value!.Names);
             using var wsn = SmartCom<Names>.Wrap(ws.Names);
 
-            // 기존 것(양쪽 범위) 안전 삭제
             TryDeleteName(wsn.Value!, key);
             TryDeleteName(wbn.Value!, key);
 
-            // RefersTo: ='<시트명>'!$A$1:$D$1
             var sheetName = ws.Name.Replace("'", "''");
             var addr = header.Address[true, true, Excel.XlReferenceStyle.xlA1, false];
             var refersTo = $"='{sheetName}'!{addr}";
@@ -817,7 +729,7 @@ namespace XQLite.AddIn
             catch { /* ignore */ }
         }
 
-        // === 추가: 이름 키로 직접 접근(시트 리네임/삭제용) ===
+        // === 이름 키로 직접 접근(시트 리네임/삭제용) ===
         private static bool TryGetHeaderMarkerByKey(Excel.Workbook wb, string headerKey, out Excel.Range headerRange)
         {
             headerRange = null!;
@@ -853,6 +765,7 @@ namespace XQLite.AddIn
 
         private static string Escape(string s) => s.Replace("\\", "\\\\").Replace(":", "\\:");
         private static string Unescape(string s) => s.Replace("\\:", ":").Replace("\\\\", "\\");
+
         private static int ParseIntOrDefault(string s, int startIndex, int def = 0)
         {
             if (string.IsNullOrEmpty(s) || startIndex >= s.Length) return def;
@@ -888,13 +801,11 @@ namespace XQLite.AddIn
         // ───────────────────────── 키 열 검색
         internal static int FindKeyColumnAbsolute(Excel.Range header, string keyName)
         {
-            // 1) 지정 키명 우선
             if (!string.IsNullOrWhiteSpace(keyName))
             {
                 int hit = FindBy(header, keyName);
                 if (hit > 0) return hit;
             }
-            // 2) 'id' → 'key' → 3) 첫 열
             int id = FindBy(header, "id");
             if (id > 0) return id;
             int key = FindBy(header, "key");
@@ -915,7 +826,8 @@ namespace XQLite.AddIn
             }
         }
 
-        // ── 상태 시트 보장 & 찾기
+        // ── 상태 시트/섀도 시트
+
         internal static Excel.Worksheet EnsureStateSheet(Excel.Workbook wb)
         {
             foreach (Excel.Worksheet ws in wb.Worksheets)
@@ -930,7 +842,6 @@ namespace XQLite.AddIn
             return sh;
         }
 
-        // K/V 전체 읽기 (2행부터 끝까지)
         internal static Dictionary<string, string> StateReadAll(Excel.Workbook wb)
         {
             var map = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -951,7 +862,6 @@ namespace XQLite.AddIn
             return map;
         }
 
-        // 여러 K/V 한 번에 upsert
         internal static void StateSetMany(Excel.Workbook wb, IReadOnlyDictionary<string, string> kv)
         {
             if (kv == null || kv.Count == 0) return;
@@ -998,7 +908,6 @@ namespace XQLite.AddIn
             }
         }
 
-        // ───────────────────────── Shadow sheet (fingerprints)
         private static Excel.Worksheet EnsureShadowSheet(Excel.Workbook wb)
         {
             foreach (Excel.Worksheet ws in wb.Worksheets)
@@ -1038,7 +947,6 @@ namespace XQLite.AddIn
             rg.Value!.Value2 = data;
         }
 
-        // (옵션) 헤더에서 col_uid를 얻는 간단 맵 — 최소 구현: 이름 자체를 uid로 사용
         internal static Dictionary<string, string> BuildColUidMap(Excel.Worksheet ws, Excel.Range header)
         {
             var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -1052,71 +960,48 @@ namespace XQLite.AddIn
             return map;
         }
 
-        // ───────────────────────── 여기부터: 시트 리네임/삭제 처리 추가 ─────────────────────────
-
-        /// <summary>
-        /// (이벤트 훅) 시트 이름이 변경될 때 호출.
-        /// - 서버 테이블명 rename (성공 시 로컬 메타 갱신)
-        /// - 헤더 마커 이름(_XQL_HDR_*)도 old→new로 재발급
-        /// </summary>
-        /// <param name="ws">변경된 Worksheet (이 시점엔 ws.Name == newName)</param>
-        /// <param name="oldName">이전 시트명</param>
-        /// <param name="newName">새 시트명</param>
-        /// <param name="tryRenameTable">서버 콜백 (oldTable, newTable) => true/false</param>
-        /// <returns>처리 성공 여부(부분성공도 true)</returns>
+        // ───────────────────────── 여기부터: 시트 리네임/삭제 처리 ─────────────────────────
         internal bool HandleSheetRenamed(Excel.Worksheet ws, string oldName, string newName, Func<string, string, bool>? tryRenameTable)
         {
             try
             {
                 if (string.IsNullOrWhiteSpace(oldName) || string.IsNullOrWhiteSpace(newName)) return false;
+                if (oldName.StartsWith(".", StringComparison.Ordinal) || newName.StartsWith(".", StringComparison.Ordinal))
+                    return true;
+
                 var wb = (Excel.Workbook)ws.Parent;
 
-                // 1) 메타: old 키를 new 키로 이전 (존재시)
                 string oldTable = oldName;
                 if (_sheets.TryGetValue(oldName, out var meta))
                 {
                     oldTable = string.IsNullOrWhiteSpace(meta.TableName) ? oldName : meta.TableName;
                 }
 
-                // 2) 서버 rename 우선 시도
                 try
                 {
                     if (tryRenameTable != null)
-                    {
-                        // 서버 rename 실패하더라도 로컬은 계속(부분 성공 허용)
                         _ = tryRenameTable(oldTable, newName);
-                    }
                 }
-                catch { /* ignore server error */ }
+                catch { /* ignore */ }
 
-                // 3) 헤더 마커 이름 키도 교체: _XQL_HDR_old → _XQL_HDR_new
                 var oldKey = HeaderNameOf(oldName);
                 var newKey = HeaderNameOf(newName);
                 if (TryGetHeaderMarkerByKey(wb, oldKey, out var oldHeaderRange))
                 {
-                    // 동일 범위로 새 이름 추가 후 구 키 삭제
                     try
                     {
                         using var wbn = SmartCom<Names>.Wrap(wb.Names);
                         var sheetName = ws.Name.Replace("'", "''");
                         var addr = oldHeaderRange.Address[true, true, Excel.XlReferenceStyle.xlA1, false];
                         var refersTo = $"='{sheetName}'!{addr}";
-                        // 새 키 생성
                         using var _ = SmartCom<Name>.Wrap(wbn.Value!.Add(Name: newKey, RefersTo: refersTo));
-                        // 구 키 제거
                         ClearHeaderMarkerByKey(wb, oldKey);
-                        try
-                        {
-                            var nm = TryFindName(wbn.Value!, newKey);
-                            if (nm != null) nm.Visible = false;
-                        }
-                        catch { }
+                        try { var nm = TryFindName(wbn.Value!, newKey); if (nm != null) nm.Visible = false; } catch { }
                     }
-                    catch { /* fallback below */ }
+                    catch { /* fallback: 재계산하여 새 마커 */ }
                 }
                 else
                 {
-                    // 마커가 없으면 현 헤더 범위 계산해서 새 키로 생성
                     try
                     {
                         var hdr = GetHeaderRange(ws);
@@ -1125,7 +1010,6 @@ namespace XQLite.AddIn
                     catch { }
                 }
 
-                // 4) 메타 레지스트리 키 이전/보정
                 if (_sheets.TryGetValue(oldName, out var metaOld))
                 {
                     _sheets.Remove(oldName);
@@ -1134,7 +1018,6 @@ namespace XQLite.AddIn
                 }
                 else
                 {
-                    // 없으면 생성해 두되 TableName=newName 으로 동기화
                     var m = GetOrCreateSheet(newName);
                     m.TableName = newName;
                 }
@@ -1147,16 +1030,83 @@ namespace XQLite.AddIn
             }
         }
 
-        /// <summary>
-        /// (이벤트 훅) 시트가 제거될 때 호출.
-        /// - 서버 테이블 drop
-        /// - 헤더 마커/메타 엔트리 정리
-        /// </summary>
+        /// <summary>테이블명으로 워크시트를 찾는다. (캐시 사용하지 않고 매번 통합문서 스캔)</summary>
+        internal static Excel.Worksheet? FindWorksheetByTable(Excel.Application app, string table, out XqlSheet.Meta? smeta)
+        {
+            smeta = null;
+            if (app is null) return null;
+
+            // 1) ActiveWorkbook 우선
+            using (var wbW = SmartCom<Excel.Workbook>.Wrap(app.ActiveWorkbook))
+            {
+                var hit = ScanWorkbookForTable(wbW.Value, table, out smeta);
+                if (hit != null) return hit;
+            }
+
+            // 2) 전체 Workbooks 안전 순회
+            using (var booksW = SmartCom<Excel.Workbooks>.Wrap(app.Workbooks))
+            {
+                int n = booksW.Value?.Count ?? 0;
+                for (int i = 1; i <= n; i++)
+                {
+                    Excel.Workbook? wb = null;
+                    try
+                    {
+                        wb = booksW.Value![i];
+                        var hit = ScanWorkbookForTable(wb, table, out smeta);
+                        if (hit != null) return hit;
+                    }
+                    catch { /* 다음 워크북 계속 */ }
+                }
+            }
+            return null;
+
+            static Excel.Worksheet? ScanWorkbookForTable(Excel.Workbook? wb, string table, out XqlSheet.Meta? meta)
+            {
+                meta = null; if (wb == null) return null;
+                try
+                {
+                    foreach (Excel.Worksheet w in wb.Worksheets)
+                    {
+                        try
+                        {
+                            if (XqlAddIn.Sheet!.TryGetSheet(w.Name, out var m))
+                            {
+                                var t = string.IsNullOrWhiteSpace(m.TableName) ? w.Name : m.TableName!;
+                                if (string.Equals(t, table, StringComparison.OrdinalIgnoreCase)) { meta = m; return w; }
+                            }
+                            else if (string.Equals(w.Name, table, StringComparison.OrdinalIgnoreCase))
+                            { meta = XqlAddIn.Sheet!.GetOrCreateSheet(w.Name); return w; }
+                        }
+                        catch { /* skip damaged sheet */ }
+                    }
+                }
+                catch { }
+                return null;
+            }
+        }
+
+        internal static bool NeedsBootstrap(Excel.Worksheet ws)
+        {
+            try
+            {
+                if (TryGetHeaderMarker(ws, out var hdr)) { using var _ = SmartCom<Range>.Wrap(hdr); return false; }
+
+                if (!TryGetUsedBounds(ws, out var fr, out var fc, out var lr, out var lc)) return false;
+                if (fr == lr && fc == lc) return true; // 사실상 비어있음(1셀)
+
+                using var header = SmartCom<Range>.Wrap(GetHeaderRange(ws));
+                return IsFallbackLetterHeader((header.Value as Range)!);
+            }
+            catch { return false; }
+        }
+
         internal bool HandleSheetDeleted(Excel.Workbook wb, string sheetName, Func<string, bool>? tryDropTable)
         {
             try
             {
                 if (string.IsNullOrWhiteSpace(sheetName)) return false;
+                if (sheetName.StartsWith(".", StringComparison.Ordinal)) return true;
 
                 string table = sheetName;
                 if (_sheets.TryGetValue(sheetName, out var meta))
@@ -1164,18 +1114,14 @@ namespace XQLite.AddIn
                     table = string.IsNullOrWhiteSpace(meta.TableName) ? sheetName : meta.TableName;
                 }
 
-                // 1) 서버 테이블 삭제
                 try
                 {
                     if (tryDropTable != null)
                         _ = tryDropTable(table);
                 }
-                catch { /* ignore server error */ }
+                catch { /* ignore */ }
 
-                // 2) 헤더 마커 제거
                 ClearHeaderMarkerByKey(wb, HeaderNameOf(sheetName));
-
-                // 3) 메타 레지스트리에서 제거
                 _sheets.Remove(sheetName);
 
                 return true;
@@ -1184,6 +1130,21 @@ namespace XQLite.AddIn
             {
                 return false;
             }
+        }
+
+        internal static bool TryResolveTableName(Excel.Worksheet ws, out string? table)
+        {
+            table = null;
+            try
+            {
+                if (ws == null) return false;
+                // 메타 우선
+                var sm = XqlAddIn.Sheet?.GetOrCreateSheet(ws.Name);
+                var name = sm != null && !string.IsNullOrWhiteSpace(sm.TableName) ? sm.TableName : ws.Name;
+                table = name;
+                return !string.IsNullOrWhiteSpace(table);
+            }
+            catch { return false; }
         }
     }
 }

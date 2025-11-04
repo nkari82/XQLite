@@ -3,27 +3,27 @@ using ExcelDna.Integration;
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading;
 using System.Threading.Tasks;
-using Excel = Microsoft.Office.Interop.Excel;
+using System.Windows.Input;
 using static XQLite.AddIn.XqlCommon;
+using Excel = Microsoft.Office.Interop.Excel;
 
 namespace XQLite.AddIn
 {
-    internal sealed class XqlExcelInterop(Excel.Application app, XqlSync sync, XqlCollab collab, XqlSheet sheet, XqlBackup backup) : IDisposable
+    internal sealed class XqlExcelInterop : IDisposable
     {
-        private readonly Excel.Application _app = app ?? throw new ArgumentNullException(nameof(app));
-        private readonly XqlSync _sync = sync ?? throw new ArgumentNullException(nameof(sync));
-        private readonly XqlCollab _collab = collab ?? throw new ArgumentNullException(nameof(collab));
-        private readonly XqlSheet _sheet = sheet ?? throw new ArgumentNullException(nameof(sheet));
-        private readonly XqlBackup _backup = backup ?? throw new ArgumentNullException(nameof(backup));
+        private readonly Excel.Application _app;
+        private readonly XqlSync _sync;
+        private readonly XqlCollab _collab;
+        private readonly XqlSheet _sheet;
+        private readonly XqlBackup _backup;
 
         private bool _started;
 
         // 시트 이름 변경/삭제 추적용: Workbook.FullName + "|" + Worksheet.CodeName -> LastKnownSheetName
         private readonly Dictionary<string, string> _knownSheetNames = new(StringComparer.Ordinal);
 
-        // ── Drop/Rename을 커밋 때만 반영하기 위한 대기열
+        // ── Drop/Rename을 커밋 때만 반영하기 위한 대기열 (+ dedupe)
         private readonly object _opsLock = new();
         private readonly List<PendingOp> _pendingOps = new();
 
@@ -37,6 +37,15 @@ namespace XQLite.AddIn
 
         public static event Action? SchemaChanged;
         public static event Action? RequestReevalCommit;
+
+        public XqlExcelInterop(Excel.Application app, XqlSync sync, XqlCollab collab, XqlSheet sheet, XqlBackup backup)
+        {
+            _app = app ?? throw new ArgumentNullException(nameof(app));
+            _sync = sync ?? throw new ArgumentNullException(nameof(sync));
+            _collab = collab ?? throw new ArgumentNullException(nameof(collab));
+            _sheet = sheet ?? throw new ArgumentNullException(nameof(sheet));
+            _backup = backup ?? throw new ArgumentNullException(nameof(backup));
+        }
 
         public void Start()
         {
@@ -59,7 +68,8 @@ namespace XQLite.AddIn
             }
             catch { /* ignore */ }
 
-            // 기존 핸들러
+            // 이벤트 핸들러
+            _app.EnableEvents = true;
             _app.SheetChange += App_SheetChange;
             _app.SheetSelectionChange += App_SheetSelectionChange;
             _app.WorkbookOpen += App_WorkbookOpen;
@@ -96,14 +106,14 @@ namespace XQLite.AddIn
         {
             try
             {
-                // 0) 커밋 전 스키마 보장
-                await EnsureActiveSheetSchema().ConfigureAwait(false);
-
-                // 0.5) ★ Rename/Drop 대기열 먼저 처리 (업서트 전에 선반영이 일반적으로 안전)
+                // (A) ★ Rename/Drop 대기열을 가장 먼저 처리 (스키마 보정보다 앞!)
                 if (XqlAddIn.Backend is IXqlBackend be0)
                     await FlushPendingTableOpsAsync(be0).ConfigureAwait(false);
 
-                // 1) Excel 스레드에서 스냅샷(스칼라만 보존)
+                // (B) 커밋 전 스키마 보장(활성 시트만)
+                await EnsureActiveSheetSchema().ConfigureAwait(false);
+
+                // (C) Excel 스레드에서 스냅샷(스칼라만 보존)
                 var snapshot = await OnExcelThreadAsync(() =>
                 {
                     var app = ExcelDnaUtil.Application as Excel.Application;
@@ -198,14 +208,14 @@ namespace XQLite.AddIn
                 if (string.IsNullOrEmpty(snapshot.SheetName) || snapshot.Rows.Count == 0)
                     return;
 
-                // 2) 서버 호출 (비-COM)
+                // (D) 서버 호출 (비-COM)
                 if (XqlAddIn.Backend is IXqlBackend be)
                 {
                     var resp = await be.UpsertRows(snapshot.TableName, snapshot.Rows).ConfigureAwait(false);
                     if (resp?.Errors is { Count: > 0 })
                         XqlLog.Warn("Commit errors (upsertRows): " + string.Join("; ", resp.Errors));
 
-                    // 3) Assigned → Excel 스레드에서 반영 (조건부 쓰기 제거)
+                    // (E) Assigned → Excel 스레드에서 반영
                     if (resp?.Assigned is { Count: > 0 } && snapshot.TempRowToExcelRow.Count > 0)
                     {
                         await OnExcelThreadAsync(() =>
@@ -226,24 +236,20 @@ namespace XQLite.AddIn
                                 using var keyCell = SmartCom<Excel.Range>.Acquire(
                                     () => (Excel.Range)wsW.Value!.Cells[rowIdx, snapshot.KeyAbsCol]);
 
-                                // 무조건 Value2 기록 + 1회 재시도
                                 try { if (keyCell != null) keyCell.Value!.Value2 = a.NewId; }
-                                catch
-                                {
-                                    try { if (keyCell != null) keyCell.Value!.Value2 = a.NewId; } catch { }
-                                }
+                                catch { try { if (keyCell != null) keyCell.Value!.Value2 = a.NewId; } catch { } }
                             }
                             return 0;
                         }).ConfigureAwait(false);
                     }
                 }
 
-                // 4) 최신 반영을 위해 Pull (증분)
+                // (F) 최신 반영을 위해 Pull (증분)
 #pragma warning disable CS4014
                 _sync.PullSince(null);
 #pragma warning restore CS4014
 
-                // 5) 동시성으로 잠깐 스키마가 어긋났을 수 있으니 보정
+                // (G) 동시성으로 잠깐 스키마가 어긋났을 수 있으니 보정
                 await EnsureActiveSheetSchema().ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -275,7 +281,19 @@ namespace XQLite.AddIn
 
         private void App_WorkbookBeforeClose(Excel.Workbook wb, ref bool Cancel)
         {
+            // 협업 락 해제
             var _ = _collab.ReleaseByMe();
+
+            // ★ 닫기 직전 보류된 Rename/Drop 최종 플러시(누락 방지)
+            try
+            {
+                if (XqlAddIn.Backend is IXqlBackend be)
+                {
+                    FlushPendingTableOpsSync(be, timeoutMs: 3000);
+                }
+            }
+            catch { /* ignore */ }
+
             try { _sync.Stop(); } catch { }
         }
 
@@ -308,31 +326,42 @@ namespace XQLite.AddIn
         {
             try
             {
-                var ws = Sh as Excel.Worksheet; if (ws == null) return;
+                var ws = Sh as Excel.Worksheet;
+                if (ws == null) return;
 
-                // COM 접근은 즉시 끝내고 값만 확보
-                string wbFull = SafeWorkbookFullName(ws);
-                string code = SafeCodeName(ws);
-                string sheetName = ws.Name ?? "";
+                // 내부 관리 시트(.xql_*)는 서버와 동기화하지 않음
+                var sheetName = ws.Name ?? "";
+                if (sheetName.StartsWith(".", StringComparison.Ordinal)) return;
 
-                if (sheetName.StartsWith(".", StringComparison.Ordinal)) return; // 내부 .xql_* 시트 무시
+                // 삭제 직전 테이블명 확정
+                string table;
+                if (XqlSheet.TryResolveTableName(ws, out var tbl) && !string.IsNullOrWhiteSpace(tbl))
+                    table = tbl!;
+                else
+                {
+                    var sm = _sheet.GetOrCreateSheet(sheetName);
+                    table = string.IsNullOrWhiteSpace(sm.TableName) ? sheetName : sm.TableName!;
+                }
 
-                var sm = _sheet.GetOrCreateSheet(sheetName);
-                string table = string.IsNullOrWhiteSpace(sm.TableName) ? sheetName : sm.TableName!;
-
-                // 로컬 캐시에서 제거
-                var key = MakeKey(wbFull, code);
+                // 로컬 추적 캐시에서 제거
+                var key = MakeKey(SafeWorkbookFullName(ws), SafeCodeName(ws));
                 if (!string.IsNullOrEmpty(key)) _knownSheetNames.Remove(key!);
 
-                // ★ 변경점: 즉시 서버 drop 호출하지 말고 큐에 적재
-                lock (_opsLock)
+                // 드롭을 큐잉
+                EnqueuePendingDrop(table);
+
+                // 활성 시트 변경/포커스 이슈와 무관하게 "즉시" 한 번 플러시 시도 (백그라운드)
+                if (XqlAddIn.Backend is IXqlBackend be)
                 {
-                    _pendingOps.Add(new PendingOp { Kind = PendingKind.Drop, TableOld = table });
+                    _ = Task.Run(async () =>
+                                        {
+                                            try { await FlushPendingTableOpsAsync(be).ConfigureAwait(false); }
+                                            catch { /* ignore */ }
+                                        });
                 }
             }
             catch { }
         }
-
         // SelectionChange는 자주 오므로 여기서도 rename 검사(안전망)
         private void App_SheetSelectionChange(object Sh, Excel.Range Target)
         {
@@ -374,7 +403,7 @@ namespace XQLite.AddIn
                 if (string.Equals(prevName, currName, StringComparison.Ordinal))
                     return; // 변경 없음
 
-                // 여기 오면 실제 이름 변경 발생
+                // 실제 이름 변경 발생
                 var sm = _sheet.GetOrCreateSheet(prevName);
                 string tableOld = string.IsNullOrWhiteSpace(sm.TableName) ? prevName : sm.TableName!;
                 string tableNew = currName;
@@ -383,11 +412,8 @@ namespace XQLite.AddIn
                 sm.TableName = tableNew;
                 _knownSheetNames[key] = currName;
 
-                // ★ 변경점: 즉시 서버 rename 호출하지 말고 큐에 적재
-                lock (_opsLock)
-                {
-                    _pendingOps.Add(new PendingOp { Kind = PendingKind.Rename, TableOld = tableOld, TableNew = tableNew });
-                }
+                // ★ 즉시 서버 rename 대신 대기열에 적재(중복/상충 제거)
+                EnqueuePendingRename(tableOld, tableNew);
             }
             catch { }
         }
@@ -464,6 +490,69 @@ namespace XQLite.AddIn
             }
         }
 
+        // 워크북 종료 직전 동기 flush (타임아웃 방지용)
+        private void FlushPendingTableOpsSync(IXqlBackend be, int timeoutMs)
+        {
+            try
+            {
+                var t = FlushPendingTableOpsAsync(be);
+                t.Wait(Math.Max(500, timeoutMs));
+            }
+            catch { /* swallow */ }
+        }
+
+        // ── 대기열 적재 헬퍼(중복/상충 제거)
+        private void EnqueuePendingDrop(string table)
+        {
+            if (string.IsNullOrWhiteSpace(table)) return;
+            lock (_opsLock)
+            {
+                // 이미 같은 테이블에 대한 Drop이 있으면 무시
+                if (_pendingOps.Any(p => p.Kind == PendingKind.Drop && string.Equals(p.TableOld, table, StringComparison.Ordinal)))
+                    return;
+
+                // 같은 테이블Old를 대상으로 한 Rename이 있었다면 → 최종적으로 Drop만 남기고 Rename 제거
+                _pendingOps.RemoveAll(p => p.Kind == PendingKind.Rename && string.Equals(p.TableOld, table, StringComparison.Ordinal));
+
+                _pendingOps.Add(new PendingOp { Kind = PendingKind.Drop, TableOld = table });
+            }
+            try { RequestReevalCommit?.Invoke(); } catch { }
+        }
+
+        private void EnqueuePendingRename(string oldName, string newName)
+        {
+            if (string.IsNullOrWhiteSpace(oldName) || string.IsNullOrWhiteSpace(newName)) return;
+            if (string.Equals(oldName, newName, StringComparison.Ordinal)) return;
+
+            lock (_opsLock)
+            {
+                // 이미 동일한 rename이 있다면 스킵
+                if (_pendingOps.Any(p => p.Kind == PendingKind.Rename
+                                          && string.Equals(p.TableOld, oldName, StringComparison.Ordinal)
+                                          && string.Equals(p.TableNew, newName, StringComparison.Ordinal)))
+                    return;
+
+                // oldName에 대한 Drop이 큐에 있으면: Drop 우선이므로 rename 무시
+                if (_pendingOps.Any(p => p.Kind == PendingKind.Drop && string.Equals(p.TableOld, oldName, StringComparison.Ordinal)))
+                    return;
+
+                // 연쇄 rename 압축: (A->B) 후 (B->C) 들어오면 (A->C)로 병합
+                var idx = _pendingOps.FindIndex(p => p.Kind == PendingKind.Rename && string.Equals(p.TableOld, oldName, StringComparison.Ordinal));
+                if (idx >= 0)
+                {
+                    _pendingOps[idx].TableNew = newName;
+                }
+                else
+                {
+                    _pendingOps.Add(new PendingOp { Kind = PendingKind.Rename, TableOld = oldName, TableNew = newName });
+                }
+            }
+            try { RequestReevalCommit?.Invoke(); } catch { }
+        }
+
+        // ────────────────────────────────────────────────────────────────────
+        // 이하 변경 없음(핵심 변경은 위의 삭제/rename 큐 + 플러시 + 커밋 순서)
+        // 헤더/데이터 범위 해석, OnChange 편집전송, 스키마 보정 등은 기존 그대로 유지
         // ────────────────────────────────────────────────────────────────────
 
         private static (Excel.Range? header, Excel.Range? data, Excel.ListObject? lo) ResolveHeaderAndData(Excel.Worksheet sh)
@@ -550,7 +639,6 @@ namespace XQLite.AddIn
         private static Excel.Range? SafeIntersect(Excel.Application app, Excel.Range a, Excel.Range b)
         { try { return app.Intersect(a, b) as Excel.Range; } catch { return null; } }
 
-        // (스키마 보정부는 기존 로직과 동일)
         private async Task EnsureActiveSheetSchema()
         {
             if (XqlAddIn.Backend is not IXqlBackend be) return;

@@ -19,7 +19,8 @@ namespace XQLite.AddIn
     // =======================================================================
     internal interface IXqlBackend : IDisposable
     {
-        internal enum ConnState { Disconnected, Connecting, Online, Degraded }
+        // ⚠ 인터페이스 멤버엔 접근지정자 금지 → internal 제거
+        enum ConnState { Disconnected, Connecting, Online, Degraded }
 
         // Sync
         Task<UpsertResult> UpsertCells(IEnumerable<EditCell> cells, CancellationToken ct = default);
@@ -86,12 +87,12 @@ namespace XQLite.AddIn
         }";
 
         private const string SUB_ROWS = @"
-        subscription{
-          events{
-            max_row_version
-            max_by_table
-            patches { table row_key row_version deleted cells }
-          }
+        subscription($since:Long){
+            events(since_version:$since){
+                max_row_version
+                max_by_table
+                patches { table row_key row_version deleted cells }
+            }
         }";
 
         private const string MUT_UPSERT_CELLS = @"
@@ -344,7 +345,7 @@ namespace XQLite.AddIn
         public void StartSubscription(Action<ServerEvent> onEvent, long since)
         {
             StopSubscription();
-            var req = new GraphQLRequest { Query = SUB_ROWS };
+            var req = new GraphQLRequest { Query = SUB_ROWS, Variables = new { since } };
             var observable = _ws.CreateSubscriptionStream<JObject>(req);
             var sub = observable.Subscribe(
                 p =>
