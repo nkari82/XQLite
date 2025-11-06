@@ -86,8 +86,9 @@ namespace XQLite.AddIn
           }
         }";
 
+        // ⚠ 서버는 since_version: Int 이므로 Long → Int 로 통일
         private const string SUB_ROWS = @"
-        subscription($since:Long){
+        subscription($since:Int){
             events(since_version:$since){
                 max_row_version
                 max_by_table
@@ -149,14 +150,15 @@ namespace XQLite.AddIn
           }
         }";
 
+        // 서버는 Boolean! 반환 (index.ts)
         private const string MUT_DROP_TABLE = @"
         mutation($name:String!){
-            dropTable(name:$name)
+          dropTable(name:$name){ ok error }
         }";
-
+        
         private const string MUT_RENAME_TABLE = @"
-        mutation($old:String!,$fresh:String!){
-            renameTable(old:$old, fresh:$fresh)
+        mutation($old:String!, $fresh:String!){
+          renameTable(old:$old, fresh:$fresh){ ok error }
         }";
 
         private const string Q_META = @"query{ meta }";
@@ -345,7 +347,11 @@ namespace XQLite.AddIn
         public void StartSubscription(Action<ServerEvent> onEvent, long since)
         {
             StopSubscription();
-            var req = new GraphQLRequest { Query = SUB_ROWS, Variables = new { since } };
+
+            // 서버는 Int → 안전하게 clamp
+            var since32 = (int)XqlCommon.Clamp(since, int.MinValue, int.MaxValue);
+            var req = new GraphQLRequest { Query = SUB_ROWS, Variables = new { since = (int?)since32 } };
+
             var observable = _ws.CreateSubscriptionStream<JObject>(req);
             var sub = observable.Subscribe(
                 p =>
@@ -718,9 +724,16 @@ namespace XQLite.AddIn
 
                     if (p["cells"] is JObject cc)
                         foreach (var prop in cc.Properties())
-                            rp.Cells[prop.Name] = prop.Value.Type == JTokenType.Null ? null : prop.Value.ToObject<object?>();
-
-                    ev.Patches!.Add(rp);
+                            ev.Patches!.Add(new RowPatch
+                            {
+                                Table = rp.Table,
+                                RowKey = rp.RowKey,
+                                RowVersion = rp.RowVersion,
+                                Deleted = rp.Deleted,
+                                Cells = cc.Properties().ToDictionary(pr => pr.Name, pr => pr.Value.Type == JTokenType.Null ? null : pr.Value.ToObject<object?>(), StringComparer.Ordinal)
+                            });
+                    else
+                        ev.Patches!.Add(rp);
                 }
             }
             return ev;
@@ -783,10 +796,11 @@ namespace XQLite.AddIn
             try
             {
                 var resp = await SendMutationSafeAsync<JObject>(req, ct).ConfigureAwait(false);
-                return resp.Data?["dropTable"]?.Value<bool>() ?? false;
+                return ParseOkOrBool(resp.Data as JObject, "dropTable", out _);
             }
             catch { return false; }
         }
+
 
         public async Task<bool> TryRenameTable(string oldName, string newName, CancellationToken ct = default)
         {
@@ -794,11 +808,28 @@ namespace XQLite.AddIn
             try
             {
                 var resp = await SendMutationSafeAsync<JObject>(req, ct).ConfigureAwait(false);
-                return resp.Data?["renameTable"]?.Value<bool>() ?? false;
+                return ParseOkOrBool(resp.Data as JObject, "renameTable", out _);
             }
             catch { return false; }
         }
 
+        private static bool ParseOkOrBool(JObject? data, string field, out string? error)
+        {
+            error = null;
+            var node = data?[field];
+            if (node == null) return false;
+
+            if (node.Type == JTokenType.Boolean)
+                return node.Value<bool>();
+
+            if (node is JObject obj)
+            {
+                var ok = obj["ok"]?.Value<bool>() ?? false;
+                error = obj["error"]?.Value<string>();
+                return ok;
+            }
+            return false;
+        }
     }
 
     // =======================================================================

@@ -9,6 +9,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.ConstrainedExecution;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -475,67 +476,63 @@ namespace XQLite.AddIn
             catch { return false; }
         }
 
-        /// <summary>
-        /// Excel 화면/이벤트/알림을 일시적으로 끄고, 계산을 수동으로 전환하는 배치 스코프.
-        /// 캡처에 성공한 속성만 복구합니다.
-        /// </summary>
-        public readonly struct ExcelBatchScope : IDisposable
-        {
-            private readonly Excel.Application? _app;
-            private readonly bool _capEvents, _capScreen, _capAlerts;
-            private readonly bool _oldEvents, _oldScreen, _oldAlerts;
-            private readonly bool _calcTouched;
 
-            public ExcelBatchScope(Excel.Application? app)
+        /// <summary>
+        /// Excel 대량 조작 배치 스코프:
+        ///  - ScreenUpdating OFF
+        ///  - DisplayAlerts OFF
+        ///  - Calculation Manual
+        ///  - ✅ EnableEvents는 절대 건드리지 않음
+        /// </summary>
+        internal sealed class ExcelBatchScope : IDisposable
+        {
+            // 중첩 안전
+            private static int _depth = 0;
+
+            private readonly Excel.Application _app;
+            private readonly bool _touched;          // 이번 스코프에서 실제로 토글했는지
+            private readonly bool _prevEnableEvents;
+            private readonly bool _prevScreenUpdating;
+            private readonly Excel.XlCalculation _prevCalc;
+
+            public ExcelBatchScope(Excel.Application app, bool disableEvents = true, bool disableScreenUpdating = true, bool manualCalc = true)
             {
                 _app = app;
+                _touched = (_depth == 0); // 최외곽 스코프에서만 실제 토글
+                _depth++;
 
-                _oldEvents = _oldScreen = _oldAlerts = false;
-                _capEvents = _capScreen = _capAlerts = false;
-                _calcTouched = false;
-
-                if (app == null || app.Workbooks.Count == 0)
+                if (_touched)
                 {
-                    _calcTouched = false;
-                    return;
-                }
+                    // 기존 상태 백업
+                    try { _prevEnableEvents = app.EnableEvents; } catch { _prevEnableEvents = true; }
+                    try { _prevScreenUpdating = app.ScreenUpdating; } catch { _prevScreenUpdating = true; }
+                    try { _prevCalc = app.Calculation; } catch { _prevCalc = Excel.XlCalculation.xlCalculationAutomatic; }
 
-                // 1) 상태 캡처
-                try { _oldEvents = app.EnableEvents; _capEvents = true; } catch { }
-                try { _oldScreen = app.ScreenUpdating; _capScreen = true; } catch { }
-                try { _oldAlerts = app.DisplayAlerts; _capAlerts = true; } catch { }
-
-                // 2) 배치 모드
-                try { app.EnableEvents = false; } catch { }
-                try { app.ScreenUpdating = false; } catch { }
-                try { app.DisplayAlerts = false; } catch { }
-
-                try
-                {
-                    app.Calculation = Excel.XlCalculation.xlCalculationManual;
-                    _calcTouched = true;
+                    // 억제
+                    try { if (disableEvents) app.EnableEvents = false; } catch { }
+                    try { if (disableScreenUpdating) app.ScreenUpdating = false; } catch { }
+                    try { if (manualCalc) app.Calculation = Excel.XlCalculation.xlCalculationManual; } catch { }
                 }
-                catch
-                {
-                    _calcTouched = false;
-                }
+            }
+
+            public static ExcelBatchScope Enter(bool disableEvents = true, bool disableScreenUpdating = true, bool manualCalc = true)
+            {
+                var app = ExcelDnaUtil.Application as Excel.Application
+                          ?? throw new InvalidOperationException("Excel Application is null");
+                return new ExcelBatchScope(app, disableEvents, disableScreenUpdating, manualCalc);
             }
 
             public void Dispose()
             {
-                if (_app is null) return;
+                // 최종 스코프에서만 복구
+                if (_depth > 0) _depth--;
+                if (!_touched) return;
 
-                if (_calcTouched)
-                {
-                    try { _app.Calculation = Excel.XlCalculation.xlCalculationAutomatic; } catch { }
-                }
-
-                try { if (_capAlerts) _app.DisplayAlerts = _oldAlerts; } catch { }
-                try { if (_capScreen) _app.ScreenUpdating = _oldScreen; } catch { }
-                try { if (_capEvents) _app.EnableEvents = _oldEvents; } catch { }
+                try { _app.EnableEvents = _prevEnableEvents; } catch { try { _app.EnableEvents = true; } catch { } }
+                try { _app.ScreenUpdating = _prevScreenUpdating; } catch { try { _app.ScreenUpdating = true; } catch { } }
+                try { _app.Calculation = _prevCalc; } catch { try { _app.Calculation = Excel.XlCalculation.xlCalculationAutomatic; } catch { } }
             }
         }
-
         // =====================================================================
         // COM utils
         // =====================================================================

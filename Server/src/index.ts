@@ -11,6 +11,7 @@
 // - project: null/"" -> "default"
 // - “_” 프리픽스 사용자 테이블 자동 이관(main → admin)
 //
+//
 // deps:
 //   npm i graphql graphql-yoga graphql-type-json better-sqlite3
 //   npm i -D ts-node typescript @types/node
@@ -65,16 +66,14 @@ function bundleFrom(ctx: any, projectArg?: string | null): DBBundle {
 
 /** storage class mapping */
 function sqlType(t?: string | null) {
-  // ✅ 앞부분 토큰만 뽑아서 판정 (•, 공백, 콤마 등 구분자 허용)
   const raw = (t ?? '').trim().toLowerCase();
   if (!raw) return 'TEXT';
-  const head = raw.split(/[\s•,;|]+/)[0]; // 첫 토큰
-
+  const head = raw.split(/[\s•,;|]+/)[0];
   if (head === 'integer' || head === 'int') return 'INTEGER';
   if (head === 'real' || head === 'float' || head === 'double' || head === 'numeric') return 'REAL';
-  if (head === 'bool' || head === 'boolean') return 'INTEGER'; // 0/1 저장
-  if (head === 'json') return 'TEXT'; // JSON1 (TEXT)
-  if (head === 'date' || head === 'datetime' || head === 'timestamp') return 'TEXT'; // 일반적으로 TEXT ISO8601
+  if (head === 'bool' || head === 'boolean') return 'INTEGER';
+  if (head === 'json') return 'TEXT';
+  if (head === 'date' || head === 'datetime' || head === 'timestamp') return 'TEXT';
   if (head === 'text' || head === 'string') return 'TEXT';
   return head.toUpperCase();
 }
@@ -88,7 +87,7 @@ type DBBundle = {
     getMetaVersion: Database.Statement;
     setMetaVersion: Database.Statement;
     selectMaxVersion: Database.Statement;
-    selectMaxByTable: Database.Statement;  // ← per-table max
+    selectMaxByTable: Database.Statement;
 
     insertEvent: Database.Statement;
     selectEventsSince: Database.Statement;
@@ -173,9 +172,7 @@ function migrateUnderscoreTablesToAdmin(db: Database.Database) {
   tx();
 }
 
-function escapeRegex(s: string) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
+function escapeRegex(s: string) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
 function assertDataSchemaIsPure(db: Database.Database) {
   const rows = db.prepare(`SELECT name FROM main.sqlite_master WHERE type='table'`).all() as Array<{ name: string }>;
@@ -382,6 +379,7 @@ function computeMaxByTable(bundle: DBBundle): Record<string, number> {
 const RESERVED_MAIN = new Set(['id']); // id는 서버가 관리
 
 function ensureColumns(bundle: DBBundle, table: string, columns: string[]) {
+  // 컬럼 자동 추가가 필요하다면 if(false) 토글을 켜세요.
   if (false) {
     if (!columns.length) return;
     const info = bundle.stmts.tableInfo(table);
@@ -391,19 +389,9 @@ function ensureColumns(bundle: DBBundle, table: string, columns: string[]) {
   }
 }
 
-/** 기본: id INTEGER PRIMARY KEY (rowid) */
-function ensureTable(bundle: DBBundle, table: string, key: string) {
-  if (key === 'id') {
-    bundle.db.exec(`
-      CREATE TABLE IF NOT EXISTS ${escapeIdent(table)} (
-        id INTEGER PRIMARY KEY
-      )`);
-  } else {
-    bundle.db.exec(`
-      CREATE TABLE IF NOT EXISTS ${escapeIdent(table)} (
-        ${escapeIdent(key)} TEXT PRIMARY KEY
-      )`);
-  }
+/** (더 이상 upsert 경로에서 호출하지 않음) */
+function ensureTable(_bundle: DBBundle, _table: string, _key: string) {
+  // 유지: createTable 변이가 명시적으로 생성 담당
 }
 
 // ────────────────────────────────────────────────────────────
@@ -423,18 +411,16 @@ const typeDefs = /* GraphQL */ `
 
   type RowsResult {
     max_row_version: Int!
-    max_by_table: JSON        # ← per-table { [table]: Int }
+    max_by_table: JSON
     patches: [Patch!]!
   }
 
-  "⚠ 클라이언트는 table/temp_row_key/new_id 를 기대"
   type AssignedId {
     table: String!
     temp_row_key: String
     new_id: String!
   }
 
-  "⚠ 클라이언트는 server_version/local_version 필드를 질의"
   type Conflict {
     table: String!
     row_key: String!
@@ -446,7 +432,7 @@ const typeDefs = /* GraphQL */ `
 
   type UpsertResult {
     max_row_version: Int!
-    max_by_table: JSON        # ← per-table
+    max_by_table: JSON
     errors: [String!]
     conflicts: [Conflict!]
     assigned: [AssignedId!]
@@ -466,7 +452,7 @@ const typeDefs = /* GraphQL */ `
     pk: Boolean!
   }
 
-  type Ok { ok: Boolean! }
+  type Ok { ok: Boolean!, error: String }
 
   type Audit {
     ts: Float!
@@ -488,7 +474,7 @@ const typeDefs = /* GraphQL */ `
 
   input CellEditInput {
     table: String!
-    row_key: String!   # "" or "0" or negative => NEW row (server assigns id when PK is id)
+    row_key: String!
     column: String!
     value: String
   }
@@ -539,13 +525,12 @@ const typeDefs = /* GraphQL */ `
     releaseLocksBy(by: String!, project: String): Ok!
     rebuildRowState(table: String, project: String): Ok!
 
-    # ← 추가: 시트 삭제/리네임 대응
-    dropTable(name: String!): Boolean!
-    renameTable(old: String!, fresh: String!): Boolean!
+    dropTable(name: String!): Ok!
+    renameTable(old: String!, fresh: String!): Ok!
   }
 
   type Subscription {
-    events(since_version: Int, project: String): RowsResult!  # ← 클라 SUB_ROWS와 일치
+    events(since_version: Int, project: String): RowsResult!
   }
 `;
 
@@ -763,12 +748,8 @@ const resolvers = {
 
       let allOk = true;
       for (const n of targets) {
-        try {
-          bundle.db.exec(`ALTER TABLE ${escapeIdent(args.table)} DROP COLUMN ${escapeIdent(n)}`);
-        } catch {
-          allOk = false;
-          break;
-        }
+        try { bundle.db.exec(`ALTER TABLE ${escapeIdent(args.table)} DROP COLUMN ${escapeIdent(n)}`); }
+        catch { allOk = false; break; }
       }
       if (allOk) return { ok: true };
 
@@ -870,51 +851,60 @@ const resolvers = {
 
       const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
       const maxRow = (mv?.v ?? 0) | 0;
+      const maxByTable = computeMaxByTable(bundle);
       publishEvents(bundle, Math.max(0, maxRow - BROADCAST_BACKSCAN)).catch(() => { });
       return { ok: true };
     },
 
-    // === 추가: 테이블 삭제/리네임 ===
-    dropTable: (_: unknown, args: { name: string }, ctx: any): boolean => {
-      if (READONLY) return true;
+    // === drop/rename table (Ok 반환으로 일원화) ===
+    dropTable: (_: unknown, args: { name: string }, ctx: any) => {
+      if (READONLY) return { ok: true };
       const bundle = bundleFrom(ctx);
-
-      if (!tableExists(bundle, args.name)) return true;
-
+      if (!tableExists(bundle, args.name)) return { ok: true };
       try {
         bundle.db.exec(`DROP TABLE ${escapeIdent(args.name)}`);
-        // row_state 정리(이벤트 히스토리는 보존)
         bundle.db.prepare(`DELETE FROM admin._row_state WHERE table_name=@t`).run({ t: args.name });
-        return true;
-      } catch (e) {
+        return { ok: true };
+      } catch (e: any) {
         console.error('dropTable failed:', e);
-        return false;
+        return { ok: false, error: String(e?.message ?? e) };
       }
     },
 
-    renameTable: (_: unknown, args: { old: string; fresh: string }, ctx: any): boolean => {
-      if (READONLY) return true;
+    renameTable: (_: unknown, args: { old: string; fresh: string }, ctx: any) => {
+      if (READONLY) return { ok: true };
       const bundle = bundleFrom(ctx);
+      const src = (args.old ?? '').trim();
+      const dst = (args.fresh ?? '').trim();
 
-      const src = args.old;
-      const dst = args.fresh;
-      if (src === dst) return true;
-      if (!tableExists(bundle, src)) return false;
-      if (tableExists(bundle, dst)) return false; // 충돌 방지
+      if (!src || !dst) return { ok: false, error: 'invalid_args' };
+      if (src === dst) return { ok: true };
+      if (!tableExists(bundle, src)) return { ok: false, error: `source_not_found:${src}` };
+
+      // dst 처리: 존재하면 (1) 비어 있고 (2) 스키마 호환일 때만 삭제 후 진행
+      if (tableExists(bundle, dst)) {
+        const dstCount = tableRowCount(bundle, dst);
+        if (dstCount > 0) return { ok: false, error: `dest_exists_nonempty:${dst}` };
+        if (!schemaCompatible(bundle, src, dst)) return { ok: false, error: `dest_schema_mismatch:${dst}` };
+      }
 
       try {
+        bundle.db.exec('BEGIN IMMEDIATE;');
+        if (tableExists(bundle, dst)) {
+          bundle.db.exec(`DROP TABLE ${escapeIdent(dst)}`);
+        }
         bundle.db.exec(`ALTER TABLE ${escapeIdent(src)} RENAME TO ${escapeIdent(dst)}`);
-        // row_state의 테이블명도 함께 변경
-        bundle.db.prepare(`UPDATE admin._row_state SET table_name=@dst WHERE table_name=@src`)
-          .run({ src, dst });
-        return true;
-      } catch (e) {
+        bundle.db.prepare(`UPDATE admin._row_state SET table_name=@dst WHERE table_name=@src`).run({ src, dst });
+        bundle.db.exec('COMMIT;');
+        return { ok: true };
+      } catch (e: any) {
+        try { bundle.db.exec('ROLLBACK;'); } catch { }
         console.error('renameTable failed:', e);
-        return false;
+        return { ok: false, error: String(e?.message ?? e) };
       }
     },
 
-    // === upsertCells ===
+    // === upsertCells (자동 생성 금지) ===
     upsertCells: (_: unknown, args: { cells: Array<{ table: string; row_key: string; column: string; value?: string | null }>; project?: string }, ctx: any) => {
       const bundle = bundleFrom(ctx, args.project);
       if (READONLY) {
@@ -922,9 +912,18 @@ const resolvers = {
         return { max_row_version: (mv?.v ?? 0) | 0, max_by_table: computeMaxByTable(bundle), errors: ['READONLY'], conflicts: [], assigned: [] };
       }
 
+      const errors: string[] = [];
+      const tables = new Set(args.cells.map(e => e.table));
+      const existing = new Set<string>();
+      for (const t of tables) {
+        const info = bundle.stmts.tableInfo(t);
+        if (info.length === 0) { errors.push(`table_not_found:${t}`); continue; }
+        existing.add(t);
+      }
+
       const perTable = new Map<string, Set<string>>();
       for (const e of args.cells) {
-        ensureTable(bundle, e.table, 'id');
+        if (!existing.has(e.table)) continue;
         const key = e.table;
         if (!perTable.has(key)) perTable.set(key, new Set());
         if (e.column) perTable.get(key)!.add(e.column);
@@ -936,16 +935,14 @@ const resolvers = {
 
       const groups = new Map<string, Group>();
       function isNewKey(k: string | null | undefined): boolean {
-        if (k == null) return true;
-        const s = String(k).trim();
-        if (s === '') return true;
-        if (s === '0') return true;
-        if (/^-\d+$/.test(s)) return true;
+        if (k == null) return true; const s = String(k).trim();
+        if (s === '' || s === '0' || /^-\d+$/.test(s)) return true;
         return false;
       }
 
       for (const c of args.cells) {
         if (!c.table || !c.column) continue;
+        if (!existing.has(c.table)) continue;
         const newRow = isNewKey(c.row_key);
         const key = `${c.table}::${newRow ? 'NEW' : c.row_key}`;
         const g = groups.get(key) ?? { table: c.table, row_key: newRow ? null : c.row_key, tempKey: newRow ? (c.row_key ?? '') : undefined, edits: [] };
@@ -953,7 +950,6 @@ const resolvers = {
         groups.set(key, g);
       }
 
-      const errors: string[] = [];
       const assigned: Array<{ table: string; temp_row_key: string | null; new_id: string }> = [];
 
       const tx = bundle.db.transaction(() => {
@@ -968,10 +964,7 @@ const resolvers = {
           const kv: Record<string, any> = {};
           for (const e of g.edits) if (cols.includes(e.column)) kv[e.column] = e.value;
 
-          const hasRealEdit = cols.some(c => {
-            const v = kv[c];
-            return v != null && String(v).length > 0;
-          });
+          const hasRealEdit = cols.some(c => { const v = kv[c]; return v != null && String(v).length > 0; });
 
           const rv = nextRowVersion(bundle);
           const ts = nowMs();
@@ -981,16 +974,13 @@ const resolvers = {
               errors.push(`table ${g.table} has non-integer primary key; cannot auto-assign`);
               continue;
             }
-
             const infoIns = bundle.db.prepare(`INSERT INTO ${escapeIdent(g.table)} DEFAULT VALUES`).run();
             const newId = Number(infoIns.lastInsertRowid);
-
             if (hasRealEdit && cols.length > 0) {
               const sets = cols.map(c => `${escapeIdent(c)}=@${c}`).join(', ');
               const param = { ...kv, id: newId };
               bundle.db.prepare(`UPDATE ${escapeIdent(g.table)} SET ${sets} WHERE id=@id`).run(param);
             }
-
             bundle.stmts.auditInsert.run({
               ts, user: 'excel', table_name: g.table, row_key: String(newId),
               column: hasRealEdit ? '(new)' : '(alloc)', old_value: null, new_value: null, row_version: rv,
@@ -1002,15 +992,10 @@ const resolvers = {
             bundle.stmts.rowStateUpsert.run({
               table_name: g.table, row_key: String(newId), row_version: rv, ts, deleted: 0,
             });
-
             assigned.push({ table: g.table, temp_row_key: g.tempKey ?? null, new_id: String(newId) });
-
-            if (!hasRealEdit) {
-              continue;
-            }
+            if (!hasRealEdit) continue;
           } else {
             const before = bundle.stmts.selectRowByPk(g.table, pk, g.row_key) ?? null;
-
             if (before) {
               if (cols.length > 0) {
                 const sets = cols.map(c => `${escapeIdent(c)}=@${c}`).join(', ');
@@ -1024,7 +1009,6 @@ const resolvers = {
               for (const c of cols) p[c] = kv[c];
               bundle.db.prepare(`INSERT INTO ${escapeIdent(g.table)}(${allCols.map(escapeIdent).join(', ')}) VALUES(${placeholders})`).run(p);
             }
-
             for (const c of cols) {
               const oldVal = before ? (before[c] != null ? String(before[c]) : null) : null;
               const newVal = kv[c] != null ? String(kv[c]) : null;
@@ -1052,7 +1036,7 @@ const resolvers = {
       return { max_row_version: maxRow, max_by_table: maxByTable, errors: errors.length ? errors : null, conflicts: [], assigned };
     },
 
-    // === upsertRows ===
+    // === upsertRows (자동 생성 금지) ===
     upsertRows: (_: unknown, args: { table: string; rows: Array<Record<string, any>>; project?: string }, ctx: any) => {
       const bundle = bundleFrom(ctx, args.project);
       if (READONLY) {
@@ -1060,11 +1044,14 @@ const resolvers = {
         return { max_row_version: (mv?.v ?? 0) | 0, max_by_table: computeMaxByTable(bundle), errors: ['READONLY'], conflicts: [], assigned: [] };
       }
 
-      ensureTable(bundle, args.table, 'id');
+      const info0 = bundle.stmts.tableInfo(args.table);
+      if (info0.length === 0) {
+        const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
+        return { max_row_version: (mv?.v ?? 0) | 0, max_by_table: computeMaxByTable(bundle), errors: [`table_not_found:${args.table}`], conflicts: [], assigned: [] };
+      }
 
       const keys = new Set<string>();
       for (const r of args.rows) for (const k of Object.keys(r)) if (k) keys.add(k);
-      const info0 = bundle.stmts.tableInfo(args.table);
       const pk = info0.find(c => (c.pk | 0) > 0)?.name ?? 'id';
       keys.delete(pk);
       keys.delete('__row');
@@ -1085,10 +1072,7 @@ const resolvers = {
           const kv: Record<string, any> = {};
           for (const c of cols) kv[c] = row[c];
 
-          const hasAnyUserValue = cols.some(c => {
-            const v = kv[c];
-            return v != null && String(v).length > 0;
-          });
+          const hasAnyUserValue = cols.some(c => { const v = kv[c]; return v != null && String(v).length > 0; });
 
           const rv = nextRowVersion(bundle);
           const ts = nowMs();
@@ -1100,13 +1084,11 @@ const resolvers = {
             }
             const infoIns = bundle.db.prepare(`INSERT INTO ${escapeIdent(args.table)} DEFAULT VALUES`).run();
             const newId = Number(infoIns.lastInsertRowid);
-
             if (hasAnyUserValue && cols.length > 0) {
               const sets = cols.map(c => `${escapeIdent(c)}=@${c}`).join(', ');
               const param = { ...kv, id: newId };
               bundle.db.prepare(`UPDATE ${escapeIdent(args.table)} SET ${sets} WHERE id=@id`).run(param);
             }
-
             bundle.stmts.auditInsert.run({
               ts, user: 'excel', table_name: args.table, row_key: String(newId),
               column: hasAnyUserValue ? '(new)' : '(alloc)', old_value: null, new_value: null, row_version: rv,
@@ -1118,7 +1100,6 @@ const resolvers = {
             bundle.stmts.rowStateUpsert.run({
               table_name: args.table, row_key: String(newId), row_version: rv, ts, deleted: 0,
             });
-
             assigned.push({ table: args.table, temp_row_key: clientRow != null ? String(clientRow) : null, new_id: String(newId) });
           } else {
             const row_key = row[pk];
@@ -1205,14 +1186,11 @@ const resolvers = {
   },
 
   Subscription: {
-    // 클라: subscription($since:Long){ events(since_version:$since){ ... } }
     events: {
-      // 초기 한 번 rows(since_version) 결과를 흘려보내고, 이후 pubsub 이벤트를 계속 전달
       subscribe: async function* (_: unknown, args: { since_version?: number; project?: string }, ctx: any) {
         const bundle = bundleFrom(ctx, args.project);
         const since = capInt32(Number(args.since_version ?? 0));
 
-        // 1) 초기 payload
         const list = bundle.stmts.selectEventsSince.all({ since }) as Array<{
           row_version: number; ts: number; table_name: string; row_key: string; deleted: number; cells: string;
         }>;
@@ -1230,7 +1208,6 @@ const resolvers = {
 
         yield { max_row_version: max, max_by_table: maxByTable, patches };
 
-        // 2) 이후 실시간 스트림
         for await (const payload of pubsub.subscribe('rows-events')) {
           yield payload;
         }
@@ -1252,6 +1229,21 @@ function tableExists(bundle: DBBundle, name: string): boolean {
   } catch {
     return false;
   }
+}
+
+function tableRowCount(bundle: DBBundle, name: string): number {
+  try {
+    const r = bundle.db.prepare(`SELECT COUNT(*) AS c FROM ${escapeIdent(name)}`).get() as { c?: number } | undefined;
+    return (r?.c ?? 0) | 0;
+  } catch { return 0; }
+}
+
+function tableSchemaSig(bundle: DBBundle, name: string): string {
+  const info = bundle.stmts.tableInfo(name);
+  return info.map(c => `${c.name}:${(c.type ?? '').toUpperCase()}:${c.pk ? 'PK' : ''}`).join('|');
+}
+function schemaCompatible(bundle: DBBundle, a: string, b: string): boolean {
+  return tableSchemaSig(bundle, a) === tableSchemaSig(bundle, b);
 }
 
 // ────────────────────────────────────────────────────────────
@@ -1299,6 +1291,7 @@ function rebuildTableWithAlters(
   bundle: DBBundle,
   table: string,
   curInfo: { cid?: number; name: string; type: string | null; notnull: number; dflt_value?: any; pk: number; hidden?: number }[],
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
   wants: Map<string, { toType?: string | null; toNotNull?: boolean | null; toCheck?: string | null; }>
 ) {
   const db = bundle.db;
@@ -1363,17 +1356,16 @@ function rebuildTableWithAlters(
   const baseInfo = (xinfo.length ? xinfo : curInfo).slice();
 
   function buildColDef(c: (typeof baseInfo)[number]) {
-    const w = wants.get(c.name);
-    const typ = (w?.toType ? sqlType(w.toType) : (c.type ?? '')).trim();
-    const nn = (w?.toNotNull ?? ((c.notnull | 0) === 1)) ? ' NOT NULL' : '';
+    // 서버 alterColumns는 복원 목적에서만 사용(스키마 재구축). wants는 현재 미사용.
+    const typ = (c.type ?? '').trim();
+    const nn = ((c.notnull | 0) === 1) ? ' NOT NULL' : '';
     const pkd = (c.pk | 0) ? ' PRIMARY KEY' : '';
     const dft = (c.dflt_value != null) ? ` DEFAULT ${c.dflt_value}` : '';
-    const chk = (w?.toCheck && w.toCheck.trim().length > 0) ? ` CHECK(${w.toCheck.trim()})` : '';
-    return `${escapeIdent(c.name)}${typ ? ' ' + typ : ''}${nn}${pkd}${dft}${chk}`;
+    return `${escapeIdent(c.name)}${typ ? ' ' + typ : ''}${nn}${pkd}${dft}`;
   }
 
   const newColsDef = baseInfo.map(buildColDef).join(', ');
-  const tableSuffix = `${(tblSql.includes('(') ? '' : '')}${fkConstraintDDL}${withoutRowid ? ' WITHOUT ROWID' : ''}`;
+  const tableSuffix = `${fkConstraintDDL}${withoutRowid ? ' WITHOUT ROWID' : ''}`;
   const tmp = `_tmp_${table}_${Date.now().toString(36)}`;
 
   const names = baseInfo.map(c => c.name);

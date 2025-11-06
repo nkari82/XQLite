@@ -93,6 +93,62 @@ namespace XQLite.AddIn
             return sm;
         }
 
+        /// <summary>
+        /// 테이블명으로 등록된 시트명을 역으로 찾는다. (메타 레지스트리 기준)
+        /// </summary>
+        internal bool TryGetSheetNameByTable(string tableName, out string sheetName)
+        {
+            foreach (var kv in _sheets)
+            {
+                var t = (kv.Value?.TableName ?? "").Trim();
+                if (!string.IsNullOrEmpty(t) &&
+                    string.Equals(t, tableName, StringComparison.OrdinalIgnoreCase))
+                {
+                    sheetName = kv.Key;
+                    return true;
+                }
+            }
+            sheetName = "";
+            return false;
+        }
+
+        /// <summary>
+        /// 시트 이름으로 메타를 제거한다. (시트 삭제 핸들러 외 수동 정리용)
+        /// </summary>
+        internal bool UnregisterSheet(string sheetName)
+            => !string.IsNullOrWhiteSpace(sheetName) && _sheets.Remove(sheetName);
+
+        /// <summary>
+        /// 테이블 이름으로 메타를 제거한다. (테이블 드롭/변경 시 수동 정리용)
+        /// </summary>
+        internal bool UnregisterTable(string tableName)
+        {
+            if (string.IsNullOrWhiteSpace(tableName)) return false;
+            string? hit = null;
+            foreach (var kv in _sheets)
+            {
+                var t = (kv.Value?.TableName ?? "").Trim();
+                if (!string.IsNullOrEmpty(t) &&
+                    string.Equals(t, tableName, StringComparison.OrdinalIgnoreCase))
+                {
+                    hit = kv.Key; break;
+                }
+            }
+            return hit != null && _sheets.Remove(hit);
+        }
+
+        internal bool TryRenameSheetKey(string oldName, string newName)
+        {
+            if (string.IsNullOrWhiteSpace(oldName) || string.IsNullOrWhiteSpace(newName)) return false;
+            if (string.Equals(oldName, newName, StringComparison.Ordinal)) return true;
+            if (!_sheets.TryGetValue(oldName, out var meta)) return false;
+
+            _sheets.Remove(oldName);
+            _sheets[newName] = meta;
+            meta.TableName = newName; // 메타 내부 테이블명도 동기화
+            return true;
+        }
+
         /// <summary>컬럼 목록을 받아 없으면 기본 타입으로 생성.</summary>
         internal IReadOnlyList<string> EnsureColumns(string sheetName, IEnumerable<string> columnNames,
             ColumnKind defaultKind = ColumnKind.Text, bool defaultNullable = true)
@@ -668,6 +724,61 @@ namespace XQLite.AddIn
 
         internal static string HeaderNameOf(string sheetName) => $"_XQL_HDR_{sheetName}";
 
+        // === 안전한 RefersTo 해석기 (RefersToRange 접근 회피) ===
+        private static bool TryResolveRefersTo(Excel.Workbook wb, string refersTo, out Excel.Range? range)
+        {
+            range = null;
+            try
+            {
+                if (string.IsNullOrWhiteSpace(refersTo)) return false;
+
+                // "=...'시트'!$A$1:$Z$1" 형태 정규화
+                var s = refersTo.Trim();
+                if (s.StartsWith("=")) s = s.Substring(1);
+
+                // 외부통합문서/3D참조/함수 등은 배제
+                if (s.Contains('[') || s.Contains(']')) return false;
+                if (s.Contains(":") && s.Contains("!"))
+                {
+                    // "Sheet1:Sheet3!A1" 같은 3D는 시트명 안의 ':'와 구분 어려우니 배제
+                    var excl = s.Split('!')[0];
+                    if (excl.Contains(':')) return false;
+                }
+                if (s.Contains('(')) return false; // 함수식
+
+                string sheetName;
+                string addr;
+
+                var bang = s.LastIndexOf('!');
+                if (bang < 0)
+                {
+                    // 시트 미지정(워크북 범위 이름 등) → 현재 활성 시트 기준
+                    sheetName = (wb.ActiveSheet as Excel.Worksheet)?.Name ?? "";
+                    addr = s;
+                }
+                else
+                {
+                    sheetName = s.Substring(0, bang).Trim();
+                    addr = s.Substring(bang + 1).Trim();
+                    if (sheetName.StartsWith("'") && sheetName.EndsWith("'"))
+                        sheetName = sheetName.Substring(1, sheetName.Length - 2).Replace("''", "'");
+                }
+
+                if (string.IsNullOrWhiteSpace(sheetName) || string.IsNullOrWhiteSpace(addr)) return false;
+
+                Excel.Worksheet? ws = null;
+                try { ws = (Excel.Worksheet)wb.Worksheets[sheetName]; }
+                catch { return false; }
+
+                using var r1 = SmartCom<Range>.Wrap(ws.Range[addr]);
+                if (r1.Value == null) return false;
+
+                range = r1.Detach();
+                return true;
+            }
+            catch { return false; }
+        }
+
         internal static bool TryGetHeaderMarker(Excel.Worksheet ws, out Excel.Range headerRange)
         {
             headerRange = null!;
@@ -682,12 +793,13 @@ namespace XQLite.AddIn
                 using var nmWB = SmartCom<Name>.Wrap(TryFindName(wbn.Value!, key));
                 using var nmWS = SmartCom<Name>.Wrap(nmWB.Value == null ? TryFindName(wsn.Value!, key) : null);
 
-                var nm = nmWB.Value ?? nmWS.Value;
-                if (nm == null) return false;
+                string? refers = null;
+                if (nmWB.Value != null) { try { refers = (string?)nmWB.Value.RefersTo; } catch { refers = null; } }
+                else if (nmWS.Value != null) { try { refers = (string?)nmWS.Value.RefersTo; } catch { refers = null; } }
 
-                Excel.Range? rg = null;
-                try { rg = nm.RefersToRange; } catch { rg = null; }
-                if (rg == null) return false;
+                if (string.IsNullOrWhiteSpace(refers)) return false;
+
+                if (!TryResolveRefersTo(wb.Value!, refers!, out var rg) || rg == null) return false;
 
                 headerRange = SmartCom<Range>.Wrap(rg).Detach()!;
                 return true;
@@ -739,9 +851,10 @@ namespace XQLite.AddIn
                 using var nmWB = SmartCom<Name>.Wrap(TryFindName(wbn.Value!, headerKey));
                 if (nmWB.Value == null) return false;
 
-                Excel.Range? rg = null;
-                try { rg = nmWB.Value.RefersToRange; } catch { rg = null; }
-                if (rg == null) return false;
+                string refers = null!;
+                try { refers = (string)nmWB.Value.RefersTo; } catch { return false; }
+
+                if (!TryResolveRefersTo(wb, refers, out var rg) || rg == null) return false;
 
                 headerRange = SmartCom<Range>.Wrap(rg).Detach()!;
                 return true;
