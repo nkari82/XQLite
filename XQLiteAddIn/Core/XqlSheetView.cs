@@ -42,13 +42,12 @@ namespace XQLite.AddIn
 
         private static bool RunHeaderPipeline(HeaderOp op)
         {
-            var app = (Excel.Application)ExcelDnaUtil.Application;
-            using var wsW = SmartCom<Worksheet>.Wrap((Excel.Worksheet)app.ActiveSheet);
+            using var wsW = SmartCom<Worksheet>.Wrap((Excel.Worksheet)XqlAddIn.App!.ActiveSheet);
             if (wsW.Value == null) return false;
 
             try
             {
-                return ExecuteHeaderPipeline(app, wsW.Value!, op, null);
+                return ExecuteHeaderPipeline(wsW.Value!, op, null);
             }
             catch (Exception ex)
             {
@@ -64,7 +63,7 @@ namespace XQLite.AddIn
         }
 
         // 스펙을 받아서 컬럼 순서를 “강제”할 수도 있는 본체
-        private static bool ExecuteHeaderPipeline(Excel.Application app, Excel.Worksheet ws, HeaderOp op, HeaderSpec? spec)
+        private static bool ExecuteHeaderPipeline(Excel.Worksheet ws, HeaderOp op, HeaderSpec? spec)
         {
             // Remove는 별도 간단 경로
             if (op == HeaderOp.Remove)
@@ -150,7 +149,7 @@ namespace XQLite.AddIn
             var sm = sheetSvc.GetOrCreateSheet(ws.Name);
             if (string.IsNullOrWhiteSpace(sm.KeyColumn)) sm.KeyColumn = "id";
 
-            using (new XqlCommon.ExcelBatchScope(app))
+            using (new ExcelBatchScope())
             {
                 var (finalHeader, names) =
                     NormalizeHeaderAndMark(ws, hdrW.Value!, sm, ws.Name, (spec as HeaderSpec?)?.Columns);
@@ -213,8 +212,7 @@ namespace XQLite.AddIn
 
         internal static void ShowHeaderInfo()
         {
-            var app = (Excel.Application)ExcelDnaUtil.Application;
-            using var wsW = SmartCom<Worksheet>.Wrap((Excel.Worksheet)app.ActiveSheet);
+            using var wsW = SmartCom<Worksheet>.Wrap((Excel.Worksheet)XqlAddIn.App!.ActiveSheet);
             if (wsW.Value == null) return;
 
             using var headerW = SmartCom<Range>.Wrap(GetHeaderOrFallback(wsW.Value));
@@ -346,8 +344,7 @@ namespace XQLite.AddIn
         {
             if (header == null || tips == null || tips.Count == 0) return;
 
-            var app = (Excel.Application)header.Application;
-            using var batch = new XqlCommon.ExcelBatchScope(app);
+            using var batch = new XqlCommon.ExcelBatchScope();
             int cols = 0;
             try { cols = header.Columns.Count; } catch { cols = 0; }
 
@@ -421,8 +418,7 @@ namespace XQLite.AddIn
 
                 _ = XqlCommon.OnExcelThreadAsync(() =>
                 {
-                    var app2 = (Excel.Application)ExcelDnaUtil.Application;
-                    using var ws2 = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheet(app2, sheetName));
+                    using var ws2 = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheet(sheetName));
                     if (ws2.Value == null) return (object?)null;
 
                     using var header2 = SmartCom<Range>.Wrap(XqlSheet.TryGetHeaderMarker(ws2.Value, out var h) ? h : XqlSheet.GetHeaderRange(ws2.Value));
@@ -439,8 +435,8 @@ namespace XQLite.AddIn
         {
             if (ws == null || header == null || sm == null) return;
 
-            var app = (Excel.Application)ws.Application;
-            using var batch = new XqlCommon.ExcelBatchScope(app);
+            
+            using var batch = new ExcelBatchScope();
 
             int colCount = 0, hdrRow = 1, hdrCol0 = 1;
             try { colCount = header.Columns.Count; } catch { colCount = 0; }
@@ -565,8 +561,7 @@ namespace XQLite.AddIn
         {
             _ = XqlCommon.OnExcelThreadAsync(() =>
             {
-                var app = (Excel.Application)ExcelDnaUtil.Application;
-                using var wbW = SmartCom<Workbook>.Wrap(app.ActiveWorkbook);
+                using var wbW = SmartCom<Workbook>.Wrap(XqlAddIn.App!.ActiveWorkbook);
                 if (wbW.Value == null) return (object?)null;
 
                 using var wsW = SmartCom<Worksheet>.Wrap(FindOrCreateSheet(wbW.Value, "_XQL_Summary"));
@@ -629,8 +624,7 @@ namespace XQLite.AddIn
 
             _ = XqlCommon.OnExcelThreadAsync(() =>
             {
-                var app = (Excel.Application)ExcelDnaUtil.Application;
-                using var wbW = SmartCom<Workbook>.Wrap(app.ActiveWorkbook);
+                using var wbW = SmartCom<Workbook>.Wrap(XqlAddIn.App!.ActiveWorkbook);
                 if (wbW.Value == null) return (object?)null;
 
                 using var wsW = SmartCom<Worksheet>.Wrap(FindOrCreateSheet(wbW.Value, "_XQL_Conflicts"));
@@ -781,9 +775,7 @@ namespace XQLite.AddIn
 
             _ = XqlCommon.OnExcelThreadAsync(() =>
             {
-                var app = (Excel.Application)ExcelDnaUtil.Application;
-                if (app == null) return (object?)null;
-                using var _batch = new XqlCommon.ExcelBatchScope(app);
+                using var _batch = new XqlCommon.ExcelBatchScope();
 
                 // 1) plan: 원하는 컬럼 스펙으로 각 테이블 헤더를 정확히 정렬·보장 (파이프라인 재사용)
                 if (plan is { Count: > 0 })
@@ -795,13 +787,13 @@ namespace XQLite.AddIn
                         if (cols.Count == 0) continue;
 
                         // inlined EnsureHeaderForTable
-                        using (var wsW2 = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheet(app, table) ?? (Excel.Worksheet)app.Worksheets.Add(After: app.Worksheets[app.Worksheets.Count])))
+                        using (var wsW2 = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheet(table) ?? (Excel.Worksheet)XqlAddIn.App!.Worksheets.Add(After: XqlAddIn.App!.Worksheets[XqlAddIn.App!.Worksheets.Count])))
                         {
                             if (wsW2.Value != null)
                             {
                                 try { if (wsW2.Value.Name != table) wsW2.Value.Name = table; } catch { }
                                 var spec = new HeaderSpec(cols);
-                                ExecuteHeaderPipeline(app, wsW2.Value, HeaderOp.Refresh, spec);
+                                ExecuteHeaderPipeline(wsW2.Value, HeaderOp.Refresh, spec);
                             }
                         }
                     }
@@ -812,7 +804,7 @@ namespace XQLite.AddIn
                 {
                     try
                     {
-                        using var wsW = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(app, tbl, out var smeta));
+                        using var wsW = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(tbl, out var smeta));
                         if (wsW.Value == null || smeta == null) continue;
 
                         if (serverColsByTable.TryGetValue(tbl, out var infos) && infos != null)
@@ -833,8 +825,8 @@ namespace XQLite.AddIn
                 // 3) 패치 적용 + 지문(UID) 기록
                 if (patches is { Count: > 0 })
                 {
-                    InternalApplyCore(app, patches);
-                    AppendFingerprintsForPatches(app, patches);
+                    InternalApplyCore(patches);
+                    AppendFingerprintsForPatches(patches);
                 }
 
                 return (object?)null;
@@ -942,11 +934,11 @@ namespace XQLite.AddIn
             return (newHeaderW.Detach()!, newNames);
         }
 
-        private static void InternalApplyCore(Excel.Application app, IReadOnlyList<RowPatch> patches)
+        private static void InternalApplyCore(IReadOnlyList<RowPatch> patches)
         {
             foreach (var grp in patches.GroupBy(p => p.Table, StringComparer.Ordinal))
             {
-                using var wsW = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(app, grp.Key, out var smeta));
+                using var wsW = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(grp.Key, out var smeta));
                 if (wsW.Value == null || smeta == null) continue;
 
                 var lo = XqlSheet.FindListObjectByTable(wsW.Value, grp.Key);
@@ -1138,8 +1130,7 @@ namespace XQLite.AddIn
         {
             if (ws == null || header == null) return;
 
-            var app = (Excel.Application)ws.Application;
-            using var batch = new XqlCommon.ExcelBatchScope(app);
+            using var batch = new ExcelBatchScope();
 
             (Excel.ListObject? lo, string? styleBak, bool styleChanged) = (null, null, false);
             try
@@ -1481,8 +1472,7 @@ namespace XQLite.AddIn
                         string listSep = ",";
                         try
                         {
-                            var app = (Excel.Application)rng.Application;
-                            if (app.International[Excel.XlApplicationInternational.xlListSeparator] is string s && s.Length > 0)
+                            if (XqlAddIn.App!.International[Excel.XlApplicationInternational.xlListSeparator] is string s && s.Length > 0)
                                 listSep = s;
                         }
                         catch { }
@@ -1562,8 +1552,7 @@ namespace XQLite.AddIn
         {
             if (ws == null || header == null || sm == null) return;
 
-            var app = (Excel.Application)ws.Application;
-            using (new XqlCommon.ExcelBatchScope(app))
+            using (new XqlCommon.ExcelBatchScope())
             {
                 var tips = BuildHeaderTooltips(sm, header);
                 SetHeaderTooltips(header, tips);
@@ -1696,16 +1685,16 @@ namespace XQLite.AddIn
             }
         }
 
-        private static void AppendFingerprintsForPatches(Excel.Application app, IReadOnlyList<RowPatch> patches)
+        private static void AppendFingerprintsForPatches(IReadOnlyList<RowPatch> patches)
         {
             try
             {
-                var wb = app.ActiveWorkbook;
+                var wb = XqlAddIn.App!.ActiveWorkbook;
                 var items = new List<(string table, string rowKey, string colUid, string fp)>(Math.Max(64, patches.Count));
 
                 foreach (var grp in patches.GroupBy(p => p.Table, StringComparer.Ordinal))
                 {
-                    using var wsW = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(app, grp.Key, out var smeta));
+                    using var wsW = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(grp.Key, out var smeta));
                     if (wsW.Value == null) continue;
 
                     var lo = XqlSheet.FindListObjectByTable(wsW.Value, grp.Key);
@@ -1777,8 +1766,7 @@ namespace XQLite.AddIn
 
             _ = XqlCommon.OnExcelThreadAsync(() =>
             {
-                var app = (Excel.Application)ExcelDnaUtil.Application;
-                using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheet(app, sheetName));
+                using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheet(sheetName));
                 if (wsW.Value == null) return (object?)null;
 
                 using var headerW = SmartCom<Excel.Range>.Wrap(GetHeaderOrFallback(wsW.Value));
@@ -1800,7 +1788,7 @@ namespace XQLite.AddIn
                     try
                     {
                         if (!XqlSheet.TryParse(lk.ResourceKey, out var desc)) continue;
-                        if (!XqlSheet.TryResolve(app, desc, out var target, out _, out _)) continue;
+                        if (!XqlSheet.TryResolve(desc, out var target, out _, out _)) continue;
                         using var tW = SmartCom<Excel.Range>.Wrap(target);
 
                         if (tW.Value != null)

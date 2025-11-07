@@ -112,13 +112,12 @@ namespace XQLite.AddIn
             try
             {
                 // 1) Excel 선택 영역에서 리소스 키 도출
-                var app = (Excel.Application)ExcelDnaUtil.Application;
-                using var wsW = XqlCommon.SmartCom<Excel.Worksheet>.Wrap(app.ActiveSheet as Excel.Worksheet);
+                using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlAddIn.App!.ActiveSheet as Excel.Worksheet);
                 if (wsW.Value == null) { MessageBox.Show("워크시트를 찾을 수 없습니다.", "XQLite"); return; }
 
                 // 현재 선택
                 Excel.Range? sel = null;
-                try { sel = (Excel.Range)app.Selection; } catch { }
+                try { sel = (Excel.Range)XqlAddIn.App!.Selection; } catch { }
                 if (sel == null) { MessageBox.Show("선택 영역이 없습니다.", "XQLite"); return; }
 
                 // 헤더/테이블 상황에 맞춰 col / cell 키 산출
@@ -126,7 +125,7 @@ namespace XQLite.AddIn
                 string resourceKey, display;
                 {
                     // 헤더가 있으면 헤더 기준으로, 없으면 셀 주소 기준으로
-                    using var headerW = XqlCommon.SmartCom<Excel.Range>.Wrap(
+                    using var headerW = SmartCom<Excel.Range>.Wrap(
                         XQLite.AddIn.XqlSheetView.GetHeaderOrFallback(wsW.Value!)
                     );
                     var hasHeader = headerW.Value != null;
@@ -189,8 +188,8 @@ namespace XQLite.AddIn
                     {
                         var msg = ok ? $"잠금 획득: {display}" : $"잠금 실패: {display}";
                         // 상태줄은 편집/대화상자 중에는 건드리지 않음 (Ready/Interactive 가드)
-                        var app2 = (Excel.Application)ExcelDnaUtil.Application;
-                        if (app2.Interactive && app2.Ready) app2.StatusBar = msg;
+                        
+                        if (XqlAddIn.App!.Interactive && XqlAddIn.App.Ready) XqlAddIn.App.StatusBar = msg;
                     }
                     catch { /* ignore */ }
                 });
@@ -206,8 +205,8 @@ namespace XQLite.AddIn
         {
             return OnExcelThreadAsync<(string?, string?)>(() =>
             {
-                using var app = SmartCom<Excel.Application>.Wrap((Excel.Application)ExcelDnaUtil.Application);
-                using var rng = SmartCom<Excel.Range>.Wrap(app.Value?.Selection as Excel.Range);
+                
+                using var rng = SmartCom<Excel.Range>.Wrap(XqlAddIn.App!.Selection as Excel.Range);
                 if (rng?.Value == null) return (null, null);
 
                 using var ws = SmartCom<Excel.Worksheet>.Wrap((Excel.Worksheet)rng.Value.Worksheet);
@@ -250,9 +249,7 @@ namespace XQLite.AddIn
 
                     try
                     {
-                        var app = (Excel.Application)ExcelDnaUtil.Application;
-
-                        if (XqlSheet.TryResolve(app, desc.Value, out var range, out _, out _))
+                        if (XqlSheet.TryResolve(desc.Value, out var range, out _, out _))
                         {
                             using var _rg = SmartCom<Excel.Range>.Wrap(range);
                             _rg.Value?.Select();

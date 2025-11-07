@@ -40,7 +40,6 @@ namespace XQLite.AddIn
             // UI 스레드에서만 Excel COM 호출
             ExcelAsyncUtil.QueueAsMacro(() =>
             {
-                Excel.Application app = (Excel.Application)ExcelDnaUtil.Application;
                 Excel.Workbook? wb = null;
                 Excel.Worksheet? ws = null;
                 Excel.Range? ur = null;
@@ -48,7 +47,7 @@ namespace XQLite.AddIn
 
                 try
                 {
-                    wb = app.ActiveWorkbook;
+                    wb = XqlAddIn.App!.ActiveWorkbook;
                     if (wb == null) return;
 
                     // 시트 찾기/생성

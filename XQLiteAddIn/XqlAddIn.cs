@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Diagnostics;
 using System.IO;
 using System.Windows.Forms;
 using ExcelDna.Integration;
@@ -8,6 +9,7 @@ namespace XQLite.AddIn
 {
     internal sealed class XqlAddIn : IExcelAddIn
     {
+        internal static Excel.Application? App => _app;
         internal static IXqlBackend? Backend => _backend;
         internal static XqlSheet? Sheet => _sheet;
         internal static XqlSync? Sync => _sync;
@@ -26,11 +28,13 @@ namespace XQLite.AddIn
         private static XqlCollab? _collab;
         private static XqlBackup? _backup;
         private static XqlExcelInterop? _interop;
+        private static Excel.Application? _app;
 
         public void AutoOpen()
         {
             try
             {
+                _app = (Excel.Application)ExcelDnaUtil.Application;
                 Directory.CreateDirectory(AppDir);
                 LoadConfigWithOverrides();
                 StartRuntime();
@@ -78,8 +82,7 @@ namespace XQLite.AddIn
                 _backup = new XqlBackup(_backend, _sheet); // 현재 시그니처 기준
 
                 // 3) Excel 이벤트 훅
-                var app = (Excel.Application)ExcelDnaUtil.Application;
-                _interop = new XqlExcelInterop(app, _sync, _collab, _sheet, _backup);
+                _interop = new XqlExcelInterop(_sync, _collab, _sheet, _backup);
                 _interop.Start(); // Excel SheetChange/SelectionChange/Workbook 이벤트 연결
             }
             catch (Exception ex)

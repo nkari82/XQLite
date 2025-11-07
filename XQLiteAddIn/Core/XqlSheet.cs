@@ -315,11 +315,11 @@ namespace XQLite.AddIn
         }
 
         // ───────────────────────── Finders (name/sheet/listobject)
-        internal static Excel.Worksheet? FindWorksheet(Excel.Application app, string sheetName)
+        internal static Excel.Worksheet? FindWorksheet(string sheetName)
         {
-            if (app is null || string.IsNullOrWhiteSpace(sheetName)) return null;
+            if (string.IsNullOrWhiteSpace(sheetName)) return null;
 
-            using (var awb = SmartCom<Excel.Workbook>.Wrap(app.ActiveWorkbook))
+            using (var awb = SmartCom<Excel.Workbook>.Wrap(XqlAddIn.App!.ActiveWorkbook))
             {
                 if (awb.Value != null)
                 {
@@ -331,7 +331,7 @@ namespace XQLite.AddIn
                 }
             }
 
-            using (var books = SmartCom<Excel.Workbooks>.Wrap(app.Workbooks))
+            using (var books = SmartCom<Excel.Workbooks>.Wrap(XqlAddIn.App!.Workbooks))
             {
                 int n = books.Value?.Count ?? 0;
                 for (int i = 1; i <= n; i++)
@@ -412,7 +412,7 @@ namespace XQLite.AddIn
 
             if (!string.IsNullOrEmpty(sheetHint) && ws.Application is Excel.Application app)
             {
-                var ws2 = FindWorksheet(app, sheetHint!);
+                var ws2 = FindWorksheet(sheetHint!);
                 if (ws2 != null)
                 {
                     var f2 = FindListObject(ws2, loName) ?? FindListObjectByHeaderCaption(ws2, loName);
@@ -430,34 +430,31 @@ namespace XQLite.AddIn
                 }
             }
 
-            var app2 = ws.Application as Excel.Application;
-            if (app2 != null)
+            using var books = SmartCom<Excel.Workbooks>.Wrap(XqlAddIn.App!.Workbooks);
+            int n = books.Value?.Count ?? 0;
+            for (int i = 1; i <= n; i++)
             {
-                using var books = SmartCom<Excel.Workbooks>.Wrap(app2.Workbooks);
-                int n = books.Value?.Count ?? 0;
-                for (int i = 1; i <= n; i++)
+                Excel.Workbook? wb = null;
+                try
                 {
-                    Excel.Workbook? wb = null;
-                    try
+                    wb = books.Value![i];
+                    foreach (Excel.Worksheet w in wb.Worksheets)
                     {
-                        wb = books.Value![i];
-                        foreach (Excel.Worksheet w in wb.Worksheets)
+                        foreach (Excel.ListObject lo2 in w.ListObjects)
                         {
-                            foreach (Excel.ListObject lo2 in w.ListObjects)
+                            try
                             {
-                                try
-                                {
-                                    if (string.Equals(lo2.Name, loName, StringComparison.Ordinal) ||
-                                        string.Equals($"{w.Name}.{lo2.Name}", tableNameOrQualified, StringComparison.Ordinal))
-                                        return lo2;
-                                }
-                                catch { }
+                                if (string.Equals(lo2.Name, loName, StringComparison.Ordinal) ||
+                                    string.Equals($"{w.Name}.{lo2.Name}", tableNameOrQualified, StringComparison.Ordinal))
+                                    return lo2;
                             }
+                            catch { }
                         }
                     }
-                    catch { }
                 }
+                catch { }
             }
+
             return null;
         }
 
@@ -565,7 +562,6 @@ namespace XQLite.AddIn
         }
 
         internal static bool TryResolve(
-            Excel.Application app,
             RelDesc d,
             out Excel.Range? target,
             out int? targetHeaderCol,
@@ -575,7 +571,7 @@ namespace XQLite.AddIn
 
             try
             {
-                using var _ws = SmartCom<Excel.Worksheet>.Wrap(FindWorksheet(app, d.Sheet));
+                using var _ws = SmartCom<Excel.Worksheet>.Wrap(FindWorksheet(d.Sheet));
                 if (_ws.Value == null) return false;
 
                 using var _lo = SmartCom<Excel.ListObject>.Wrap(
@@ -1144,20 +1140,19 @@ namespace XQLite.AddIn
         }
 
         /// <summary>테이블명으로 워크시트를 찾는다. (캐시 사용하지 않고 매번 통합문서 스캔)</summary>
-        internal static Excel.Worksheet? FindWorksheetByTable(Excel.Application app, string table, out XqlSheet.Meta? smeta)
+        internal static Excel.Worksheet? FindWorksheetByTable(string table, out XqlSheet.Meta? smeta)
         {
             smeta = null;
-            if (app is null) return null;
 
             // 1) ActiveWorkbook 우선
-            using (var wbW = SmartCom<Excel.Workbook>.Wrap(app.ActiveWorkbook))
+            using (var wbW = SmartCom<Excel.Workbook>.Wrap(XqlAddIn.App!.ActiveWorkbook))
             {
                 var hit = ScanWorkbookForTable(wbW.Value, table, out smeta);
                 if (hit != null) return hit;
             }
 
             // 2) 전체 Workbooks 안전 순회
-            using (var booksW = SmartCom<Excel.Workbooks>.Wrap(app.Workbooks))
+            using (var booksW = SmartCom<Excel.Workbooks>.Wrap(XqlAddIn.App!.Workbooks))
             {
                 int n = booksW.Value?.Count ?? 0;
                 for (int i = 1; i <= n; i++)

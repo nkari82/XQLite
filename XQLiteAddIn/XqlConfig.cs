@@ -149,8 +149,7 @@ namespace XQLite.AddIn
         {
             try
             {
-                var app = (Excel.Application)ExcelDnaUtil.Application;
-                var wb = (Excel.Workbook)app.ActiveWorkbook;
+                var wb = (Excel.Workbook)XqlAddIn.App!.ActiveWorkbook;
                 var full = wb?.FullName;
                 if (string.IsNullOrWhiteSpace(full)) return null;
                 return Path.ChangeExtension(full, ".xql.json");

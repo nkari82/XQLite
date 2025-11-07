@@ -489,37 +489,35 @@ namespace XQLite.AddIn
             // 중첩 안전
             private static int _depth = 0;
 
-            private readonly Excel.Application _app;
             private readonly bool _touched;          // 이번 스코프에서 실제로 토글했는지
             private readonly bool _prevEnableEvents;
             private readonly bool _prevScreenUpdating;
             private readonly Excel.XlCalculation _prevCalc;
 
-            public ExcelBatchScope(Excel.Application app, bool disableEvents = true, bool disableScreenUpdating = true, bool manualCalc = true)
+            public ExcelBatchScope(bool disableEvents = true, bool disableScreenUpdating = true, bool manualCalc = true)
             {
-                _app = app;
                 _touched = (_depth == 0); // 최외곽 스코프에서만 실제 토글
                 _depth++;
 
                 if (_touched)
                 {
                     // 기존 상태 백업
-                    try { _prevEnableEvents = app.EnableEvents; } catch { _prevEnableEvents = true; }
-                    try { _prevScreenUpdating = app.ScreenUpdating; } catch { _prevScreenUpdating = true; }
-                    try { _prevCalc = app.Calculation; } catch { _prevCalc = Excel.XlCalculation.xlCalculationAutomatic; }
+                    try { _prevEnableEvents = XqlAddIn.App!.EnableEvents; } catch { _prevEnableEvents = true; }
+                    try { _prevScreenUpdating = XqlAddIn.App!.ScreenUpdating; } catch { _prevScreenUpdating = true; }
+                    try { _prevCalc = XqlAddIn.App!.Calculation; } catch { _prevCalc = Excel.XlCalculation.xlCalculationAutomatic; }
 
                     // 억제
-                    try { if (disableEvents) app.EnableEvents = false; } catch { }
-                    try { if (disableScreenUpdating) app.ScreenUpdating = false; } catch { }
-                    try { if (manualCalc) app.Calculation = Excel.XlCalculation.xlCalculationManual; } catch { }
+                    try { if (disableEvents) XqlAddIn.App!.EnableEvents = false; } catch { }
+                    try { if (disableScreenUpdating) XqlAddIn.App!.ScreenUpdating = false; } catch { }
+                    try { if (manualCalc) XqlAddIn.App!.Calculation = Excel.XlCalculation.xlCalculationManual; } catch { }
                 }
-            }
-
-            public static ExcelBatchScope Enter(bool disableEvents = true, bool disableScreenUpdating = true, bool manualCalc = true)
-            {
-                var app = ExcelDnaUtil.Application as Excel.Application
-                          ?? throw new InvalidOperationException("Excel Application is null");
-                return new ExcelBatchScope(app, disableEvents, disableScreenUpdating, manualCalc);
+                else
+                {
+                    // 필수 필드 초기화
+                    _prevEnableEvents = true;
+                    _prevScreenUpdating = true;
+                    _prevCalc = Excel.XlCalculation.xlCalculationAutomatic;
+                }
             }
 
             public void Dispose()
@@ -528,9 +526,9 @@ namespace XQLite.AddIn
                 if (_depth > 0) _depth--;
                 if (!_touched) return;
 
-                try { _app.EnableEvents = _prevEnableEvents; } catch { try { _app.EnableEvents = true; } catch { } }
-                try { _app.ScreenUpdating = _prevScreenUpdating; } catch { try { _app.ScreenUpdating = true; } catch { } }
-                try { _app.Calculation = _prevCalc; } catch { try { _app.Calculation = Excel.XlCalculation.xlCalculationAutomatic; } catch { } }
+                try { XqlAddIn.App!.EnableEvents = _prevEnableEvents; } catch { try { XqlAddIn.App!.EnableEvents = true; } catch { } }
+                try { XqlAddIn.App!.ScreenUpdating = _prevScreenUpdating; } catch { try { XqlAddIn.App!.ScreenUpdating = true; } catch { } }
+                try { XqlAddIn.App!.Calculation = _prevCalc; } catch { try { XqlAddIn.App!.Calculation = Excel.XlCalculation.xlCalculationAutomatic; } catch { } }
             }
         }
         // =====================================================================
@@ -702,12 +700,12 @@ namespace XQLite.AddIn
         /// FullName 일치 워크북을 우선 찾고, 없으면 ActiveWorkbook을 반환.
         /// 실패 시 null. SmartCom으로 감싸지지 않은 RCW를 반환하니 호출측에서 SmartCom으로 감싸서 쓰세요.
         /// </summary>
-        internal static Excel.Workbook? FindWorkbookByFullNameOrActive(Excel.Application app, string? fullName)
+        internal static Excel.Workbook? FindWorkbookByFullNameOrActive(string? fullName)
         {
             Excel.Workbook? wbHit = null;
             try
             {
-                using var booksW = SmartCom<Excel.Workbooks>.Wrap(app.Workbooks);
+                using var booksW = SmartCom<Excel.Workbooks>.Wrap(XqlAddIn.App!.Workbooks);
                 int count = booksW.Value?.Count ?? 0;
 
                 // FullName으로 스캔
@@ -729,7 +727,7 @@ namespace XQLite.AddIn
                 }
 
                 // 못 찾았으면 ActiveWorkbook
-                wbHit ??= app.ActiveWorkbook;
+                wbHit ??= XqlAddIn.App!.ActiveWorkbook;
             }
             catch { /* ignore */ }
             return wbHit;
@@ -739,12 +737,12 @@ namespace XQLite.AddIn
         /// 워크북을 찾아 함수 f를 실행(예: 상태 K/V 읽기·쓰기). 실패 시 0 반환.
         /// 내부에서 Excel 스레드 마샬링은 하지 않습니다(필요하면 바깥에서 OnExcelThreadAsync로 감싸세요).
         /// </summary>
-        internal static int WithWorkbook(Excel.Application app, string? fullName, Func<Excel.Workbook, int> f)
+        internal static int WithWorkbook(string? fullName, Func<Excel.Workbook, int> f)
         {
             Excel.Workbook? wb = null;
             try
             {
-                wb = FindWorkbookByFullNameOrActive(app, fullName);
+                wb = FindWorkbookByFullNameOrActive(fullName);
                 if (wb == null) return 0;
                 return f(wb);
             }
@@ -797,9 +795,9 @@ namespace XQLite.AddIn
         }
 
 
-        internal static Excel.Range? Intersect(Excel.Application app, Excel.Range a, Excel.Range b)
+        internal static Excel.Range? Intersect(Excel.Range a, Excel.Range b)
         {
-            try { return app.Intersect(a, b) as Excel.Range; } catch { return null; }
+            try { return XqlAddIn.App!.Intersect(a, b) as Excel.Range; } catch { return null; }
         }
 
         internal static Excel.Range? Intersect(Excel.Worksheet ws, Excel.Range a, Excel.Range b)
@@ -836,14 +834,13 @@ namespace XQLite.AddIn
 
                 try
                 {
-                    object app = ExcelDnaUtil.Application; // Excel.Application (COM)
-                    var appType = app.GetType();
+                    var appType = ExcelDnaUtil.Application.GetType();
 
                     // Application.CommandBars
                     object commandBars = appType.InvokeMember(
                         "CommandBars",
                         BindingFlags.GetProperty,
-                        binder: null, target: app, args: null);
+                        binder: null, target: ExcelDnaUtil.Application, args: null);
 
                     // CommandBars.GetImageMso(string idMso, int width, int height) : IPictureDisp
                     object? ret = commandBars.GetType().InvokeMember(

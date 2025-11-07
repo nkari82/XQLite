@@ -165,12 +165,11 @@ namespace XQLite.AddIn
                                         // assigned 반영 (신형/구형 모두 지원)
                                         if (res2?.Assigned != null && res2.Assigned.Count > 0)
                                         {
-                                            var app = (Excel.Application)ExcelDnaUtil.Application;
                                             Excel.Worksheet? ws = null;
 
                                             try
                                             {
-                                                try { ws = app.Worksheets[t.WorksheetName] as Excel.Worksheet; }
+                                                try { ws = XqlAddIn.App!.Worksheets[t.WorksheetName] as Excel.Worksheet; }
                                                 catch (Exception ex) { XqlLog.Warn($"Recover: worksheet access failed: {ex.Message}"); ws = null; }
 
                                                 if (ws != null)
@@ -272,9 +271,8 @@ namespace XQLite.AddIn
         // ─────────────────────────────────────────────────────────
         internal static List<Slice> Collect()
         {
-            var app = (Excel.Application)ExcelDnaUtil.Application;
             var list = new List<Slice>();
-            foreach (Excel.Worksheet ws in app.Worksheets)
+            foreach (Excel.Worksheet ws in XqlAddIn.App!.Worksheets)
             {
                 if (ws.ListObjects.Count == 0) continue;
 
@@ -293,8 +291,7 @@ namespace XQLite.AddIn
 
         internal static string[] ReadHeader(Slice s)
         {
-            var app = (Excel.Application)ExcelDnaUtil.Application;
-            var ws = (Excel.Worksheet)app.Worksheets[s.WorksheetName];
+            var ws = (Excel.Worksheet)XqlAddIn.App!.Worksheets[s.WorksheetName];
             var lo = ws.ListObjects[s.ListObjectName];
             var header = lo.HeaderRowRange;
             int colCount = header.Columns.Count;
@@ -317,8 +314,7 @@ namespace XQLite.AddIn
 
         internal static IEnumerable<RowRead> ReadBodyChunkWithRowIndex(Slice s, string[] headers, int startRow1, int take)
         {
-            var app = (Excel.Application)ExcelDnaUtil.Application;
-            var ws = (Excel.Worksheet)app.Worksheets[s.WorksheetName];
+            var ws = (Excel.Worksheet)XqlAddIn.App!.Worksheets[s.WorksheetName];
             var lo = ws.ListObjects[s.ListObjectName];
             var body = lo.DataBodyRange!;
             int colCount = headers.Length;

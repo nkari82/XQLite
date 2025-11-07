@@ -95,17 +95,15 @@ namespace XQLite.AddIn
         {
             try
             {
-                var app = (Excel.Application)ExcelDnaUtil.Application;
-
                 // 요약 집계 시작
                 XqlSheetView.RecoverSummaryBegin();
 
-                foreach (var (sheetName, sm) in EnumerateRegisteredSheets(app))
+                foreach (var (sheetName, sm) in EnumerateRegisteredSheets())
                 {
                     await EnsureTableSchema(sheetName, sm).ConfigureAwait(false);
 
                     // 표/헤더 스냅샷 + 행 로딩
-                    var snap = ReadSheetSnapshot(app, sheetName, sm);
+                    var snap = ReadSheetSnapshot(sheetName, sm);
                     if (snap.Rows.Count == 0) continue;
 
                     var table = string.IsNullOrWhiteSpace(sm.TableName) ? sheetName : sm.TableName!;
@@ -128,7 +126,7 @@ namespace XQLite.AddIn
                             {
                                 await OnExcelThreadAsync(() =>
                                 {
-                                    using var ws = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheet(app, sheetName));
+                                    using var ws = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheet(sheetName));
                                     if (ws?.Value == null) return 0;
 
                                     foreach (var a in res.Assigned)
@@ -257,11 +255,11 @@ namespace XQLite.AddIn
         /// <summary>
         /// 시트 헤더/키 인덱스/행 데이터를 한 번에 스냅샷(모두 순수 데이터만 반환; COM 미보관)
         /// </summary>
-        private SheetSnapshot ReadSheetSnapshot(Excel.Application app, string sheetName, XqlSheet.Meta sm)
+        private SheetSnapshot ReadSheetSnapshot(string sheetName, XqlSheet.Meta sm)
         {
             var snap = new SheetSnapshot();
 
-            using var ws = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheet(app, sheetName));
+            using var ws = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheet(sheetName));
             if (ws?.Value == null) return snap;
 
             using var used = SmartCom<Excel.Range>.Wrap(ws.Value.UsedRange);
@@ -382,11 +380,10 @@ namespace XQLite.AddIn
         private string SerializeMeta()
         {
             var meta = new Dictionary<string, object?>(StringComparer.Ordinal);
-            var app = (Excel.Application)ExcelDnaUtil.Application;
 
             // 시트별 메타 — 등록된 시트만 단일 열거로 수집
             var sheets = new List<object>();
-            foreach (var (name, sm) in EnumerateRegisteredSheets(app))
+            foreach (var (name, sm) in EnumerateRegisteredSheets())
             {
                 var cols = sm.Columns.Select(kv => new
                 {
@@ -409,10 +406,9 @@ namespace XQLite.AddIn
 
         private void ExportAllSheetsCsv(string outDir)
         {
-            var app = (Excel.Application)ExcelDnaUtil.Application;
-            foreach (var (sheetName, sm) in EnumerateRegisteredSheets(app))
+            foreach (var (sheetName, sm) in EnumerateRegisteredSheets())
             {
-                var snap = ReadSheetSnapshot(app, sheetName, sm);
+                var snap = ReadSheetSnapshot(sheetName, sm);
                 var rows = snap.Rows.Select(r => r.Values).ToList();
                 var outPath = Path.Combine(outDir, $"{SafeFileName(sheetName)}.csv");
                 WriteCsv(outPath, rows);
@@ -423,9 +419,9 @@ namespace XQLite.AddIn
         /// 워크북의 “등록된 메타가 있는” 시트만 단일 경로로 열거.
         /// (중복: GetWorkbookSheets + GetAllRegisteredSheets → 하나로 통합)
         /// </summary>
-        private IEnumerable<(string SheetName, XqlSheet.Meta Meta)> EnumerateRegisteredSheets(Excel.Application app)
+        private IEnumerable<(string SheetName, XqlSheet.Meta Meta)> EnumerateRegisteredSheets()
         {
-            using var sheets = SmartCom<Excel.Sheets>.Wrap(app.Worksheets);
+            using var sheets = SmartCom<Excel.Sheets>.Wrap(XqlAddIn.App?.Worksheets);
             int count = 0;
             try { count = sheets?.Value?.Count ?? 0; } catch { count = 0; }
             for (int i = 1; i <= count; i++)

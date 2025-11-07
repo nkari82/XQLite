@@ -230,8 +230,7 @@ namespace XQLite.AddIn
                         {
                             var ui2 = await OnExcelThreadAsync(() =>
                             {
-                                var app2 = ExcelDnaUtil.Application as Excel.Application;
-                                using var wsW2 = SmartCom<Excel.Worksheet>.Wrap(app2?.ActiveSheet);
+                                using var wsW2 = SmartCom<Excel.Worksheet>.Wrap(XqlAddIn.App!.ActiveSheet);
                                 if (wsW2?.Value == null)
                                     return (needs: false, sheetName: "", table: "", key: "");
 
@@ -279,8 +278,7 @@ namespace XQLite.AddIn
                 // ② 부트스트랩(full pull)
                 var ui = await OnExcelThreadAsync(() =>
                 {
-                    var app = ExcelDnaUtil.Application as Excel.Application;
-                    using var wsW = SmartCom<Excel.Worksheet>.Wrap(app?.ActiveSheet);
+                    using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlAddIn.App!.ActiveSheet);
                     if (wsW?.Value == null) return (needs: false, sheetName: "", table: "", key: "", managed: false);
 
                     var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);
@@ -464,11 +462,8 @@ namespace XQLite.AddIn
             {
                 loaded = OnExcelThreadAsync(() =>
                 {
-                    using var appW = SmartCom<Excel.Application>.Wrap((Excel.Application)ExcelDnaUtil.Application);
-                    if (appW.Value == null) return new Dictionary<string, string>(StringComparer.Ordinal);
-
                     Dictionary<string, string> kv = new(StringComparer.Ordinal);
-                    _ = XqlCommon.WithWorkbook(appW.Value, workbookFullName, wb =>
+                    _ = XqlCommon.WithWorkbook(workbookFullName, wb =>
                     {
                         kv = XqlSheet.StateReadAll(wb);
                         return 0;
@@ -576,7 +571,7 @@ namespace XQLite.AddIn
             if (token.Type == JTokenType.Float) return (double)token;
             if (token.Type == JTokenType.Boolean) return (bool)token;
             if (token.Type == JTokenType.Date) return (DateTime)token;
-            if (token.Type == JTokenType.String) return (string)token;
+            if (token.Type == JTokenType.String) return (string?)token;
             return token.ToString();
         }
 
@@ -617,10 +612,7 @@ namespace XQLite.AddIn
 
                 _ = XqlCommon.OnExcelThreadAsync(() =>
                 {
-                    using var appW = SmartCom<Excel.Application>.Wrap((Excel.Application)ExcelDnaUtil.Application);
-                    if (appW.Value == null) return 0;
-
-                    _ = XqlCommon.WithWorkbook(appW.Value, _workbookFullName!, wb =>
+                    _ = XqlCommon.WithWorkbook(_workbookFullName!, wb =>
                     {
                         XqlSheet.StateSetMany(wb, kv);
                         return 0;
@@ -654,10 +646,7 @@ namespace XQLite.AddIn
 
                 _ = XqlCommon.OnExcelThreadAsync(() =>
                 {
-                    using var appW = SmartCom<Excel.Application>.Wrap((Excel.Application)ExcelDnaUtil.Application);
-                    if (appW.Value == null) return 0;
-
-                    _ = XqlCommon.WithWorkbook(appW.Value, _workbookFullName!, wb =>
+                    _ = XqlCommon.WithWorkbook(_workbookFullName!, wb =>
                     {
                         XqlSheet.StateSetMany(wb, kv);
                         return 0;
@@ -918,9 +907,8 @@ namespace XQLite.AddIn
 
                 await OnExcelThreadAsync(() =>
                 {
-                    var app = ExcelDnaUtil.Application as Excel.Application;
                     using var wsW = SmartCom<Excel.Worksheet>.Wrap(
-                        XqlSheet.FindWorksheetByTable(app!, serverTableName, out _) ?? XqlSheet.FindWorksheet(app!, sheetName));
+                        XqlSheet.FindWorksheetByTable(serverTableName, out _) ?? XqlSheet.FindWorksheet(sheetName));
                     if (wsW?.Value == null) return 0;
 
                     var (hdrRange, names0) = XqlSheet.GetHeaderAndNames(wsW.Value);
@@ -974,144 +962,117 @@ namespace XQLite.AddIn
 
             await OnExcelThreadAsync(() =>
             {
-                var app = ExcelDnaUtil.Application as Excel.Application;
                 using var wsW = SmartCom<Excel.Worksheet>.Wrap(
-                    XqlSheet.FindWorksheetByTable(app!, table, out _) ?? XqlSheet.FindWorksheet(app!, sheetName));
+                    XqlSheet.FindWorksheetByTable(table, out _) ?? XqlSheet.FindWorksheet(sheetName));
                 if (wsW?.Value == null) return 0;
 
                 // --- 퍼포먼스/안정 모드 전환 (best-effort) -------------------
-                bool oldEvents = true;
-                bool oldScreen = true;
-                XlCalculation oldCalc = XlCalculation.xlCalculationAutomatic;
+                using var batch = new ExcelBatchScope();
+
+                var (hdrRange, _) = XqlSheet.GetHeaderAndNames(wsW.Value);
+                using var hdr = SmartCom<Excel.Range>.Wrap(hdrRange ?? XqlSheet.GetHeaderRange(wsW.Value));
+                if (hdr?.Value == null) return 0;
+
+                int firstDataRow = hdr.Value.Row + 1;
+                int colCount = Math.Max(1, header.Count);
+                int firstColAbs = hdr.Value.Column;
+                int lastColAbs = firstColAbs + colCount - 1;
+
+                Excel.Range? clearRange = null;
                 try
                 {
-                    oldEvents = wsW.Value.Application.EnableEvents;
-                    oldScreen = wsW.Value.Application.ScreenUpdating;
-                    oldCalc = wsW.Value.Application.Calculation;
-                    wsW.Value.Application.EnableEvents = false;
-                    wsW.Value.Application.ScreenUpdating = false;
-                    wsW.Value.Application.Calculation = XlCalculation.xlCalculationManual;
-                }
-                catch { }
+                    var lo = XqlSheet.FindListObjectContaining(wsW.Value, hdr.Value);
+                    if (lo?.DataBodyRange != null)
+                    {
+                        clearRange = lo.DataBodyRange;
+                    }
+                    else
+                    {
+                        int lastData = firstDataRow - 1;
+                        for (int i = 0; i < colCount; i++)
+                        {
+                            try
+                            {
+                                int absCol = firstColAbs + i;
+                                using var lastCell = SmartCom<Excel.Range>.Acquire(
+                                    () => (Excel.Range)wsW.Value.Cells[wsW.Value.Rows.Count, absCol]);
+                                if (lastCell?.Value == null) continue;
 
-                try
+                                using var hit2 = SmartCom<Excel.Range>.Acquire(
+                                    () => (Excel.Range)lastCell.Value.End[Excel.XlDirection.xlUp]);
+                                if (hit2?.Value == null) continue;
+
+                                if (hit2.Value.Row >= firstDataRow && hit2.Value.Row > lastData)
+                                    lastData = hit2.Value.Row;
+                            }
+                            catch { }
+                        }
+
+                        if (lastData < firstDataRow)
+                        {
+                            try
+                            {
+                                using var used = SmartCom<Excel.Range>.Wrap(wsW.Value.UsedRange);
+                                try { _ = used?.Value?.Address[true, true, Excel.XlReferenceStyle.xlA1, false]; } catch { }
+                                int usedLast = (used?.Value?.Row ?? 1) + (used?.Value?.Rows.Count ?? 1) - 1;
+                                if (usedLast >= firstDataRow) lastData = usedLast;
+                            }
+                            catch { }
+                        }
+
+                        if (lastData >= firstDataRow)
+                        {
+                            using var r1 = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[firstDataRow, firstColAbs]);
+                            using var r2 = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[lastData, lastColAbs]);
+                            clearRange = wsW.Value.Range[r1.Value, r2.Value];
+                        }
+                    }
+                }
+                catch { clearRange = null; }
+
+                if (clearRange != null)
                 {
-                    var (hdrRange, _) = XqlSheet.GetHeaderAndNames(wsW.Value);
-                    using var hdr = SmartCom<Excel.Range>.Wrap(hdrRange ?? XqlSheet.GetHeaderRange(wsW.Value));
-                    if (hdr?.Value == null) return 0;
-
-                    int firstDataRow = hdr.Value.Row + 1;
-                    int colCount = Math.Max(1, header.Count);
-                    int firstColAbs = hdr.Value.Column;
-                    int lastColAbs = firstColAbs + colCount - 1;
-
-                    Excel.Range? clearRange = null;
-                    try
-                    {
-                        var lo = XqlSheet.FindListObjectContaining(wsW.Value, hdr.Value);
-                        if (lo?.DataBodyRange != null)
-                        {
-                            clearRange = lo.DataBodyRange;
-                        }
-                        else
-                        {
-                            int lastData = firstDataRow - 1;
-                            for (int i = 0; i < colCount; i++)
-                            {
-                                try
-                                {
-                                    int absCol = firstColAbs + i;
-                                    using var lastCell = SmartCom<Excel.Range>.Acquire(
-                                        () => (Excel.Range)wsW.Value.Cells[wsW.Value.Rows.Count, absCol]);
-                                    if (lastCell?.Value == null) continue;
-
-                                    using var hit2 = SmartCom<Excel.Range>.Acquire(
-                                        () => (Excel.Range)lastCell.Value.End[Excel.XlDirection.xlUp]);
-                                    if (hit2?.Value == null) continue;
-
-                                    if (hit2.Value.Row >= firstDataRow && hit2.Value.Row > lastData)
-                                        lastData = hit2.Value.Row;
-                                }
-                                catch { }
-                            }
-
-                            if (lastData < firstDataRow)
-                            {
-                                try
-                                {
-                                    using var used = SmartCom<Excel.Range>.Wrap(wsW.Value.UsedRange);
-                                    try { _ = used?.Value?.Address[true, true, Excel.XlReferenceStyle.xlA1, false]; } catch { }
-                                    int usedLast = (used?.Value?.Row ?? 1) + (used?.Value?.Rows.Count ?? 1) - 1;
-                                    if (usedLast >= firstDataRow) lastData = usedLast;
-                                }
-                                catch { }
-                            }
-
-                            if (lastData >= firstDataRow)
-                            {
-                                using var r1 = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[firstDataRow, firstColAbs]);
-                                using var r2 = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[lastData, lastColAbs]);
-                                clearRange = wsW.Value.Range[r1.Value, r2.Value];
-                            }
-                        }
-                    }
-                    catch { clearRange = null; }
-
-                    if (clearRange != null)
-                    {
-                        try { clearRange.ClearContents(); }
-                        catch { try { clearRange.Value2 = null; } catch { } }
-                    }
-
-                    var idx = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                    for (int i = 0; i < header.Count; i++) idx[header[i]] = i;
-
-                    int r = firstDataRow;
-                    foreach (var p in rows)
-                    {
-                        if (p.Deleted) continue;
-
-                        object? id = p.RowKey;
-                        if (id == null && p.Cells.TryGetValue("id", out var id2)) id = id2;
-
-                        if (id != null && idx.TryGetValue("id", out int idCol0))
-                        {
-                            using var c = SmartCom<Excel.Range>.Acquire(
-                                () => (Excel.Range)wsW.Value.Cells[r, firstColAbs + idCol0]);
-                            try { if (c?.Value != null) c.Value!.Value2 = id; } catch { }
-                        }
-
-                        foreach (var kv in p.Cells)
-                        {
-                            if (kv.Key.Equals("id", StringComparison.OrdinalIgnoreCase)) continue;
-                            if (!idx.TryGetValue(kv.Key, out int ci)) continue;
-
-                            using var c = SmartCom<Excel.Range>.Acquire(
-                                () => (Excel.Range)wsW.Value.Cells[r, firstColAbs + ci]);
-                            try { if (c?.Value != null) c.Value!.Value2 = kv.Value is null ? null : kv.Value; } catch { }
-                        }
-                        r++;
-                    }
-
-                    if (hdr.Value != null)
-                    {
-                        var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);
-                        XqlSheetView.ApplyHeaderUi(wsW.Value, hdr.Value, sm, withValidation: true);
-                        XqlSheet.SetHeaderMarker(wsW.Value, hdr.Value);
-                        XqlSheetView.RegisterTableSheet(table, wsW.Value.Name);
-                    }
+                    try { clearRange.ClearContents(); }
+                    catch { try { clearRange.Value2 = null; } catch { } }
                 }
-                finally
+
+                var idx = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < header.Count; i++) idx[header[i]] = i;
+
+                int r = firstDataRow;
+                foreach (var p in rows)
                 {
-                    try
+                    if (p.Deleted) continue;
+
+                    object? id = p.RowKey;
+                    if (id == null && p.Cells.TryGetValue("id", out var id2)) id = id2;
+
+                    if (id != null && idx.TryGetValue("id", out int idCol0))
                     {
-                        wsW.Value.Application.Calculation = oldCalc;
-                        wsW.Value.Application.ScreenUpdating = oldScreen;
-                        wsW.Value.Application.EnableEvents = oldEvents;
+                        using var c = SmartCom<Excel.Range>.Acquire(
+                            () => (Excel.Range)wsW.Value.Cells[r, firstColAbs + idCol0]);
+                        try { if (c?.Value != null) c.Value!.Value2 = id; } catch { }
                     }
-                    catch { }
+
+                    foreach (var kv in p.Cells)
+                    {
+                        if (kv.Key.Equals("id", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (!idx.TryGetValue(kv.Key, out int ci)) continue;
+
+                        using var c = SmartCom<Excel.Range>.Acquire(
+                            () => (Excel.Range)wsW.Value.Cells[r, firstColAbs + ci]);
+                        try { if (c?.Value != null) c.Value!.Value2 = kv.Value is null ? null : kv.Value; } catch { }
+                    }
+                    r++;
                 }
 
+                if (hdr.Value != null)
+                {
+                    var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);
+                    XqlSheetView.ApplyHeaderUi(wsW.Value, hdr.Value, sm, withValidation: true);
+                    XqlSheet.SetHeaderMarker(wsW.Value, hdr.Value);
+                    XqlSheetView.RegisterTableSheet(table, wsW.Value.Name);
+                }
                 return 0;
             }).ConfigureAwait(false);
         }
@@ -1132,8 +1093,7 @@ namespace XQLite.AddIn
                         {
                             bool needs = await OnExcelThreadAsync(() =>
                             {
-                                var app = ExcelDnaUtil.Application as Excel.Application;
-                                using var wsW = SmartCom<Excel.Worksheet>.Wrap(app?.ActiveSheet);
+                                using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlAddIn.App!.ActiveSheet);
                                 return wsW?.Value != null && XqlSheet.NeedsBootstrap(wsW.Value);
                             }).ConfigureAwait(false);
 

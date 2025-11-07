@@ -170,8 +170,7 @@ namespace XQLite.AddIn
         {
             try
             {
-                var app = (Excel.Application)ExcelDnaUtil.Application;
-                var rng = (Excel.Range)app.Selection;
+                var rng = (Excel.Range)XqlAddIn.App!.Selection;
                 if (rng == null) return null;
 
                 var ws = (Excel.Worksheet)rng.Worksheet;
@@ -193,8 +192,7 @@ namespace XQLite.AddIn
         {
             try
             {
-                var app = (Excel.Application)ExcelDnaUtil.Application;
-                var rng = (Excel.Range)app.Selection;
+                var rng = (Excel.Range)XqlAddIn.App!.Selection;
                 if (rng == null) return null;
 
                 var ws = (Excel.Worksheet)rng.Worksheet;

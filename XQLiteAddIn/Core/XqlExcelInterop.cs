@@ -2,6 +2,7 @@
 using ExcelDna.Integration;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -13,14 +14,12 @@ namespace XQLite.AddIn
 {
     internal sealed class XqlExcelInterop : IDisposable
     {
-        private readonly Excel.Application _app;
         private readonly XqlSync _sync;
         private readonly XqlCollab _collab;
         private readonly XqlSheet _sheet;
         private readonly XqlBackup _backup;
 
         private bool _started;
-        private bool _rehooking; // Pull 이후 재결선 동시 실행 방지
 
         // 시트 이름 변경/삭제 추적용: Workbook.FullName + "|" + Worksheet.CodeName -> LastKnownSheetName
         private readonly Dictionary<string, string> _knownSheetNames = new(StringComparer.Ordinal);
@@ -28,16 +27,12 @@ namespace XQLite.AddIn
         public static event Action? SchemaChanged;
         public static event Action? RequestReevalCommit;
 
-        public XqlExcelInterop(Excel.Application app, XqlSync sync, XqlCollab collab, XqlSheet sheet, XqlBackup backup)
+        public XqlExcelInterop(XqlSync sync, XqlCollab collab, XqlSheet sheet, XqlBackup backup)
         {
-            _app = app ?? throw new ArgumentNullException(nameof(app));
             _sync = sync ?? throw new ArgumentNullException(nameof(sync));
             _collab = collab ?? throw new ArgumentNullException(nameof(collab));
             _sheet = sheet ?? throw new ArgumentNullException(nameof(sheet));
             _backup = backup ?? throw new ArgumentNullException(nameof(backup));
-
-            // ★ Pull/Recover 등 외부(서버) 변경을 엑셀에 반영한 "직후" 알림 수신 → 이벤트 재결선
-            _sync.AfterExternalWrite += OnAfterExternalWrite;
         }
 
         public void Start()
@@ -47,7 +42,7 @@ namespace XQLite.AddIn
 
             try
             {
-                using var wb = SmartCom<Excel.Workbook>.Wrap(_app.ActiveWorkbook);
+                using var wb = SmartCom<Excel.Workbook>.Wrap(XqlAddIn.App!.ActiveWorkbook);
                 var full = wb?.Value?.FullName;
                 if (!string.IsNullOrEmpty(full))
                     _sync.InitPersistentState(full!, XqlConfig.Project);
@@ -57,10 +52,10 @@ namespace XQLite.AddIn
             }
             catch { /* ignore */ }
 
-            try { _app.EnableEvents = true; } catch { }
+            try { XqlAddIn.App!.EnableEvents = true; } catch { }
 
             // 이벤트 핸들러(중복 구독 방지: _started 플래그와 함께 UI 스레드에서만)
-            HookExcelEvents(_app);
+            HookExcelEvents();
         }
 
         public void Stop()
@@ -70,76 +65,44 @@ namespace XQLite.AddIn
 
             try
             {
-                UnhookExcelEvents(_app);
+                UnhookExcelEvents();
             }
             catch { }
-
-            try { _sync.AfterExternalWrite -= OnAfterExternalWrite; } catch { }
 
             _knownSheetNames.Clear();
         }
 
         public void Dispose() => Stop();
 
-        // ─────────────────────────────────────
-        // Pull/Recover 직후 이벤트 싱크 재결선
-        // ─────────────────────────────────────
-        private void OnAfterExternalWrite()
+
+        private void HookExcelEvents()
         {
             try
             {
-                _ = OnExcelThreadAsync(() =>
-                {
-                    if (_rehooking) return 0;
-                    _rehooking = true;
-                    try
-                    {
-                        using var appW = SmartCom<Excel.Application>.Wrap(ExcelDnaUtil.Application as Excel.Application);
-                        var app = appW?.Value;
-                        if (app == null) return 0;
+                XqlAddIn.App!.SheetChange += App_SheetChange;
+                XqlAddIn.App!.SheetSelectionChange += App_SheetSelectionChange;
+                XqlAddIn.App!.WorkbookOpen += App_WorkbookOpen;
+                XqlAddIn.App!.WorkbookBeforeClose += App_WorkbookBeforeClose;
 
-                        // Excel이 내부적으로 EnableEvents를 꺼버리는 사례 방지
-                        try { app.EnableEvents = true; } catch { }
-
-                        // 안전하게 탈거 후 재구독 (중복 방지)
-                        try { UnhookExcelEvents(app); } catch { }
-                        HookExcelEvents(app);
-                    }
-                    finally { _rehooking = false; }
-                    return 0;
-                });
-            }
-            catch { /* swallow */ }
-        }
-
-        private void HookExcelEvents(Excel.Application app)
-        {
-            try
-            {
-                app.SheetChange += App_SheetChange;
-                app.SheetSelectionChange += App_SheetSelectionChange;
-                app.WorkbookOpen += App_WorkbookOpen;
-                app.WorkbookBeforeClose += App_WorkbookBeforeClose;
-
-                app.SheetBeforeDelete += App_SheetBeforeDelete;
-                app.SheetActivate += App_SheetActivate;
-                app.WorkbookNewSheet += App_WorkbookNewSheet;
+                XqlAddIn.App!.SheetBeforeDelete += App_SheetBeforeDelete;
+                XqlAddIn.App!.SheetActivate += App_SheetActivate;
+                XqlAddIn.App!.WorkbookNewSheet += App_WorkbookNewSheet;
             }
             catch { }
         }
 
-        private void UnhookExcelEvents(Excel.Application app)
+        private void UnhookExcelEvents()
         {
             try
             {
-                app.SheetChange -= App_SheetChange;
-                app.SheetSelectionChange -= App_SheetSelectionChange;
-                app.WorkbookOpen -= App_WorkbookOpen;
-                app.WorkbookBeforeClose -= App_WorkbookBeforeClose;
-
-                app.SheetBeforeDelete -= App_SheetBeforeDelete;
-                app.SheetActivate -= App_SheetActivate;
-                app.WorkbookNewSheet -= App_WorkbookNewSheet;
+                XqlAddIn.App!.SheetChange -= App_SheetChange;
+                XqlAddIn.App!.SheetSelectionChange -= App_SheetSelectionChange;
+                XqlAddIn.App!.WorkbookOpen -= App_WorkbookOpen;
+                XqlAddIn.App!.WorkbookBeforeClose -= App_WorkbookBeforeClose;
+                
+                XqlAddIn.App!.SheetBeforeDelete -= App_SheetBeforeDelete;
+                XqlAddIn.App!.SheetActivate -= App_SheetActivate;
+                XqlAddIn.App!.WorkbookNewSheet -= App_WorkbookNewSheet;
             }
             catch { }
         }
@@ -152,8 +115,7 @@ namespace XQLite.AddIn
                 // (A0) 커밋 직전 강제 리네임 스캔(SelectionChange가 못잡은 경우 대비)
                 await OnExcelThreadAsync(() =>
                 {
-                    var app = ExcelDnaUtil.Application as Excel.Application;
-                    using var wbW = SmartCom<Excel.Workbook>.Wrap(app?.ActiveWorkbook);
+                    using var wbW = SmartCom<Excel.Workbook>.Wrap(XqlAddIn.App!.ActiveWorkbook);
                     var wb = wbW?.Value;
                     if (wb == null) return 0;
 
@@ -194,8 +156,6 @@ namespace XQLite.AddIn
                 // (C) Excel 스레드에서 스냅샷(스칼라만 보존) — 기존 키가 있는 행은 커밋에서 제외(배경 펜딩 경로로만 처리)
                 var snapshot = await OnExcelThreadAsync(() =>
                 {
-                    var app = ExcelDnaUtil.Application as Excel.Application;
-
                     var ret = new
                     {
                         SheetName = "",
@@ -207,7 +167,7 @@ namespace XQLite.AddIn
                         TempRowToExcelRow = new Dictionary<string, int>(StringComparer.Ordinal),
                     };
 
-                    using var wsW = SmartCom<Excel.Worksheet>.Wrap(app?.ActiveSheet as Excel.Worksheet);
+                    using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlAddIn.App!.ActiveSheet as Excel.Worksheet);
                     if (wsW?.Value == null) return ret;
 
                     var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);
@@ -297,10 +257,9 @@ namespace XQLite.AddIn
                         {
                             await OnExcelThreadAsync(() =>
                             {
-                                var app = ExcelDnaUtil.Application as Excel.Application;
                                 using var wsW = SmartCom<Excel.Worksheet>.Wrap(
-                                    XqlSheet.FindWorksheetByTable(app!, snapshot.TableName, out _)
-                                    ?? XqlSheet.FindWorksheet(app!, snapshot.SheetName));
+                                    XqlSheet.FindWorksheetByTable(snapshot.TableName, out _)
+                                    ?? XqlSheet.FindWorksheet(snapshot.SheetName));
                                 if (wsW?.Value == null) return 0;
 
                                 foreach (var a in resp.Assigned)
@@ -386,9 +345,14 @@ namespace XQLite.AddIn
 
         private void App_SheetActivate(object Sh)
         {
+            
             try
             {
-                var ws = Sh as Excel.Worksheet; if (ws == null) return;
+                var ws = Sh as Excel.Worksheet; 
+                if (ws == null) 
+                    return;
+
+                Debug.WriteLine(string.Format("SheetActivate: {0}", ws.Name));
                 CheckAndHandleRename(ws);
             }
             catch { }
@@ -548,7 +512,7 @@ namespace XQLite.AddIn
                 var (header, data, lo) = ResolveHeaderAndData(sh);
                 if (header == null || data == null) return;
 
-                using (var hitHeader = SmartCom<Excel.Range>.Wrap(SafeIntersect(sh.Application, target, header)))
+                using (var hitHeader = SmartCom<Excel.Range>.Wrap(SafeIntersect(target, header)))
                 {
                     if (hitHeader?.Value != null)
                     {
@@ -559,7 +523,7 @@ namespace XQLite.AddIn
                     }
                 }
 
-                using var intersect = SmartCom<Excel.Range>.Wrap(SafeIntersect(sh.Application, target, data));
+                using var intersect = SmartCom<Excel.Range>.Wrap(SafeIntersect(target, data));
                 if (intersect?.Value == null) return;
 
                 // ★ 테이블 해석은 항상 헤더/메타 우선 (rename 직후에도 정확)
@@ -605,8 +569,8 @@ namespace XQLite.AddIn
             }
         }
 
-        private static Excel.Range? SafeIntersect(Excel.Application app, Excel.Range a, Excel.Range b)
-        { try { return app.Intersect(a, b) as Excel.Range; } catch { return null; } }
+        private static Excel.Range? SafeIntersect(Excel.Range a, Excel.Range b)
+        { try { return XqlAddIn.App!.Intersect(a, b) as Excel.Range; } catch { return null; } }
 
         private async Task EnsureActiveSheetSchema()
         {
@@ -615,10 +579,8 @@ namespace XQLite.AddIn
             var snap = await XqlCommon.OnExcelThreadAsync(() =>
             {
                 var result = new SchemaSnapshot();
-                var app = ExcelDnaUtil.Application as Excel.Application;
-                if (app == null) return result;
 
-                using var ws = SmartCom<Excel.Worksheet>.Wrap(app.ActiveSheet as Excel.Worksheet);
+                using var ws = SmartCom<Excel.Worksheet>.Wrap(XqlAddIn.App!.ActiveSheet as Excel.Worksheet);
                 if (ws?.Value == null) return result;
 
                 var sm = _sheet.GetOrCreateSheet(ws.Value.Name);
