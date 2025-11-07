@@ -1,5 +1,6 @@
 ﻿// XqlSheet.cs
 using Microsoft.Office.Interop.Excel;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
@@ -7,6 +8,7 @@ using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Xml.Linq;
+using Office = Microsoft.Office.Core;
 using static XQLite.AddIn.XqlCommon;
 using Excel = Microsoft.Office.Interop.Excel;
 
@@ -18,9 +20,21 @@ namespace XQLite.AddIn
     /// </summary>
     internal sealed class XqlSheet
     {
+        // ───────────────────────── Persisted Meta (CustomDocumentProperties)
+        private const string PROP_META = "XQLITE_META_V1";   // 전체 시트 메타 JSON
+        private const string PROP_STATE = "XQLITE_STATE_V1"; // 레거시 .xql_state를 대체하는 KV JSON
+        private const string PROP_SHADOW = "XQLITE_SHADOW_V1"; // 선택적: 필요없지만 레거시 호환용
+
+        private bool _metaLoadedOnce;
+
         // ───────────────────────── Models
         internal sealed class Meta
         {
+            // NOTE:
+            //  - TableName 은 "서버에서 사용하는 정규 테이블명(canonical)" 이다.
+            //  - 기본값은 비어있게 두고, "최초 커밋 시점"에만 현재 시트명으로 초기화한다.
+            //  - 시트 이름을 변경해도 메타는 자동으로 바꾸지 않으며,
+            //    서버 renameTable 이 성공한 경우에만 메타를 갱신한다.
             public string TableName { get; set; } = "";
             public string KeyColumn { get; set; } = "id";
             public Dictionary<string, ColumnType> Columns { get; } = new(StringComparer.Ordinal);
@@ -77,27 +91,204 @@ namespace XQLite.AddIn
         }
 
         private readonly Dictionary<string, Meta> _sheets = new(StringComparer.Ordinal);
-        private const string StateSheetName = ".xql_state";   // VeryHidden
-        private const string ShadowSheetName = ".xql_shadow"; // VeryHidden
+        private const string StateSheetName = ".xql_state";   // (레거시) VeryHidden
+        private const string ShadowSheetName = ".xql_shadow"; // (레거시) VeryHidden
 
         // ───────────────────────── Meta registry
-        internal bool TryGetSheet(string sheetName, out Meta sm) => _sheets.TryGetValue(sheetName, out sm!);
+        internal bool TryGetSheet(string sheetName, out Meta sm)
+        {
+            LazyLoadMetaFromActiveWorkbook();
+            return _sheets.TryGetValue(sheetName, out sm!);
+        }
 
         internal Meta GetOrCreateSheet(string sheetName, string defaultKeyColumn = "id")
         {
+            LazyLoadMetaFromActiveWorkbook();
             if (!_sheets.TryGetValue(sheetName, out var sm))
             {
-                sm = new Meta { TableName = sheetName, KeyColumn = defaultKeyColumn };
+                // 중요: TableName 을 여기서 시트명으로 채우지 않는다.
+                // 최초 커밋 시점에 비어 있으면 현재 시트명으로 초기화한다.
+                sm = new Meta { TableName = "", KeyColumn = defaultKeyColumn };
                 _sheets[sheetName] = sm;
+                // 즉시 저장하지는 않음 — BeforeSave/BeforeClose에서 모아 저장 추천
             }
             return sm;
         }
 
+        /// <summary>메타를 워크북 커스텀 프로퍼티에서 읽어 Local 레지스트리에 로드.</summary>
+        internal void LoadMetaFromWorkbook(Excel.Workbook wb)
+        {
+            try
+            {
+                // 1) CustomDocumentProperties
+                if (TryGetDocProp(wb, PROP_META, out var json) && !string.IsNullOrWhiteSpace(json))
+                {
+                    var dto = JsonConvert.DeserializeObject<MetaDto>(json) ?? new MetaDto();
+                    _sheets.Clear();
+                    if (dto.Sheets != null)
+                    {
+                        foreach (var (sheet, md) in dto.Sheets)
+                        {
+                            var m = new Meta
+                            {
+                                TableName = md?.TableName ?? "",
+                                KeyColumn = string.IsNullOrWhiteSpace(md?.KeyColumn) ? "id" : md!.KeyColumn!
+                            };
+                            if (md?.Columns != null)
+                            {
+                                foreach (var (col, cd) in md.Columns)
+                                {
+                                    if (string.IsNullOrWhiteSpace(col) || cd == null) continue;
+                                    m.SetColumn(col, new ColumnType
+                                    {
+                                        Kind = cd.Kind,
+                                        Nullable = cd.Nullable
+                                    });
+                                }
+                            }
+                            _sheets[sheet] = m;
+                        }
+                    }
+                }
+                else
+                {
+                    // 2) 레거시 .xql_state에서 가능한 최소 정보 마이그레이션(옵션)
+                    //    여기서는 별도 스키마 없음 — 필요 시 사용자가 수동으로 1회 커밋하면 메타가 채워짐.
+                }
+
+                _metaLoadedOnce = true;
+            }
+            catch (Exception ex)
+            {
+                XqlLog.Warn($"LoadMetaFromWorkbook failed: {ex.Message}");
+            }
+        }
+
+        /// <summary>현재 레지스트리를 워크북 커스텀 프로퍼티에 저장.</summary>
+        internal void SaveMetaToWorkbook(Excel.Workbook wb)
+        {
+            try
+            {
+                var dto = new MetaDto
+                {
+                    Sheets = _sheets.ToDictionary(
+                        kv => kv.Key,
+                        kv => new MetaDto.SheetMeta
+                        {
+                            TableName = kv.Value.TableName ?? "",
+                            KeyColumn = string.IsNullOrWhiteSpace(kv.Value.KeyColumn) ? "id" : kv.Value.KeyColumn,
+                            Columns = kv.Value.Columns.ToDictionary(
+                                c => c.Key,
+                                c => new MetaDto.ColMeta { Kind = c.Value.Kind, Nullable = c.Value.Nullable })
+                        })
+                };
+                var json = JsonConvert.SerializeObject(dto);
+                SetDocProp(wb, PROP_META, json);
+            }
+            catch (Exception ex)
+            {
+                XqlLog.Warn($"SaveMetaToWorkbook failed: {ex.Message}");
+            }
+        }
+
+        /// <summary>활성 워크북이 있으면 메타 저장(실패 무시). BeforeSave/BeforeClose에서 한 줄로 호출용.</summary>
+        internal static void SaveMetaToActiveWorkbookIfAny()
+        {
+            try
+            {
+                using var wbW = SmartCom<Excel.Workbook>.Wrap(XqlAddIn.App!.ActiveWorkbook);
+                if (wbW?.Value == null) return;
+                XqlAddIn.Sheet?.SaveMetaToWorkbook(wbW.Value);
+            }
+            catch { }
+        }
+
+        private void LazyLoadMetaFromActiveWorkbook()
+        {
+            if (_metaLoadedOnce) return;
+            try
+            {
+                using var wbW = SmartCom<Excel.Workbook>.Wrap(XqlAddIn.App!.ActiveWorkbook);
+                if (wbW?.Value != null) LoadMetaFromWorkbook(wbW.Value);
+            }
+            catch { }
+            finally { _metaLoadedOnce = true; }
+        }
+
+        // DTO for persistence
+        private sealed class MetaDto
+        {
+            public Dictionary<string, SheetMeta>? Sheets { get; set; }
+            public sealed class SheetMeta
+            {
+                public string? TableName { get; set; }
+                public string? KeyColumn { get; set; }
+                public Dictionary<string, ColMeta>? Columns { get; set; }
+            }
+            public sealed class ColMeta
+            {
+                public ColumnKind Kind { get; set; }
+                public bool Nullable { get; set; } = true;
+            }
+        }
+
+        // ───────────────────────── CustomDocumentProperties helpers (late-binding)
+        //
+
+        private static bool TryGetDocProp(Excel.Workbook wb, string name, out string value)
+        {
+            value = "";
+            if (wb == null || string.IsNullOrWhiteSpace(name)) return false;
+
+            try
+            {
+                var props = (Office.DocumentProperties)wb.CustomDocumentProperties;
+                foreach (Office.DocumentProperty p in props)
+                {
+                    if (string.Equals(p.Name, name, StringComparison.Ordinal))
+                    {
+                        object v = p.Value; // boxing
+                        value = v?.ToString() ?? "";
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static void SetDocProp(Excel.Workbook wb, string name, string value)
+        {
+            if (wb == null || string.IsNullOrWhiteSpace(name)) return;
+
+            try
+            {
+                var props = (Office.DocumentProperties)wb.CustomDocumentProperties;
+
+                // update if exists
+                foreach (Office.DocumentProperty p in props)
+                {
+                    if (string.Equals(p.Name, name, StringComparison.Ordinal))
+                    {
+                        p.Value = value ?? "";
+                        return;
+                    }
+                }
+
+                // else add
+                props.Add(name, false, Office.MsoDocProperties.msoPropertyTypeString, value ?? "");
+            }
+            catch { }
+        }
+
+
+        // ───────────────────────── Meta ops
         /// <summary>
         /// 테이블명으로 등록된 시트명을 역으로 찾는다. (메타 레지스트리 기준)
         /// </summary>
         internal bool TryGetSheetNameByTable(string tableName, out string sheetName)
         {
+            LazyLoadMetaFromActiveWorkbook();
             foreach (var kv in _sheets)
             {
                 var t = (kv.Value?.TableName ?? "").Trim();
@@ -139,13 +330,17 @@ namespace XQLite.AddIn
 
         internal bool TryRenameSheetKey(string oldName, string newName)
         {
+            LazyLoadMetaFromActiveWorkbook();
             if (string.IsNullOrWhiteSpace(oldName) || string.IsNullOrWhiteSpace(newName)) return false;
             if (string.Equals(oldName, newName, StringComparison.Ordinal)) return true;
             if (!_sheets.TryGetValue(oldName, out var meta)) return false;
 
             _sheets.Remove(oldName);
             _sheets[newName] = meta;
-            meta.TableName = newName; // 메타 내부 테이블명도 동기화
+
+            // 중요: 서버 renameTable 성공 여부가 확정되기 전에는 메타 TableName 을 바꾸지 않는다.
+            // meta.TableName = newName;  // (금지)
+
             return true;
         }
 
@@ -837,7 +1032,7 @@ namespace XQLite.AddIn
             catch { /* ignore */ }
         }
 
-        // === 이름 키로 직접 접근(시트 리네임/삭제용) ===
+        // === 이름 키로 직접 접근(시트 리네임/삭제용)
         private static bool TryGetHeaderMarkerByKey(Excel.Workbook wb, string headerKey, out Excel.Range headerRange)
         {
             headerRange = null!;
@@ -935,8 +1130,9 @@ namespace XQLite.AddIn
             }
         }
 
-        // ── 상태 시트/섀도 시트
+        // ───────────────────────── 상태 시트/섀도 시트 (레거시 호환 + 점진적 마이그레이션) ─────────────────────────
 
+        // 레거시 .xql_state 시트를 만들되, 새로 쓰기/읽기는 커스텀 프로퍼티 우선.
         internal static Excel.Worksheet EnsureStateSheet(Excel.Workbook wb)
         {
             foreach (Excel.Worksheet ws in wb.Worksheets)
@@ -953,7 +1149,19 @@ namespace XQLite.AddIn
 
         internal static Dictionary<string, string> StateReadAll(Excel.Workbook wb)
         {
-            var map = new Dictionary<string, string>(StringComparer.Ordinal);
+            // 1) 커스텀 프로퍼티 우선
+            if (TryGetDocProp(wb, PROP_STATE, out var json) && !string.IsNullOrWhiteSpace(json))
+            {
+                try
+                {
+                    var map = JsonConvert.DeserializeObject<Dictionary<string, string>>(json);
+                    if (map != null) return new Dictionary<string, string>(map, StringComparer.Ordinal);
+                }
+                catch { }
+            }
+
+            // 2) 레거시 시트에서 읽어서 즉시 커스텀 프로퍼티로 승격 저장
+            var map2 = new Dictionary<string, string>(StringComparer.Ordinal);
             var sh = EnsureStateSheet(wb);
 
             TryGetUsedBounds(sh, out var fr, out var fc, out var lr, out var lc);
@@ -966,17 +1174,30 @@ namespace XQLite.AddIn
                 var k = Convert.ToString(kCell.Value?.Value2, CultureInfo.InvariantCulture) ?? "";
                 var v = Convert.ToString(vCell.Value?.Value2, CultureInfo.InvariantCulture) ?? "";
                 if (!string.IsNullOrWhiteSpace(k))
-                    map[k] = v;
+                    map2[k] = v;
             }
-            return map;
+
+            try { SetDocProp(wb, PROP_STATE, JsonConvert.SerializeObject(map2)); } catch { }
+            return map2;
         }
 
         internal static void StateSetMany(Excel.Workbook wb, IReadOnlyDictionary<string, string> kv)
         {
             if (kv == null || kv.Count == 0) return;
-            var sh = EnsureStateSheet(wb);
 
-            var exist = StateReadAll(wb);
+            // 커스텀 프로퍼티 우선: 전체 병합 저장
+            try
+            {
+                var exist = StateReadAll(wb);
+                foreach (var p in kv) exist[p.Key] = p.Value ?? "";
+                SetDocProp(wb, PROP_STATE, JsonConvert.SerializeObject(exist));
+                return;
+            }
+            catch { }
+
+            // (폴백) 레거시 시트
+            var sh = EnsureStateSheet(wb);
+            var exist2 = StateReadAll(wb);
 
             TryGetUsedBounds(sh, out var fr, out var fc, out var lr, out var lc);
             int lastRow = lr <= 1 ? 1 : lr;
@@ -986,7 +1207,7 @@ namespace XQLite.AddIn
 
             foreach (var p in kv)
             {
-                if (exist.ContainsKey(p.Key))
+                if (exist2.ContainsKey(p.Key))
                 {
                     int hitRow = -1;
                     try
@@ -1017,6 +1238,17 @@ namespace XQLite.AddIn
             }
         }
 
+        // 섀도우: 기본 no-op. 레거시 분석/디버그가 필요할 때만 사용.
+        private sealed class ShadowMemItem
+        {
+            public string table = "";
+            public string rowKey = "";
+            public string colUid = "";
+            public string fp = "";
+            public string updated = "";
+        }
+        private static readonly Queue<ShadowMemItem> _shadowMem = new();
+
         private static Excel.Worksheet EnsureShadowSheet(Excel.Workbook wb)
         {
             foreach (Excel.Worksheet ws in wb.Worksheets)
@@ -1033,15 +1265,32 @@ namespace XQLite.AddIn
 
         internal static void ShadowAppendFingerprints(Excel.Workbook wb, IReadOnlyList<(string table, string rowKey, string colUid, string fp)> items)
         {
+            // 기본은 메모리 큐만 유지(최근 256개) — 서버 row_version 스냅샷으로 충분.
             if (items == null || items.Count == 0) return;
-            var sh = EnsureShadowSheet(wb);
 
+            var now = DateTime.UtcNow.ToString("o");
+            foreach (var x in items)
+            {
+                _shadowMem.Enqueue(new ShadowMemItem { table = x.table, rowKey = x.rowKey, colUid = x.colUid, fp = x.fp, updated = now });
+                while (_shadowMem.Count > 256) _shadowMem.Dequeue();
+            }
+
+            // 필요 시, 커스텀 프로퍼티에 요약본 저장(선택)
+            try
+            {
+                var arr = _shadowMem.ToArray();
+                SetDocProp(wb, PROP_SHADOW, JsonConvert.SerializeObject(arr));
+            }
+            catch { }
+
+            // (레거시 디버그용) 시트에 실제로 기록하고 싶다면 아래 주석 해제
+            /*
+            var sh = EnsureShadowSheet(wb);
             TryGetUsedBounds(sh, out var fr, out var fc, out var lr, out var lc);
             int lastRow = lr <= 1 ? 1 : lr;
 
             int start = Math.Max(2, lastRow + 1);
             var data = new object[items.Count, 5];
-            var now = DateTime.UtcNow.ToString("o");
             for (int i = 0; i < items.Count; i++)
             {
                 data[i, 0] = items[i].table;
@@ -1054,6 +1303,7 @@ namespace XQLite.AddIn
             using var r2 = SmartCom<Range>.Wrap(sh.Cells[start + items.Count - 1, 5] as Range);
             using var rg = SmartCom<Range>.Wrap(sh.Range[r1.Value, r2.Value]);
             rg.Value!.Value2 = data;
+            */
         }
 
         internal static Dictionary<string, string> BuildColUidMap(Excel.Worksheet ws, Excel.Range header)
@@ -1080,19 +1330,22 @@ namespace XQLite.AddIn
 
                 var wb = (Excel.Workbook)ws.Parent;
 
+                // 기존 canonical 이름(메타에 저장돼 있으면 우선)
                 string oldTable = oldName;
                 if (_sheets.TryGetValue(oldName, out var meta))
                 {
                     oldTable = string.IsNullOrWhiteSpace(meta.TableName) ? oldName : meta.TableName;
                 }
 
+                bool renamedOnServer = false;
                 try
                 {
                     if (tryRenameTable != null)
-                        _ = tryRenameTable(oldTable, newName);
+                        renamedOnServer = tryRenameTable(oldTable, newName);
                 }
                 catch { /* ignore */ }
 
+                // 헤더 마커 이름 갱신(가능하면)
                 var oldKey = HeaderNameOf(oldName);
                 var newKey = HeaderNameOf(newName);
                 if (TryGetHeaderMarkerByKey(wb, oldKey, out var oldHeaderRange))
@@ -1119,16 +1372,22 @@ namespace XQLite.AddIn
                     catch { }
                 }
 
+                // 메타 키(딕셔너리 키)는 새 시트명으로 이동
                 if (_sheets.TryGetValue(oldName, out var metaOld))
                 {
                     _sheets.Remove(oldName);
-                    metaOld.TableName = newName;
                     _sheets[newName] = metaOld;
+
+                    // 서버 rename 성공시에만 canonical 테이블명 갱신
+                    if (renamedOnServer)
+                        metaOld.TableName = newName;
                 }
                 else
                 {
+                    // 새로 등록되는 시트. TableName 은 비워두고, 커밋 시 초기화된다.
                     var m = GetOrCreateSheet(newName);
-                    m.TableName = newName;
+                    if (renamedOnServer && string.IsNullOrWhiteSpace(m.TableName))
+                        m.TableName = newName;
                 }
 
                 return true;
@@ -1246,7 +1505,7 @@ namespace XQLite.AddIn
             try
             {
                 if (ws == null) return false;
-                // 메타 우선
+                // 메타 우선, 비어 있으면 현재 시트명 사용
                 var sm = XqlAddIn.Sheet?.GetOrCreateSheet(ws.Name);
                 var name = sm != null && !string.IsNullOrWhiteSpace(sm.TableName) ? sm.TableName : ws.Name;
                 table = name;

@@ -10,7 +10,7 @@
 // - rowsSnapshot: main ⨝ row_state 를 서버에서 조인해 스냅샷 제공
 // - project: null/"" -> "default"
 // - “_” 프리픽스 사용자 테이블 자동 이관(main → admin)
-//
+// - meta.schema_hash 제공(스키마 변화 감지용)
 //
 // deps:
 //   npm i graphql graphql-yoga graphql-type-json better-sqlite3
@@ -22,6 +22,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import Database from 'better-sqlite3';
 import { createServer } from 'http';
 import { createSchema, createYoga, createPubSub } from 'graphql-yoga';
@@ -51,6 +52,7 @@ function applyPragmasTo(db: Database.Database, schema?: string) {
   db.pragma(`${prefix}journal_mode = WAL`);
   db.pragma(`${prefix}synchronous = NORMAL`);
   db.pragma(`${prefix}busy_timeout = 5000`);
+  db.pragma(`foreign_keys = ON`);
 }
 function escapeIdent(name: string): string { return `"${String(name).replace(/"/g, '""')}"`; }
 function capInt32(n: number): number { if (!Number.isFinite(n)) return 0; return Math.max(Math.min(n | 0, 2147483647), -2147483648); }
@@ -375,6 +377,34 @@ function computeMaxByTable(bundle: DBBundle): Record<string, number> {
   return m;
 }
 
+// schema hash for client full-pull gating
+function computeSchemaHash(bundle: DBBundle): string {
+  const tables = bundle.db.prepare(`
+    SELECT name FROM sqlite_master
+    WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_%'
+    ORDER BY name
+  `).all() as Array<{ name: string }>;
+  const obj: Record<string, any> = {};
+  for (const t of tables) {
+    const cols = bundle.stmts.tableInfo(t.name).map(c => ({
+      name: c.name,
+      type: (c.type ?? '').toUpperCase(),
+      notnull: (c.notnull | 0) === 1,
+      pk: (c.pk | 0) === 1,
+    }));
+    obj[t.name] = cols;
+  }
+  const json = JSON.stringify(obj);
+  return crypto.createHash('sha1').update(json).digest('hex');
+}
+
+// 🔔 테이블 연산 후 강제 버전 증가 + 브로드캐스트
+function bumpAndBroadcast(bundle: DBBundle) {
+  const rv = nextRowVersion(bundle);
+  // 이벤트가 없어도 max_row_version이 증가했음을 알리기 위해 publish
+  publishEvents(bundle, Math.max(0, rv - BROADCAST_BACKSCAN)).catch(() => { });
+}
+
 // ────────────────────────────────────────────────────────────
 const RESERVED_MAIN = new Set(['id']); // id는 서버가 관리
 
@@ -631,7 +661,8 @@ const resolvers = {
         return { table_name: t.name, key_column: pk };
       });
       const max = (mv?.v ?? 0) | 0;
-      return { meta: { max_row_version: String(max) }, schema };
+      const schema_hash = computeSchemaHash(bundle);
+      return { meta: { max_row_version: String(max), schema_hash }, schema };
     },
 
     audit_log: (_: unknown, args: { since_version?: number; project?: string }, ctx: any) => {
@@ -710,6 +741,7 @@ const resolvers = {
             ${escapeIdent(args.key)} TEXT PRIMARY KEY
           )`);
       }
+      bumpAndBroadcast(bundle);
       return { ok: true };
     },
 
@@ -734,6 +766,7 @@ const resolvers = {
         }
       });
       tx();
+      bumpAndBroadcast(bundle);
       return { ok: true };
     },
 
@@ -751,7 +784,7 @@ const resolvers = {
         try { bundle.db.exec(`ALTER TABLE ${escapeIdent(args.table)} DROP COLUMN ${escapeIdent(n)}`); }
         catch { allOk = false; break; }
       }
-      if (allOk) return { ok: true };
+      if (allOk) { bumpAndBroadcast(bundle); return { ok: true }; }
 
       const cols = bundle.stmts.tableInfo(args.table);
       const kept = cols.filter(c => !targets.includes(c.name));
@@ -771,6 +804,7 @@ const resolvers = {
         bundle.db.exec(`ALTER TABLE ${escapeIdent(tmp)} RENAME TO ${escapeIdent(args.table)}`);
       });
       tx();
+      bumpAndBroadcast(bundle);
       return { ok: true };
     },
 
@@ -802,7 +836,7 @@ const resolvers = {
         }
       });
       tx();
-
+      bumpAndBroadcast(bundle);
       return { ok: true };
     },
 
@@ -820,6 +854,7 @@ const resolvers = {
       if (wants.size === 0) return { ok: true };
 
       rebuildTableWithAlters(bundle, args.table, info as any, wants);
+      bumpAndBroadcast(bundle);
       return { ok: true };
     },
 
@@ -862,10 +897,15 @@ const resolvers = {
       const bundle = bundleFrom(ctx);
       if (!tableExists(bundle, args.name)) return { ok: true };
       try {
+        bundle.db.exec('BEGIN IMMEDIATE;');
         bundle.db.exec(`DROP TABLE ${escapeIdent(args.name)}`);
         bundle.db.prepare(`DELETE FROM admin._row_state WHERE table_name=@t`).run({ t: args.name });
+        bundle.db.exec('COMMIT;');
+        // ⚡ 버전 bump + 브로드캐스트
+        bumpAndBroadcast(bundle);
         return { ok: true };
       } catch (e: any) {
+        try { bundle.db.exec('ROLLBACK;'); } catch { }
         console.error('dropTable failed:', e);
         return { ok: false, error: String(e?.message ?? e) };
       }
@@ -896,6 +936,9 @@ const resolvers = {
         bundle.db.exec(`ALTER TABLE ${escapeIdent(src)} RENAME TO ${escapeIdent(dst)}`);
         bundle.db.prepare(`UPDATE admin._row_state SET table_name=@dst WHERE table_name=@src`).run({ src, dst });
         bundle.db.exec('COMMIT;');
+
+        // ⚡ 버전 bump + 브로드캐스트 (패치가 없어도 구독자는 PullSince 트리거)
+        bumpAndBroadcast(bundle);
         return { ok: true };
       } catch (e: any) {
         try { bundle.db.exec('ROLLBACK;'); } catch { }
@@ -950,7 +993,7 @@ const resolvers = {
         groups.set(key, g);
       }
 
-      const assigned: Array<{ table: string; temp_row_key: string | null; new_id: string }> = [];
+      const assigned: Array<{ table: string; temp_row_key: String | null; new_id: string }> = [] as any;
 
       const tx = bundle.db.transaction(() => {
         for (const [, g] of groups) {
@@ -1181,6 +1224,7 @@ const resolvers = {
         }
       });
       tx();
+      bumpAndBroadcast(bundle);
       return { ok: true };
     },
   },
@@ -1356,7 +1400,6 @@ function rebuildTableWithAlters(
   const baseInfo = (xinfo.length ? xinfo : curInfo).slice();
 
   function buildColDef(c: (typeof baseInfo)[number]) {
-    // 서버 alterColumns는 복원 목적에서만 사용(스키마 재구축). wants는 현재 미사용.
     const typ = (c.type ?? '').trim();
     const nn = ((c.notnull | 0) === 1) ? ' NOT NULL' : '';
     const pkd = (c.pk | 0) ? ' PRIMARY KEY' : '';
