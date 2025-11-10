@@ -6,9 +6,9 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Xml.Linq;
-using Office = Microsoft.Office.Core;
 using static XQLite.AddIn.XqlCommon;
 using Excel = Microsoft.Office.Interop.Excel;
 
@@ -21,9 +21,13 @@ namespace XQLite.AddIn
     internal sealed class XqlSheet
     {
         // ───────────────────────── Persisted Meta (CustomDocumentProperties)
-        private const string PROP_META = "XQLITE_META_V1";   // 전체 시트 메타 JSON
-        private const string PROP_STATE = "XQLITE_STATE_V1"; // 레거시 .xql_state를 대체하는 KV JSON
-        private const string PROP_SHADOW = "XQLITE_SHADOW_V1"; // 선택적: 필요없지만 레거시 호환용
+        private const string PROP_META = "XQLITE_META_V1";      // 전체 시트 메타 JSON
+        private const string PROP_STATE = "XQLITE_STATE_V1";    // 레거시 .xql_state를 대체하는 KV JSON
+        private const string PROP_SHADOW = "XQLITE_SHADOW_V1";  // 선택적: 필요없지만 레거시 호환용
+
+        // ── Worksheet-level 1:1 식별/매핑
+        private const string WS_PROP_TABLE = "XQLITE_SHEET_TABLE_V1"; // 이 시트가 매핑된 canonical 테이블명
+        private const string WS_PROP_GUID = "XQLITE_SHEET_GUID_V1";  // 시트 고유 GUID(리네임/이동에도 고정)
 
         private bool _metaLoadedOnce;
 
@@ -91,8 +95,10 @@ namespace XQLite.AddIn
         }
 
         private readonly Dictionary<string, Meta> _sheets = new(StringComparer.Ordinal);
-        private const string StateSheetName = ".xql_state";   // (레거시) VeryHidden
-        private const string ShadowSheetName = ".xql_shadow"; // (레거시) VeryHidden
+
+        // (레거시) VeryHidden — 읽기 호환 및 자동 승격용
+        private const string StateSheetName = ".xql_state";
+        private const string ShadowSheetName = ".xql_shadow";
 
         // ───────────────────────── Meta registry
         internal bool TryGetSheet(string sheetName, out Meta sm)
@@ -232,28 +238,118 @@ namespace XQLite.AddIn
             }
         }
 
-        // ───────────────────────── CustomDocumentProperties helpers (late-binding)
+        // ───────────────────────── CustomProperties helpers (late-binding, reflection)
         //
+        internal static bool TryGetWsProp(Excel.Worksheet ws, string name, out string value)
+        {
+            value = "";
+            if (ws == null || string.IsNullOrWhiteSpace(name)) return false;
+            object props = null!;
+            try
+            {
+                props = ws.CustomProperties;                 // Excel.CustomProperties
+                if (props == null) return false;
+                var t = props.GetType();
+                int count = (int)t.InvokeMember("Count", BindingFlags.GetProperty, null, props, null);
+                for (int i = 1; i <= count; i++)
+                {
+                    object p = null!;
+                    try
+                    {
+                        p = t.InvokeMember("Item", BindingFlags.GetProperty, null, props, new object[] { i });
+                        if (p == null) continue;
+                        var pt = p.GetType();
+                        var nm = (string)pt.InvokeMember("Name", BindingFlags.GetProperty, null, p, null);
+                        if (!string.Equals(nm, name, StringComparison.Ordinal)) continue;
+                        var v = pt.InvokeMember("Value", BindingFlags.GetProperty, null, p, null);
+                        value = v?.ToString() ?? "";
+                        return true;
+                    }
+                    finally { if (p != null && Marshal.IsComObject(p)) Marshal.ReleaseComObject(p); }
+                }
+            }
+            catch { }
+            finally { if (props != null && Marshal.IsComObject(props)) Marshal.ReleaseComObject(props); }
+            return false;
+        }
+
+        internal static void SetWsProp(Excel.Worksheet ws, string name, string value)
+        {
+            if (ws == null || string.IsNullOrWhiteSpace(name)) return;
+            object props = null!;
+            try
+            {
+                props = ws.CustomProperties; // Add(string Name, string Value)
+                if (props == null) return;
+
+                var t = props.GetType();
+                int count = (int)t.InvokeMember("Count", BindingFlags.GetProperty, null, props, null);
+
+                // update if exists
+                for (int i = 1; i <= count; i++)
+                {
+                    object p = null!;
+                    try
+                    {
+                        p = t.InvokeMember("Item", BindingFlags.GetProperty, null, props, new object[] { i });
+                        if (p == null) continue;
+                        var pt = p.GetType();
+                        var nm = (string)pt.InvokeMember("Name", BindingFlags.GetProperty, null, p, null);
+                        if (!string.Equals(nm, name, StringComparison.Ordinal)) continue;
+                        pt.InvokeMember("Value", BindingFlags.SetProperty, null, p, new object[] { value ?? "" });
+                        return;
+                    }
+                    finally { if (p != null && Marshal.IsComObject(p)) Marshal.ReleaseComObject(p); }
+                }
+
+                // else add
+                t.InvokeMember("Add", BindingFlags.InvokeMethod, null, props, new object[] { name, value ?? "" });
+            }
+            catch { }
+            finally { if (props != null && Marshal.IsComObject(props)) Marshal.ReleaseComObject(props); }
+        }
 
         private static bool TryGetDocProp(Excel.Workbook wb, string name, out string value)
         {
             value = "";
             if (wb == null || string.IsNullOrWhiteSpace(name)) return false;
 
+            object props = null!;
             try
             {
-                var props = (Office.DocumentProperties)wb.CustomDocumentProperties;
-                foreach (Office.DocumentProperty p in props)
+                props = wb.CustomDocumentProperties;
+                if (props == null) return false;
+
+                var t = props.GetType();
+                var count = (int)t.InvokeMember("Count", BindingFlags.GetProperty, null, props, null);
+
+                for (int i = 1; i <= count; i++)
                 {
-                    if (string.Equals(p.Name, name, StringComparison.Ordinal))
+                    object p = null!;
+                    try
                     {
-                        object v = p.Value; // boxing
+                        p = t.InvokeMember("Item", BindingFlags.GetProperty, null, props, new object[] { i });
+                        if (p == null) continue;
+
+                        var pt = p.GetType();
+                        var nm = (string)pt.InvokeMember("Name", BindingFlags.GetProperty, null, p, null);
+                        if (!string.Equals(nm, name, StringComparison.Ordinal)) continue;
+
+                        var v = pt.InvokeMember("Value", BindingFlags.GetProperty, null, p, null);
                         value = v?.ToString() ?? "";
                         return true;
                     }
+                    finally
+                    {
+                        if (p != null && Marshal.IsComObject(p)) Marshal.ReleaseComObject(p);
+                    }
                 }
             }
-            catch { }
+            catch { /* swallow */ }
+            finally
+            {
+                if (props != null && Marshal.IsComObject(props)) Marshal.ReleaseComObject(props);
+            }
             return false;
         }
 
@@ -261,26 +357,47 @@ namespace XQLite.AddIn
         {
             if (wb == null || string.IsNullOrWhiteSpace(name)) return;
 
+            object props = null!;
             try
             {
-                var props = (Office.DocumentProperties)wb.CustomDocumentProperties;
+                props = wb.CustomDocumentProperties;
+                if (props == null) return;
 
-                // update if exists
-                foreach (Office.DocumentProperty p in props)
+                var t = props.GetType();
+                var count = (int)t.InvokeMember("Count", BindingFlags.GetProperty, null, props, null);
+
+                // 1) update if exists
+                for (int i = 1; i <= count; i++)
                 {
-                    if (string.Equals(p.Name, name, StringComparison.Ordinal))
+                    object p = null!;
+                    try
                     {
-                        p.Value = value ?? "";
+                        p = t.InvokeMember("Item", BindingFlags.GetProperty, null, props, new object[] { i });
+                        if (p == null) continue;
+                        var pt = p.GetType();
+
+                        var nm = (string)pt.InvokeMember("Name", BindingFlags.GetProperty, null, p, null);
+                        if (!string.Equals(nm, name, StringComparison.Ordinal)) continue;
+
+                        pt.InvokeMember("Value", BindingFlags.SetProperty, null, p, new object[] { value ?? "" });
                         return;
+                    }
+                    finally
+                    {
+                        if (p != null && Marshal.IsComObject(p)) Marshal.ReleaseComObject(p);
                     }
                 }
 
-                // else add
-                props.Add(name, false, Office.MsoDocProperties.msoPropertyTypeString, value ?? "");
+                // 2) else add  (4 == msoPropertyTypeString)
+                t.InvokeMember("Add", BindingFlags.InvokeMethod, null, props,
+                    new object[] { name, false, 4, value ?? "" });
             }
-            catch { }
+            catch { /* swallow */ }
+            finally
+            {
+                if (props != null && Marshal.IsComObject(props)) Marshal.ReleaseComObject(props);
+            }
         }
-
 
         // ───────────────────────── Meta ops
         /// <summary>
@@ -1330,12 +1447,19 @@ namespace XQLite.AddIn
 
                 var wb = (Excel.Workbook)ws.Parent;
 
-                // 기존 canonical 이름(메타에 저장돼 있으면 우선)
+                // 기존 canonical 이름 — Worksheet.CustomProperties 최우선
                 string oldTable = oldName;
-                if (_sheets.TryGetValue(oldName, out var meta))
+                try
                 {
-                    oldTable = string.IsNullOrWhiteSpace(meta.TableName) ? oldName : meta.TableName;
+                    using var wsW = SmartCom<Excel.Worksheet>.Wrap(ws);
+                    if (TryGetWsProp(wsW.Value!, WS_PROP_TABLE, out var t) && !string.IsNullOrWhiteSpace(t))
+                        oldTable = t;
                 }
+                catch { }
+
+                // 메타 보조(기존 로직 유지)
+                if (_sheets.TryGetValue(oldName, out var meta))
+                    oldTable = string.IsNullOrWhiteSpace(meta.TableName) ? oldName : meta.TableName;
 
                 bool renamedOnServer = false;
                 try
@@ -1388,6 +1512,12 @@ namespace XQLite.AddIn
                     var m = GetOrCreateSheet(newName);
                     if (renamedOnServer && string.IsNullOrWhiteSpace(m.TableName))
                         m.TableName = newName;
+                }
+
+                if (renamedOnServer)
+                {
+                    try { SetWsProp(ws, WS_PROP_TABLE, newName); } catch { }
+                    // 메타 canonical도 이미 갱신하는 구간 그대로 유지
                 }
 
                 return true;
@@ -1505,7 +1635,14 @@ namespace XQLite.AddIn
             try
             {
                 if (ws == null) return false;
-                // 메타 우선, 비어 있으면 현재 시트명 사용
+
+                // 1) Worksheet.CustomProperties > 2) 메타 > 3) 시트명
+                if (TryGetWsProp(ws, WS_PROP_TABLE, out var t) && !string.IsNullOrWhiteSpace(t))
+                {
+                    table = t;
+                    return true;
+                }
+
                 var sm = XqlAddIn.Sheet?.GetOrCreateSheet(ws.Name);
                 var name = sm != null && !string.IsNullOrWhiteSpace(sm.TableName) ? sm.TableName : ws.Name;
                 table = name;

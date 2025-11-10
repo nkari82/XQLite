@@ -26,6 +26,10 @@ namespace XQLite.AddIn
 {
     internal sealed class XqlSync : IDisposable
     {
+        // Worksheet CustomProperties 키(일관성 유지를 위해 로컬에도 정의)
+        private const string WS_PROP_TABLE = "XQLITE_SHEET_TABLE_V1";
+        private const string WS_PROP_GUID = "XQLITE_SHEET_GUID_V1";
+
         // ========= Public (필드/속성/이벤트/생명주기/API) =========
 
         public bool HasPendingEdits => !_pendingQueue.IsEmpty;
@@ -803,7 +807,7 @@ namespace XQLite.AddIn
                                     _maxRowVersionByTable.AddOrUpdate(op.NewTable!, v, (_, oldv) => Math.Max(oldv, v));
                                 }
 
-                                // SheetView/메타 정리 — oldTable을 가지고 있던 시트를 찾아 일관 갱신
+                                // SheetView/메타/워크시트 속성 정합화
                                 if (_sheet.TryGetSheetNameByTable(op.Table, out var sheetName) && !string.IsNullOrWhiteSpace(sheetName))
                                 {
                                     // 뷰 매핑: 새 canonical 테이블명 → 기존 시트명
@@ -815,6 +819,24 @@ namespace XQLite.AddIn
                                     {
                                         sm.TableName = op.NewTable!;
                                     }
+
+                                    // ★ 워크시트 CustomProperties(WS_PROP_TABLE/WS_PROP_GUID) 갱신
+                                    try
+                                    {
+                                        await OnExcelThreadAsync(() =>
+                                        {
+                                            using var wsW =
+                                                SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheet(sheetName!));
+                                            if (wsW?.Value != null)
+                                            {
+                                                XqlSheet.SetWsProp(wsW.Value, WS_PROP_TABLE, op.NewTable!);
+                                                if (!XqlSheet.TryGetWsProp(wsW.Value, WS_PROP_GUID, out var _))
+                                                    XqlSheet.SetWsProp(wsW.Value, WS_PROP_GUID, Guid.NewGuid().ToString("N"));
+                                            }
+                                            return 0;
+                                        }).ConfigureAwait(false);
+                                    }
+                                    catch { /* best-effort */ }
                                 }
                                 else
                                 {
@@ -999,6 +1021,15 @@ namespace XQLite.AddIn
                 }).ConfigureAwait(false);
 
                 _sheet.EnsureColumns(forSheetName, ordered);
+
+                // ★ 부트스트랩 시점에도 시트↔테이블 매핑을 확정
+                var m = _sheet.GetOrCreateSheet(forSheetName);
+                if (string.IsNullOrWhiteSpace(m.TableName))
+                    m.TableName = serverTableName;
+
+                // 커스텀 프로퍼티(PROP_META)로 영속
+                XqlSheet.SaveMetaToActiveWorkbookIfAny();
+
                 return (ordered, serverTableName);
             }
 
@@ -1146,8 +1177,15 @@ namespace XQLite.AddIn
                 if (hdr.Value != null)
                 {
                     var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);
+                    if (string.IsNullOrWhiteSpace(sm.TableName))
+                        sm.TableName = table;      // canonical
+
                     XqlSheetView.ApplyHeaderUi(wsW.Value, hdr.Value, sm, withValidation: true);
                     XqlSheet.SetHeaderMarker(wsW.Value, hdr.Value);
+
+                    XqlSheet.SetWsProp(wsW.Value, WS_PROP_TABLE, table);
+                    if (!XqlSheet.TryGetWsProp(wsW.Value, WS_PROP_GUID, out var _))
+                        XqlSheet.SetWsProp(wsW.Value, WS_PROP_GUID, Guid.NewGuid().ToString("N"));
 
                     // 뷰 매핑 최신화(새 canonical → 현재 시트명)
                     try { XqlSheetView.RegisterTableSheet(table, wsW.Value.Name); } catch { }
