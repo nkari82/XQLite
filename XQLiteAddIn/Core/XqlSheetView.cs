@@ -26,9 +26,8 @@ namespace XQLite.AddIn
         private static int _sumAffected, _sumConflicts, _sumErrors, _sumBatches;
         private static long _sumStartTicks;
 
-        // 문자열/맵만 캐시(⚠ COM 미보관)
+        // 문자열 매핑 캐시(⚠ COM 보관 금지)
         private static readonly ConcurrentDictionary<string, string> _tableToSheet = new(StringComparer.Ordinal);
-        private static readonly ConcurrentDictionary<string, (string addr, Dictionary<string, string> map)> _hdrCache = new(StringComparer.Ordinal);
 
         // ───────────────────────── 공통 파이프라인
         private enum HeaderOp { Install, Refresh, Remove }
@@ -151,7 +150,7 @@ namespace XQLite.AddIn
 
             using (new ExcelBatchScope())
             {
-                var (finalHeader, names) =
+                var _ =
                     NormalizeHeaderAndMark(ws, hdrW.Value!, sm, ws.Name, (spec as HeaderSpec?)?.Columns);
             }
 
@@ -435,7 +434,6 @@ namespace XQLite.AddIn
         {
             if (ws == null || header == null || sm == null) return;
 
-            
             using var batch = new ExcelBatchScope();
 
             int colCount = 0, hdrRow = 1, hdrCol0 = 1;
@@ -474,10 +472,9 @@ namespace XQLite.AddIn
                 {
                     if (isIdCol)
                     {
-                        // ⬇️ 간단하게: 검증은 전부 제거하고 잠금만 유지
+                        // ⬇️ 검증 제거 + 잠금만 유지
                         try { target.Validation.Delete(); } catch { }
                         try { LockIdColumn(ws, target); } catch { }
-                        // (추가 Validation 없음)
                     }
                     else
                     {
@@ -777,7 +774,8 @@ namespace XQLite.AddIn
             {
                 using var _batch = new XqlCommon.ExcelBatchScope();
 
-                // 1) plan: 원하는 컬럼 스펙으로 각 테이블 헤더를 정확히 정렬·보장 (파이프라인 재사용)
+                // 1) plan: 원하는 컬럼 스펙으로 각 테이블 헤더를 정확히 정렬·보장
+                //    ⚠️ 새 시트 자동 생성 금지 — 존재하는 시트에서만 수행
                 if (plan is { Count: > 0 })
                 {
                     foreach (var (table, cols0) in plan)
@@ -786,14 +784,27 @@ namespace XQLite.AddIn
                         var cols = cols0?.Where(s => !string.IsNullOrWhiteSpace(s)).ToList() ?? new List<string>();
                         if (cols.Count == 0) continue;
 
-                        // inlined EnsureHeaderForTable
-                        using (var wsW2 = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheet(table) ?? (Excel.Worksheet)XqlAddIn.App!.Worksheets.Add(After: XqlAddIn.App!.Worksheets[XqlAddIn.App!.Worksheets.Count])))
+                        string? targetSheet = null;
+
+                        // 캐시 매핑 → 동일명 시트 → 테이블 마커 매핑 순
+                        if (TryGetCachedSheetForTable(table, out var cached)) targetSheet = cached;
+                        if (targetSheet == null) targetSheet = XqlSheet.FindWorksheet(table)?.Name;
+                        if (targetSheet == null)
+                        {
+                            using var wsByTable = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(table, out _));
+                            targetSheet = wsByTable.Value?.Name;
+                        }
+
+                        if (string.IsNullOrWhiteSpace(targetSheet))
+                            continue; // ❌ 존재하지 않으면 건드리지 않음
+
+                        using (var wsW2 = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheet(targetSheet!)))
                         {
                             if (wsW2.Value != null)
                             {
-                                try { if (wsW2.Value.Name != table) wsW2.Value.Name = table; } catch { }
                                 var spec = new HeaderSpec(cols);
                                 ExecuteHeaderPipeline(wsW2.Value, HeaderOp.Refresh, spec);
+                                RegisterTableSheet(table, wsW2.Value.Name);
                             }
                         }
                     }
@@ -822,11 +833,10 @@ namespace XQLite.AddIn
                     catch { }
                 }
 
-                // 3) 패치 적용 + 지문(UID) 기록
+                // 3) 패치 적용
                 if (patches is { Count: > 0 })
                 {
                     InternalApplyCore(patches);
-                    AppendFingerprintsForPatches(patches);
                 }
 
                 return (object?)null;
@@ -1123,9 +1133,8 @@ namespace XQLite.AddIn
         }
 
         /// <summary>
-        /// ❗헤더 외곽선 적용: 보호 시트에서도 안전하게 동작하도록 Unprotect → BorderAround → 재보호
+        /// ❗헤더 외곽선 적용: 보호 시트에서도 안전하게 동작하도록 Unprotect → Edge Border → 재보호
         /// </summary>
-        // BorderAround 금지, Edge 방식 + per-cell 폴백
         private static void ApplyHeaderOutlineBorder(Excel.Worksheet ws, Excel.Range header)
         {
             if (ws == null || header == null) return;
@@ -1685,50 +1694,15 @@ namespace XQLite.AddIn
             }
         }
 
-        private static void AppendFingerprintsForPatches(IReadOnlyList<RowPatch> patches)
-        {
-            try
-            {
-                var wb = XqlAddIn.App!.ActiveWorkbook;
-                var items = new List<(string table, string rowKey, string colUid, string fp)>(Math.Max(64, patches.Count));
-
-                foreach (var grp in patches.GroupBy(p => p.Table, StringComparer.Ordinal))
-                {
-                    using var wsW = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(grp.Key, out var smeta));
-                    if (wsW.Value == null) continue;
-
-                    var lo = XqlSheet.FindListObjectByTable(wsW.Value, grp.Key);
-                    using var headerW = SmartCom<Range>.Wrap(lo?.HeaderRowRange ?? XqlSheet.GetHeaderRange(wsW.Value));
-                    if (headerW.Value == null) continue;
-
-                    var uidMap = GetUidMapCached(wsW.Value, headerW.Value);
-
-                    foreach (var rp in grp)
-                    {
-                        if (rp.Deleted || rp.Cells == null || rp.Cells.Count == 0) continue;
-                        foreach (var kv in rp.Cells)
-                        {
-                            var col = kv.Key;
-                            if (!uidMap.TryGetValue(col, out var uid) || string.IsNullOrEmpty(uid)) continue;
-                            var fp = XqlCommon.Fingerprint(kv.Value);
-                            items.Add((grp.Key, Convert.ToString(rp.RowKey) ?? "", uid, fp));
-                        }
-                    }
-                }
-
-                if (items.Count > 0) XqlSheet.ShadowAppendFingerprints(wb, items);
-            }
-            catch { /* 무음 */ }
-        }
-
         // ───────────────────────── 캐시/매핑
         internal static bool TryGetCachedSheetForTable(string table, out string sheetName)
             => _tableToSheet.TryGetValue(table, out sheetName!);
 
-        internal static void InvalidateHeaderCache(string sheetName)
-        {
-            _hdrCache.TryRemove(sheetName, out _);
-        }
+        internal static bool TryGetSheetNameByTable(string table, out string sheetName)
+            => _tableToSheet.TryGetValue(table, out sheetName!);
+
+        // 헤더 캐시는 제거됨 — 호환성용 no-op
+        internal static void InvalidateHeaderCache(string sheetName) { /* no-op */ }
 
         internal static void RegisterTableSheet(string table, string sheetName)
         {
@@ -1739,24 +1713,7 @@ namespace XQLite.AddIn
         internal static void UnregisterTable(string table)
         {
             if (string.IsNullOrWhiteSpace(table)) return;
-
-            if (_tableToSheet.TryRemove(table, out var sheetName) && !string.IsNullOrWhiteSpace(sheetName))
-            {
-                // 해당 테이블이 매핑되었던 시트의 헤더 캐시도 정리
-                InvalidateHeaderCache(sheetName);
-            }
-        }
-        private static Dictionary<string, string> GetUidMapCached(Excel.Worksheet ws, Excel.Range header)
-        {
-            string addr;
-            try { addr = header.Address[true, true, Excel.XlReferenceStyle.xlA1, Type.Missing, Type.Missing]; }
-            catch { addr = $"{ws.Name}:{header.Row}:{header.Column}:{header.Columns.Count}"; }
-
-            if (_hdrCache.TryGetValue(ws.Name, out var e) && e.addr == addr) return e.map;
-
-            var map = XqlSheet.BuildColUidMap(ws, header);
-            _hdrCache[ws.Name] = (addr, map);
-            return map;
+            _tableToSheet.TryRemove(table, out _);
         }
 
         internal static void ApplyCollabLocks(string sheetName, IEnumerable<CollabLock> locks, string? myOwner = null)

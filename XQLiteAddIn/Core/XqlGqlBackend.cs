@@ -1,6 +1,7 @@
 ﻿// XqlGqlBackend.cs (async-first, per-table max_row_version 지원 + 하위호환)
 // - rows/events/upserts 에서 max_by_table(JSON map) 선택적으로 수신
-// - 없으면 null로 처리되어 구버전 서버와 하위호환 유지
+// - 스냅샷은 rowsSnapshotV2(table:String!) 사용: [{ id, row_version, deleted, cells{...} }]
+// - project는 헤더 x-project 로 전달하므로 질의 변수에 project 인자 불필요
 
 using GraphQL;
 using GraphQL.Client.Http;
@@ -150,12 +151,12 @@ namespace XQLite.AddIn
           }
         }";
 
-        // 서버는 Boolean! 반환 (index.ts)
+        // 서버는 Ok{ok,error} 반환 (index.ts)
         private const string MUT_DROP_TABLE = @"
         mutation($name:String!){
           dropTable(name:$name){ ok error }
         }";
-        
+
         private const string MUT_RENAME_TABLE = @"
         mutation($old:String!, $fresh:String!){
           renameTable(old:$old, fresh:$fresh){ ok error }
@@ -178,9 +179,15 @@ namespace XQLite.AddIn
           tableColumns(table:$t){ name type notnull pk }
         }";
 
-        private const string Q_ROWS_SNAPSHOT = @"
-        query($t:String!){
-          rowsSnapshot(table:$t)
+        // V2: 오브젝트 배열 스냅샷 (cells는 컬럼맵)
+        private const string Q_ROWS_SNAPSHOT_V2 = @"
+        query($t:String!) {
+          rowsSnapshotV2(table:$t) {
+            id
+            row_version
+            deleted
+            cells
+          }
         }";
 
         // ── 필드 ─────────────────────────────────────────────────────────────
@@ -214,7 +221,7 @@ namespace XQLite.AddIn
                 _ws.HttpClient.DefaultRequestHeaders.Add("x-api-key", apiKey);
             }
 
-            // project 헤더
+            // project 헤더 고정
             var prj = string.IsNullOrWhiteSpace(project) ? "default" : project!.Trim();
             const string H = "x-project";
             try
@@ -552,16 +559,17 @@ namespace XQLite.AddIn
             return ParseUpsert(resp.Data);
         }
 
-        // 스냅샷(JSON 배열) → RowPatch 변환
+        // V2 스냅샷(오브젝트 배열) → RowPatch 변환
         public async Task<List<RowPatch>> FetchRowsSnapshot(string table, CancellationToken ct = default)
         {
             try
             {
-                var req = new GraphQLRequest { Query = Q_ROWS_SNAPSHOT, Variables = new { t = table } };
+                var req = new GraphQLRequest { Query = Q_ROWS_SNAPSHOT_V2, Variables = new { t = table } };
                 var resp = await SendQuerySafeAsync<JObject>(req, ct).ConfigureAwait(false);
-                var arr = resp.Data?["rowsSnapshot"] as JArray;
+
+                var arr = resp.Data?["rowsSnapshotV2"] as JArray;
                 var list = new List<RowPatch>();
-                if (arr == null) return list;
+                if (arr == null || arr.Count == 0) return list;
 
                 foreach (var it in arr.OfType<JObject>())
                 {
@@ -569,16 +577,21 @@ namespace XQLite.AddIn
                     var deleted = ParseDeleted(it["deleted"]);
 
                     var cells = new Dictionary<string, object?>(StringComparer.Ordinal);
-                    foreach (var p in it.Properties())
+                    var cc = it["cells"] as JObject;
+                    if (cc != null)
                     {
-                        var pn = p.Name;
-                        if (pn.Equals("row_version", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (pn.Equals("updated_at", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (pn.Equals("deleted", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (pn.Equals("id", StringComparison.OrdinalIgnoreCase)) continue;
-                        cells[pn] = (p.Value as JValue)?.Value;
+                        foreach (var p in cc.Properties())
+                            cells[p.Name] = p.Value.Type == JTokenType.Null ? null : p.Value.ToObject<object?>();
                     }
-                    list.Add(new RowPatch { Table = table, RowKey = rk, Deleted = deleted, Cells = cells });
+
+                    list.Add(new RowPatch
+                    {
+                        Table = table,
+                        RowKey = rk,
+                        Deleted = deleted,
+                        RowVersion = (long?)it["row_version"] ?? 0,
+                        Cells = cells
+                    });
                 }
                 return list;
             }
@@ -723,17 +736,12 @@ namespace XQLite.AddIn
                     };
 
                     if (p["cells"] is JObject cc)
+                    {
                         foreach (var prop in cc.Properties())
-                            ev.Patches!.Add(new RowPatch
-                            {
-                                Table = rp.Table,
-                                RowKey = rp.RowKey,
-                                RowVersion = rp.RowVersion,
-                                Deleted = rp.Deleted,
-                                Cells = cc.Properties().ToDictionary(pr => pr.Name, pr => pr.Value.Type == JTokenType.Null ? null : pr.Value.ToObject<object?>(), StringComparer.Ordinal)
-                            });
-                    else
-                        ev.Patches!.Add(rp);
+                            rp.Cells[prop.Name] = prop.Value.Type == JTokenType.Null ? null : prop.Value.ToObject<object?>();
+                    }
+
+                    ev.Patches!.Add(rp);
                 }
             }
             return ev;
@@ -783,7 +791,8 @@ namespace XQLite.AddIn
             if (k is "INT" or "INTEGER") return "INTEGER";
             if (k is "REAL" or "FLOAT" or "DOUBLE" or "NUMERIC") return "REAL";
             if (k is "BOOL" or "BOOLEAN") return "INTEGER";
-            if (k is "DATE" or "DATETIME" or "TIMESTAMP") return "INTEGER";
+            // 서버(sqlType)는 DATE/DATETIME/TIMESTAMP → TEXT 보관
+            if (k is "DATE" or "DATETIME" or "TIMESTAMP") return "TEXT";
             if (k is "JSON") return "JSON";
             if (k is "TEXT" or "STRING") return "TEXT";
             return "TEXT";
@@ -800,7 +809,6 @@ namespace XQLite.AddIn
             }
             catch { return false; }
         }
-
 
         public async Task<bool> TryRenameTable(string oldName, string newName, CancellationToken ct = default)
         {

@@ -1,4 +1,5 @@
-﻿using ExcelDna.Integration;
+﻿// XqlRibbon.cs (EnsureStateSheet 레거시 제거, 커스텀프로퍼티 기반 로컬상태 판단)
+using ExcelDna.Integration;
 using ExcelDna.Integration.CustomUI;
 using System;
 using System.Linq;
@@ -148,7 +149,6 @@ namespace XQLite.AddIn
             }
             catch { /* ignore */ }
 
-
             // ⬇️ Pull 진행 상태 변경 시 버튼 갱신
             try
             {
@@ -253,17 +253,12 @@ namespace XQLite.AddIn
                     using var wb = SmartCom<Excel.Workbook>.Wrap(ws.Value.Parent);
                     if (wb?.Value == null) return new CommitSnapshot();
 
-                    // 로컬 상태( .xql_state ) 존재 여부 — UsedRange는 즉시 사용 즉시 해제
+                    // 🔁 로컬 상태: 커스텀 문서 프로퍼티(PROP_STATE) JSON 유무로 판단
                     bool hasLocal = false;
                     try
                     {
-                        using var st = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.EnsureStateSheet(wb.Value));
-                        using var ur = SmartCom<Excel.Range>.Wrap(st?.Value?.UsedRange);
-                        if (ur?.Value != null)
-                        {
-                            int rows = ur.Value.Row + ur.Value.Rows.Count - 1;
-                            hasLocal = rows > 1;
-                        }
+                        var kv = XqlSheet.StateReadAll(wb.Value);
+                        hasLocal = kv.Count > 0;
                     }
                     catch { hasLocal = false; }
 
@@ -486,7 +481,6 @@ namespace XQLite.AddIn
                     var tag = (c?.Tag as string ?? "").Trim().ToUpperInvariant();
                     if (string.IsNullOrEmpty(tag)) return 0;
 
-
                     XqlSheet.ColumnKind kind = tag switch
                     {
                         "INT" or "INTEGER" => XqlSheet.ColumnKind.Int,
@@ -496,7 +490,6 @@ namespace XQLite.AddIn
                         "DATE" => XqlSheet.ColumnKind.Date,
                         _ => XqlSheet.ColumnKind.Text,
                     };
-
 
                     using var ws = SmartCom<Excel.Worksheet>.Wrap(XqlAddIn.App!.ActiveSheet as Excel.Worksheet);
                     if (ws?.Value == null) return 0;
@@ -575,6 +568,5 @@ namespace XQLite.AddIn
             }
             catch { /* ignore */ }
         }
-
     }
 }

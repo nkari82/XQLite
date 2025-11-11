@@ -71,8 +71,7 @@ namespace XQLite.AddIn
                 XqlAddIn.App!.WorkbookBeforeSave += App_WorkbookBeforeSave;
 
                 XqlAddIn.App!.SheetBeforeDelete += App_SheetBeforeDelete;
-                // 이름 변경 보조 안전망은 사용하지 않음
-                // XqlAddIn.App!.SheetActivate += App_SheetActivate;
+                // XqlAddIn.App!.SheetActivate += App_SheetActivate; // 보조 안전망 미사용
                 XqlAddIn.App!.WorkbookNewSheet += App_WorkbookNewSheet;
             }
             catch { }
@@ -102,7 +101,7 @@ namespace XQLite.AddIn
         {
             try
             {
-                // (A0) 커밋 직전: “메타 초기화/리네임 후보 수집”만 수행 (rename은 나중에)
+                // (A0) 커밋 직전: 메타 초기화/리네임 후보 수집 (실제 rename은 나중에)
                 var renamePairs = new List<(string oldTable, string newTable, string sheetName)>();
 
                 await OnExcelThreadAsync(() =>
@@ -120,11 +119,13 @@ namespace XQLite.AddIn
 
                             var sm = _sheet.GetOrCreateSheet(sheetNameNow);
 
-                            // 최초 커밋: 메타가 비어 있으면 현재 시트명으로 canonical 초기화
+                            // 최초 커밋: 메타가 비어 있으면 헤더/WS Prop/기존 메타로 테이블명 해석 시도
                             if (string.IsNullOrWhiteSpace(sm.TableName))
                             {
-                                sm.TableName = sheetNameNow;
-                                continue;
+                                if (XqlSheet.TryResolveTableName(ws, out var canonical) && !string.IsNullOrWhiteSpace(canonical))
+                                    sm.TableName = canonical!;
+                                else
+                                    sm.TableName = sheetNameNow; // 최후의 폴백
                             }
 
                             // rename 후보만 수집 (실제 rename은 데이터 커밋 이후)
@@ -138,7 +139,7 @@ namespace XQLite.AddIn
                     return 0;
                 }).ConfigureAwait(false);
 
-                // (B) 커밋 전 스키마 보장(활성 시트만) — 테이블명은 “메타 우선/폴백 시트명”
+                // (B) 커밋 전 스키마 보장(활성 시트만)
                 await EnsureActiveSheetSchema().ConfigureAwait(false);
 
                 // (C) Excel 스레드 스냅샷(스칼라만, 신규행만 커밋)
@@ -170,7 +171,6 @@ namespace XQLite.AddIn
                     int firstDataRow = header.Value.Row + 1;
                     int lastDataRow = XqlCommon.GetLastDataRowUnified(wsW.Value, header.Value, firstDataRow, headers.Count);
 
-                    // 핵심: 메타가 보유한 canonical이 우선 → 시트명은 폴백
                     string resolvedTable = ResolveTableNameLocal(wsW.Value, sm);
 
                     if (lastDataRow < firstDataRow)
@@ -267,27 +267,30 @@ namespace XQLite.AddIn
                     }
                 }
 
-                // (E) 이제서야 Rename 시도. 성공 시 메타 갱신, 실패 시 펜딩 큐.
+                // (E) 이제서야 Rename 시도. (헤더 기반 서버, project 인자 불필요)
                 if (renamePairs.Count > 0 && XqlAddIn.Backend is IXqlBackend beRename)
                 {
+                    string project = XqlConfig.Project ?? "default";
+
                     foreach (var (oldTable, newTable, sheetName) in renamePairs)
                     {
                         try
                         {
-                            var ok = await beRename.TryRenameTable(oldTable, newTable).ConfigureAwait(false);
+                            bool ok = await beRename.TryRenameTable(oldTable, newTable).ConfigureAwait(false);
                             if (ok)
                             {
-                                var meta = _sheet.GetOrCreateSheet(sheetName);
-                                meta.TableName = newTable; // 메타 canonical 갱신
+                                // 리네임 성공 → 메타 단일화 처리
+                                _sheet.OnServerRenameSuccess(sheetName, oldTable, newTable);
                             }
                             else
                             {
-                                _sync.EnqueuePendingRename(oldTable, newTable); // 안전 폴백
+                                // 실패 시 펜딩(프로젝트 포함)으로 남겨 재시도
+                                EnqueuePendingRenameProjectAware(project, oldTable, newTable);
                             }
                         }
                         catch
                         {
-                            _sync.EnqueuePendingRename(oldTable, newTable);
+                            EnqueuePendingRenameProjectAware(project, oldTable, newTable);
                         }
                     }
                 }
@@ -346,7 +349,6 @@ namespace XQLite.AddIn
         {
             try
             {
-                // 이름 캐시는 제거. 신규 시트는 커밋 시 메타에 canonical 이름이 기록됨.
                 var ws = Sh as Excel.Worksheet; if (ws == null) return;
             }
             catch { }
@@ -372,7 +374,8 @@ namespace XQLite.AddIn
                     table = string.IsNullOrWhiteSpace(sm.TableName) ? sheetName : sm.TableName!;
                 }
 
-                _sync.EnqueuePendingDrop(table);
+                // 프로젝트 포함 펜딩 등록 (서버 호출은 XqlSync가 처리)
+                EnqueuePendingDropProjectAware(XqlConfig.Project ?? "default", table);
 
 #pragma warning disable CS4014
                 _sync.FlushAllPendingsNowAsync(processTableOpsFirst: true);
@@ -389,7 +392,6 @@ namespace XQLite.AddIn
                 string sheet = ws.Name;
                 string cell = Target?.Address[false, false] ?? "";
                 XqlAddIn.Collab?.SelectionChanged(sheet, cell);
-                // 이름 변경 보조 안전망은 제거됨
             }
             catch { }
         }
@@ -505,7 +507,7 @@ namespace XQLite.AddIn
 
                 _sheet.EnsureColumns(ws.Value.Name, normalizedHeader);
 
-                // ★ 테이블명 해석 통일(메타 우선/폴백)
+                // 테이블명 해석 통일(메타 우선/폴백)
                 var tableResolved = ResolveTableNameLocal(ws.Value, sm);
 
                 result.SheetName = ws.Value.Name;
@@ -769,6 +771,19 @@ namespace XQLite.AddIn
             }
             catch { }
             return string.IsNullOrWhiteSpace(sm.TableName) ? ws.Name : sm.TableName!;
+        }
+
+        // ─────────────────────────────────────────────────────────────
+        // 펜딩 등록 래퍼 (프로젝트 포함) — 서버 호출은 XqlSync가 담당
+        // ─────────────────────────────────────────────────────────────
+        private void EnqueuePendingRenameProjectAware(string project, string oldName, string newName)
+        {
+            try { _sync.EnqueuePendingRename(project, oldName, newName); } catch { }
+        }
+
+        private void EnqueuePendingDropProjectAware(string project, string table)
+        {
+            try { _sync.EnqueuePendingDrop(project, table); } catch { }
         }
     }
 }

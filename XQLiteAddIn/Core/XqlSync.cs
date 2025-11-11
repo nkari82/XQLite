@@ -1,6 +1,6 @@
 ﻿// XqlSync.cs  (통합 펜딩큐 + .xql_state 영속화 + 스냅샷 안정화 + 자동부트스트랩 + per-table 버전 영속)
 // - PendingField/PendingOp 통합: PendingKind { SetCell, RenameTable, DropTable } 단일 큐
-// - 모든 펜딩(.SetCell/.RenameTable/.DropTable)을 .xql_state에 JSON으로 저장/복구
+// - 모든 펜딩(.SetCell/.RenameTable/.DropTable)을 .xql_state에 JSON으로 저장/복구  ← "p"(project) 포함
 // - FlushAllPendingsNowAsync(processTableOpsFirst)로 우선순위 제어(테이블 연산 우선 가능)
 // - 셀변경은 마지막-값-우선(last-write-wins)로 dedupe, 성공시에만 LRU 갱신
 // - 스냅샷 적용시 헤더명→열 인덱스 매핑으로 정확 기입, PK(id) 클라이언트 편집 무시
@@ -8,7 +8,6 @@
 // - 새 시트 자동 헤더 설치 금지(서버 스키마 없고 allowCreate=false면 UI 미변경)
 // - per-table MaxRowVersion을 .xql_state에 JSON으로 저장/복구(재시작 후 유지)
 // - 🔥 버전 게이팅: per-table max_row_version이 증가하지 않으면 UI에 일절 접근하지 않음
-using ExcelDna.Integration;
 using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Concurrent;
@@ -19,17 +18,12 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Excel = Microsoft.Office.Interop.Excel;
-using Microsoft.Office.Interop.Excel;
 using static XQLite.AddIn.XqlCommon;
 
 namespace XQLite.AddIn
 {
     internal sealed class XqlSync : IDisposable
     {
-        // Worksheet CustomProperties 키(일관성 유지를 위해 로컬에도 정의)
-        private const string WS_PROP_TABLE = "XQLITE_SHEET_TABLE_V1";
-        private const string WS_PROP_GUID = "XQLITE_SHEET_GUID_V1";
-
         // ========= Public (필드/속성/이벤트/생명주기/API) =========
 
         public bool HasPendingEdits => !_pendingQueue.IsEmpty;
@@ -109,6 +103,7 @@ namespace XQLite.AddIn
             public PendingKind Kind;
             // 공통
             public string Table = "";
+            public string? Project;  // ★ project-aware(영속만, 호출은 헤더 기반)
             public DateTime Utc = DateTime.UtcNow;
             public int Retry; // 실패 재큐 횟수(진단용)
             // SetCell
@@ -121,11 +116,12 @@ namespace XQLite.AddIn
             public string? ClientRowKey;
             public override string ToString()
             {
+                var pj = string.IsNullOrWhiteSpace(Project) ? "" : $"@{Project}:";
                 return Kind switch
                 {
-                    PendingKind.SetCell => $"set:{Table}[{RowKey}].{Column}={Canonicalize(Value)}",
-                    PendingKind.RenameTable => $"rename:{Table}->{NewTable}",
-                    PendingKind.DropTable => $"drop:{Table}",
+                    PendingKind.SetCell => $"{pj}set:{Table}[{RowKey}].{Column}={Canonicalize(Value)}",
+                    PendingKind.RenameTable => $"{pj}rename:{Table}->{NewTable}",
+                    PendingKind.DropTable => $"{pj}drop:{Table}",
                     _ => "pending"
                 };
             }
@@ -182,11 +178,11 @@ namespace XQLite.AddIn
             PersistPendings(); // 즉시 영속
         }
 
-        public void EnqueuePendingRename(string oldTable, string newTable)
+        // ----- 프로젝트 인지형 오버로드(영속용; 호출은 헤더기반) -----
+        public void EnqueuePendingRename(string project, string oldTable, string newTable)
         {
             oldTable = ApplyAlias(oldTable);
             newTable = ApplyAlias(newTable);
-
             if (string.IsNullOrWhiteSpace(oldTable) || string.IsNullOrWhiteSpace(newTable)) return;
             if (string.Equals(oldTable, newTable, StringComparison.Ordinal)) return;
 
@@ -195,19 +191,22 @@ namespace XQLite.AddIn
                 Kind = PendingKind.RenameTable,
                 Table = oldTable,
                 NewTable = newTable,
+                Project = string.IsNullOrWhiteSpace(project) ? (_state.Project ?? XqlConfig.Project ?? "default") : project.Trim(),
                 Utc = DateTime.UtcNow
             });
             PersistPendings();
         }
 
-        public void EnqueuePendingDrop(string table)
+        public void EnqueuePendingDrop(string project, string table)
         {
             table = ApplyAlias(table);
             if (string.IsNullOrWhiteSpace(table)) return;
+
             _pendingQueue.Enqueue(new PendingItem
             {
                 Kind = PendingKind.DropTable,
                 Table = table,
+                Project = string.IsNullOrWhiteSpace(project) ? (_state.Project ?? XqlConfig.Project ?? "default") : project.Trim(),
                 Utc = DateTime.UtcNow
             });
             PersistPendings();
@@ -335,7 +334,17 @@ namespace XQLite.AddIn
 
                     try
                     {
+
+
                         var pr0 = await _backend.PullRows(0, _cts.Token).ConfigureAwait(false);
+
+                        // ★ 부트스트랩 후에도 패치 적용(일부 서버/상황에서 데이터가 패치로만 오는 경우 방지)
+                        var filtered0 = FilterPatchesByTableVersion(pr0?.Patches, pr0?.MaxByTable, _maxRowVersionByTable);
+                        if (filtered0 is { Count: > 0 })
+                        {
+                            XqlSheetView.ApplyPlanAndPatches(null, filtered0);
+                        }
+
                         if (pr0?.MaxRowVersion > 0) InterlockedMax(ref _maxRowVersionGlobal, pr0.MaxRowVersion);
                         if (pr0?.MaxByTable is { Count: > 0 })
                         {
@@ -551,7 +560,8 @@ namespace XQLite.AddIn
                             NewTable = t.Value<string>("n"),
                             ClientRowKey = t.Value<string>("cr"),
                             Retry = t.Value<int?>("ry") ?? 0,
-                            Utc = t.Value<DateTime?>("u") ?? DateTime.UtcNow
+                            Utc = t.Value<DateTime?>("u") ?? DateTime.UtcNow,
+                            Project = t.Value<string>("p") // ← project 복구(구버전 JSON엔 없을 수 있음)
                         };
                         // SetCell의 마지막 값 캐시도 복구(가능한 경우)
                         if (p.Kind == PendingKind.SetCell && p.RowKey != null && p.Column != null)
@@ -612,6 +622,7 @@ namespace XQLite.AddIn
                 {
                     ["k"] = p.Kind.ToString(),
                     ["t"] = p.Table,
+                    ["p"] = p.Project, // ★ project 포함
                     ["r"] = p.RowKey,
                     ["c"] = p.Column,
                     ["v"] = p.Value == null ? null : JToken.FromObject(p.Value),
@@ -731,11 +742,11 @@ namespace XQLite.AddIn
         }
 
         // 실제 플러시
-        private async Task FlushPendingsCore(bool processTableOpsFirst)
+        private async Task<int> FlushPendingsCore(bool processTableOpsFirst)
         {
             try
             {
-                if (_pendingQueue.IsEmpty) return;
+                if (_pendingQueue.IsEmpty) return 0;
 
                 long deadline = XqlCommon.NowMs() + PENDING_SLICE_MS;
 
@@ -747,10 +758,12 @@ namespace XQLite.AddIn
                 while (!_pendingQueue.IsEmpty && XqlCommon.NowMs() < deadline);
 
                 PersistPendings(); // 처리 후 스냅샷 저장
+                return 1;
             }
             catch (Exception ex)
             {
                 PushConflict(Conflict.System("pending.core.outer", ex.Message));
+                return 0;
             }
         }
 
@@ -783,7 +796,7 @@ namespace XQLite.AddIn
                 }
             }
 
-            // 4) 테이블 연산 먼저 처리
+            // 4) 테이블 연산 먼저 처리 (헤더 기반 호출)
             int totalDone = 0;
             foreach (var op in tableOps)
             {
@@ -792,85 +805,71 @@ namespace XQLite.AddIn
                 {
                     if (op.Kind == PendingKind.RenameTable && !string.IsNullOrWhiteSpace(op.NewTable))
                     {
-                        ok = await _backend.TryRenameTable(op.Table, op.NewTable!).ConfigureAwait(false);
-                        if (!ok) XqlLog.Warn($"renameTable failed: {op.Table} -> {op.NewTable}");
-                        else
-                        {
-                            // ★ 별칭 등록
-                            _tableAlias[op.Table] = op.NewTable!;
+                        var oldTable = op.Table;
+                        var newTable = op.NewTable!;
 
+                        _sheet.TryGetSheetNameByTable(op.Table, out var prevSheetName);
+
+                        // 낙관적 로컬 갱신
+                        try
+                        {
+                            if (_sheet.TryGetSheet(newTable, out var metaNew))
+                                metaNew.TableName = newTable;
+                            else
+                                _sheet.GetOrCreateSheet(newTable).TableName = newTable;
+
+                            XqlSheetView.UnregisterTable(oldTable);
+                            XqlSheetView.RegisterTableSheet(newTable, prevSheetName ?? newTable);
+                        }
+                        catch { }
+
+                        // 서버 rename (헤더 기반 → project 인자 불필요)
+                        ok = await _backend.TryRenameTable(oldTable, newTable, _cts.Token).ConfigureAwait(false);
+
+                        if (!ok)
+                        {
+                            XqlLog.Warn($"renameTable failed: {oldTable} -> {newTable}");
+                            // 롤백
                             try
                             {
-                                // 버전 맵 이동(최신값 보존)
-                                if (_maxRowVersionByTable.TryRemove(op.Table, out var v))
-                                {
-                                    _maxRowVersionByTable.AddOrUpdate(op.NewTable!, v, (_, oldv) => Math.Max(oldv, v));
-                                }
-
-                                // SheetView/메타/워크시트 속성 정합화
-                                if (_sheet.TryGetSheetNameByTable(op.Table, out var sheetName) && !string.IsNullOrWhiteSpace(sheetName))
-                                {
-                                    // 뷰 매핑: 새 canonical 테이블명 → 기존 시트명
-                                    try { XqlSheetView.UnregisterTable(op.Table); } catch { /* ignore */ }
-                                    try { XqlSheetView.RegisterTableSheet(op.NewTable!, sheetName!); } catch { /* ignore */ }
-
-                                    // 메타 canonical 테이블명 갱신
-                                    if (_sheet.TryGetSheet(sheetName!, out var sm))
-                                    {
-                                        sm.TableName = op.NewTable!;
-                                    }
-
-                                    // ★ 워크시트 CustomProperties(WS_PROP_TABLE/WS_PROP_GUID) 갱신
-                                    try
-                                    {
-                                        await OnExcelThreadAsync(() =>
-                                        {
-                                            using var wsW =
-                                                SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheet(sheetName!));
-                                            if (wsW?.Value != null)
-                                            {
-                                                XqlSheet.SetWsProp(wsW.Value, WS_PROP_TABLE, op.NewTable!);
-                                                if (!XqlSheet.TryGetWsProp(wsW.Value, WS_PROP_GUID, out var _))
-                                                    XqlSheet.SetWsProp(wsW.Value, WS_PROP_GUID, Guid.NewGuid().ToString("N"));
-                                            }
-                                            return 0;
-                                        }).ConfigureAwait(false);
-                                    }
-                                    catch { /* best-effort */ }
-                                }
+                                if (_sheet.TryGetSheet(oldTable, out var metaOld))
+                                    metaOld.TableName = oldTable;
                                 else
-                                {
-                                    // 시트를 못 찾았으면 최소한 뷰/메타를 self-consistent 하게 보정
-                                    try { XqlSheetView.UnregisterTable(op.Table); } catch { }
-                                    try { XqlSheetView.RegisterTableSheet(op.NewTable!, op.NewTable!); } catch { }
-                                    var m = _sheet.GetOrCreateSheet(op.NewTable!);
-                                    m.TableName = op.NewTable!;
-                                }
+                                    _sheet.GetOrCreateSheet(oldTable).TableName = oldTable;
 
-                                // 메타/상태 즉시 영속
-                                PersistState();
-                                XqlSheet.SaveMetaToActiveWorkbookIfAny();
+                                XqlSheetView.UnregisterTable(newTable);
+                                if (!string.IsNullOrWhiteSpace(prevSheetName))
+                                    XqlSheetView.RegisterTableSheet(oldTable, prevSheetName!);
+                                else
+                                    XqlSheetView.RegisterTableSheet(oldTable, oldTable);
                             }
-                            catch { /* best-effort */ }
-
+                            catch { }
+                        }
+                        else
+                        {
+                            // 성공 시 별칭 및 버전 정리
+                            _tableAlias[oldTable] = newTable;
+                            _maxRowVersionByTable.TryRemove(oldTable, out _);
+                            PersistState();
                             totalDone++;
                         }
                     }
                     else if (op.Kind == PendingKind.DropTable)
                     {
-                        ok = await _backend.TryDropTable(op.Table).ConfigureAwait(false);
-                        if (!ok) XqlLog.Warn($"dropTable failed: {op.Table}");
+                        ok = await _backend.TryDropTable(op.Table, _cts.Token).ConfigureAwait(false);
+                        if (!ok)
+                        {
+                            XqlLog.Warn($"dropTable failed: {op.Table}");
+                        }
                         else
                         {
                             _maxRowVersionByTable.TryRemove(op.Table, out _);
-                            try { XqlSheetView.UnregisterTable(op.Table); } catch { }
-                            // 상태 즉시 영속
+                            XqlSheetView.UnregisterTable(op.Table);
                             PersistState();
                             totalDone++;
                         }
                     }
                 }
-                catch (OperationCanceledException) { /* 재큐 */ }
                 catch (Exception ex)
                 {
                     PushConflict(Conflict.System("tableop", ex.Message));
@@ -878,7 +877,6 @@ namespace XQLite.AddIn
 
                 if (!ok)
                 {
-                    // 실패시 재큐(+ 백오프는 타이머 주기 의존)
                     op.Retry++;
                     _pendingQueue.Enqueue(op);
                 }
@@ -1027,7 +1025,7 @@ namespace XQLite.AddIn
                 if (string.IsNullOrWhiteSpace(m.TableName))
                     m.TableName = serverTableName;
 
-                // 커스텀 프로퍼티(PROP_META)로 영속
+                // 커스텀 프로퍼티로 영속
                 XqlSheet.SaveMetaToActiveWorkbookIfAny();
 
                 return (ordered, serverTableName);
@@ -1062,7 +1060,6 @@ namespace XQLite.AddIn
 
             await OnExcelThreadAsync(() =>
             {
-                // 리네임 성공 시에도 기존 시트명에 쓴다
                 string targetSheet = sheetName;
                 if (_sheet.TryGetSheetNameByTable(table, out var mappedSheet) && !string.IsNullOrWhiteSpace(mappedSheet))
                     targetSheet = mappedSheet!;
@@ -1074,7 +1071,6 @@ namespace XQLite.AddIn
 
                 if (wsW?.Value == null) return 0;
 
-                // --- 퍼포먼스/안정 모드 전환 (best-effort) -------------------
                 using var batch = new ExcelBatchScope();
 
                 var (hdrRange, _) = XqlSheet.GetHeaderAndNames(wsW.Value);
@@ -1086,6 +1082,7 @@ namespace XQLite.AddIn
                 int firstColAbs = hdr.Value.Column;
                 int lastColAbs = firstColAbs + colCount - 1;
 
+                // 1) 데이터 영역 클리어(기존 그대로)
                 Excel.Range? clearRange = null;
                 try
                 {
@@ -1116,18 +1113,6 @@ namespace XQLite.AddIn
                             catch { }
                         }
 
-                        if (lastData < firstDataRow)
-                        {
-                            try
-                            {
-                                using var used = SmartCom<Excel.Range>.Wrap(wsW.Value.UsedRange);
-                                try { _ = used?.Value?.Address[true, true, Excel.XlReferenceStyle.xlA1, false]; } catch { }
-                                int usedLast = (used?.Value?.Row ?? 1) + (used?.Value?.Rows.Count ?? 1) - 1;
-                                if (usedLast >= firstDataRow) lastData = usedLast;
-                            }
-                            catch { }
-                        }
-
                         if (lastData >= firstDataRow)
                         {
                             using var r1 = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[firstDataRow, firstColAbs]);
@@ -1140,56 +1125,63 @@ namespace XQLite.AddIn
 
                 if (clearRange != null)
                 {
-                    try { clearRange.ClearContents(); }
-                    catch { try { clearRange.Value2 = null; } catch { } }
+                    try { clearRange.ClearContents(); } catch { try { clearRange.Value2 = null; } catch { } }
                 }
 
+                // 2) 인덱스 맵
                 var idx = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < header.Count; i++) idx[header[i]] = i;
 
-                int r = firstDataRow;
-                foreach (var p in rows)
+                // 3) rows를 2D 배열로 만들어 한 번에 씀 (행 >= 1일 때만)
+                var writeRows = rows.Where(p => !p.Deleted).ToList();
+                if (writeRows.Count > 0)
                 {
-                    if (p.Deleted) continue;
+                    var data = new object[writeRows.Count, colCount];
 
-                    object? id = p.RowKey;
-                    if (id == null && p.Cells.TryGetValue("id", out var id2)) id = id2;
-
-                    if (id != null && idx.TryGetValue("id", out int idCol0))
+                    for (int r = 0; r < writeRows.Count; r++)
                     {
-                        using var c = SmartCom<Excel.Range>.Acquire(
-                            () => (Excel.Range)wsW.Value.Cells[r, firstColAbs + idCol0]);
-                        try { if (c?.Value != null) c.Value!.Value2 = id; } catch { }
+                        var p = writeRows[r];
+
+                        // id 컬럼
+                        if (idx.TryGetValue("id", out int idCol0))
+                        {
+                            data[r, idCol0] = p.RowKey ?? (p.Cells.TryGetValue("id", out var idv) ? idv : null);
+                        }
+
+                        // 나머지 컬럼
+                        foreach (var kv in p.Cells)
+                        {
+                            if (kv.Key.Equals("id", StringComparison.OrdinalIgnoreCase)) continue;
+                            if (!idx.TryGetValue(kv.Key, out int ci)) continue;
+                            data[r, ci] = kv.Value;
+                        }
                     }
 
-                    foreach (var kv in p.Cells)
-                    {
-                        if (kv.Key.Equals("id", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (!idx.TryGetValue(kv.Key, out int ci)) continue;
+                    using var topLeft = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[firstDataRow, firstColAbs]);
+                    using var bottomRight = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[firstDataRow + writeRows.Count - 1, lastColAbs]);
+                    using var destRange = SmartCom<Excel.Range>.Wrap(wsW.Value.Range[topLeft.Value, bottomRight.Value]);
 
-                        using var c = SmartCom<Excel.Range>.Acquire(
-                            () => (Excel.Range)wsW.Value.Cells[r, firstColAbs + ci]);
-                        try { if (c?.Value != null) c.Value!.Value2 = kv.Value is null ? null : kv.Value; } catch { }
-                    }
-                    r++;
+                    // 한 방에 써준다
+                    destRange.Value!.Value2 = data;
+
+                    // UsedRange 강제 갱신(일부 Excel에서 표시 갱신 보장)
+                    try { _ = wsW.Value.UsedRange.Address[true, true, Excel.XlReferenceStyle.xlA1, false]; } catch { }
                 }
 
-                if (hdr.Value != null)
-                {
-                    var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);
-                    if (string.IsNullOrWhiteSpace(sm.TableName))
-                        sm.TableName = table;      // canonical
+                // 4) UI/메타 정리
+                var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);
+                if (string.IsNullOrWhiteSpace(sm.TableName))
+                    sm.TableName = table;
 
-                    XqlSheetView.ApplyHeaderUi(wsW.Value, hdr.Value, sm, withValidation: true);
-                    XqlSheet.SetHeaderMarker(wsW.Value, hdr.Value);
+                XqlSheetView.ApplyHeaderUi(wsW.Value, hdr.Value, sm, withValidation: true);
+                XqlSheet.SetHeaderMarker(wsW.Value, hdr.Value);
 
-                    XqlSheet.SetWsProp(wsW.Value, WS_PROP_TABLE, table);
-                    if (!XqlSheet.TryGetWsProp(wsW.Value, WS_PROP_GUID, out var _))
-                        XqlSheet.SetWsProp(wsW.Value, WS_PROP_GUID, Guid.NewGuid().ToString("N"));
+                XqlSheet.SetWsProp(wsW.Value, XqlSheet.WS_PROP_TABLE, table);
+                if (!XqlSheet.TryGetWsProp(wsW.Value, XqlSheet.WS_PROP_GUID, out var _))
+                    XqlSheet.SetWsProp(wsW.Value, XqlSheet.WS_PROP_GUID, Guid.NewGuid().ToString("N"));
 
-                    // 뷰 매핑 최신화(새 canonical → 현재 시트명)
-                    try { XqlSheetView.RegisterTableSheet(table, wsW.Value.Name); } catch { }
-                }
+                try { XqlSheetView.RegisterTableSheet(table, wsW.Value.Name); } catch { }
+
                 return 0;
             }).ConfigureAwait(false);
         }
@@ -1261,7 +1253,7 @@ namespace XQLite.AddIn
 
         internal static void UpdateVersions(
             ref long globalMax,
-            System.Collections.Concurrent.ConcurrentDictionary<string, long> perTable,
+            ConcurrentDictionary<string, long> perTable,
             long? incomingGlobal,
             IReadOnlyDictionary<string, long>? incomingByTable)
         {
@@ -1332,5 +1324,7 @@ namespace XQLite.AddIn
             }
             while (Interlocked.CompareExchange(ref target, computed, initial) != initial);
         }
+
+        // (프로젝트 인자 기반 백엔드 호출 제거됨 — 헤더 기반 단일 API 사용)
     }
 }

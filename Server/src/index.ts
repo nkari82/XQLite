@@ -59,7 +59,13 @@ function capInt32(n: number): number { if (!Number.isFinite(n)) return 0; return
 function dataPath(project: string) { ensureDir(DATA_DIR); return path.join(DATA_DIR, `${project}.sqlite`); }
 function adminPath(project: string) { ensureDir(DATA_DIR); return path.join(DATA_DIR, `${project}.admin.sqlite`); }
 function projectFromCtx(ctx: any): string | undefined {
-  try { return ctx?.request?.headers?.get?.('x-project') ?? undefined; } catch { return undefined; }
+  try {
+    // yoga의 WHATWG Headers 또는 일반 객체 모두 대응
+    const h = ctx?.request?.headers;
+    if (typeof h?.get === 'function') return h.get('x-project') ?? undefined;
+    const raw = (h?.['x-project'] ?? h?.['X-Project'] ?? h?.['X-project']);
+    return (typeof raw === 'string' ? raw : undefined);
+  } catch { return undefined; }
 }
 function bundleFrom(ctx: any, projectArg?: string | null): DBBundle {
   const p = normalizeProject(projectArg ?? projectFromCtx(ctx) ?? null);
@@ -127,9 +133,7 @@ function migrateUnderscoreTablesToAdmin(db: Database.Database) {
   const idxs = db.prepare(`SELECT name, tbl_name, sql FROM main.sqlite_master WHERE type='index' AND sql IS NOT NULL`).all() as Array<{ name: string; tbl_name: string; sql: string }>;
   const trgs = db.prepare(`SELECT name, tbl_name, sql FROM main.sqlite_master WHERE type='trigger' AND sql IS NOT NULL`).all() as Array<{ name: string; tbl_name: string; sql: string }>;
 
-  const targets = tables
-    .filter(t => t.name.startsWith('_') && !FORBIDDEN_IN_MAIN.has(t.name));
-
+  const targets = tables.filter(t => t.name.startsWith('_') && !FORBIDDEN_IN_MAIN.has(t.name));
   if (targets.length === 0) return;
 
   const tx = db.transaction(() => {
@@ -409,7 +413,6 @@ function bumpAndBroadcast(bundle: DBBundle) {
 const RESERVED_MAIN = new Set(['id']); // id는 서버가 관리
 
 function ensureColumns(bundle: DBBundle, table: string, columns: string[]) {
-  // 컬럼 자동 추가가 필요하다면 if(false) 토글을 켜세요.
   if (false) {
     if (!columns.length) return;
     const info = bundle.stmts.tableInfo(table);
@@ -502,6 +505,14 @@ const typeDefs = /* GraphQL */ `
     deleted: Int!
   }
 
+  # ── NEW: normalized snapshot for client (id + row_version + deleted + cells)
+  type RowSnapshotV2 {
+    id: String!
+    row_version: Int!
+    deleted: Int!
+    cells: JSON!
+  }
+
   input CellEditInput {
     table: String!
     row_key: String!
@@ -532,6 +543,8 @@ const typeDefs = /* GraphQL */ `
     ping: Float!
     rows(since_version: Int, table: String, project: String): RowsResult!
     rowsSnapshot(table: String!, include_deleted: Boolean, project: String): [JSON!]!
+    # ── NEW
+    rowsSnapshotV2(table: String!, include_deleted: Boolean, project: String): [RowSnapshotV2!]!
     rowState(table: String!, keys: [String!], project: String): [RowState!]!
     meta(project: String): JSON
     audit_log(since_version: Int, project: String): [Audit!]!
@@ -555,8 +568,8 @@ const typeDefs = /* GraphQL */ `
     releaseLocksBy(by: String!, project: String): Ok!
     rebuildRowState(table: String, project: String): Ok!
 
-    dropTable(name: String!): Ok!
-    renameTable(old: String!, fresh: String!): Ok!
+    dropTable(name: String!, project: String): Ok!
+    renameTable(old: String!, fresh: String!, project: String): Ok!
   }
 
   type Subscription {
@@ -632,6 +645,39 @@ const resolvers = {
         ORDER BY m.${escapeIdent(pk)}
       `;
       return bundle.db.prepare(sql).all({ t: args.table }) as any[];
+    },
+
+    // ── NEW: normalized snapshot result for client (cells map)
+    rowsSnapshotV2: (_: unknown, args: { table: string; include_deleted?: boolean; project?: string }, ctx: any) => {
+      const bundle = bundleFrom(ctx, args.project);
+      const info = bundle.stmts.tableInfo(args.table);
+      if (info.length === 0) return [];
+      const pk = info.find(c => (c.pk | 0) > 0)?.name ?? 'id';
+      const cols = info.map(c => c.name);
+      const colList = cols.map(escapeIdent).join(', ');
+      const whereDel = args.include_deleted ? '' : `WHERE COALESCE(rs.deleted,0)=0`;
+      const sql = `
+        SELECT ${colList},
+               COALESCE(rs.row_version, 0) AS row_version,
+               COALESCE(rs.deleted, 0)      AS deleted
+        FROM ${escapeIdent(args.table)} m
+        LEFT JOIN admin._row_state rs
+          ON rs.table_name=@t AND rs.row_key = m.${escapeIdent(pk)}
+        ${whereDel}
+        ORDER BY m.${escapeIdent(pk)}
+      `;
+      const rows = bundle.db.prepare(sql).all({ t: args.table }) as Array<Record<string, any>>;
+      return rows.map(r => {
+        const id = String(r[pk]);
+        const row_version = (r.row_version ?? 0) | 0;
+        const deleted = (r.deleted ?? 0) | 0;
+        const cells: Record<string, unknown> = {};
+        for (const c of cols) {
+          if (c === pk) continue;
+          cells[c] = r[c] ?? null;
+        }
+        return { id, row_version, deleted, cells };
+      });
     },
 
     rowState: (_: unknown, args: { table: string; keys?: string[]; project?: string }, ctx: any) => {
@@ -891,17 +937,19 @@ const resolvers = {
       return { ok: true };
     },
 
-    // === drop/rename table (Ok 반환으로 일원화) ===
-    dropTable: (_: unknown, args: { name: string }, ctx: any) => {
+    // === drop/rename table (project 인자 추가) ===
+    dropTable: (_: unknown, args: { name: string; project?: string }, ctx: any) => {
       if (READONLY) return { ok: true };
-      const bundle = bundleFrom(ctx);
+      const bundle = bundleFrom(ctx, args.project);
       if (!tableExists(bundle, args.name)) return { ok: true };
       try {
         bundle.db.exec('BEGIN IMMEDIATE;');
         bundle.db.exec(`DROP TABLE ${escapeIdent(args.name)}`);
-        bundle.db.prepare(`DELETE FROM admin._row_state WHERE table_name=@t`).run({ t: args.name });
+        // 행정 테이블 정리(고아 데이터 방지)
+        bundle.db.prepare(`DELETE FROM admin._row_state   WHERE table_name=@t`).run({ t: args.name });
+        bundle.db.prepare(`DELETE FROM admin._events     WHERE table_name=@t`).run({ t: args.name });
+        bundle.db.prepare(`DELETE FROM admin._audit_log  WHERE table_name=@t`).run({ t: args.name });
         bundle.db.exec('COMMIT;');
-        // ⚡ 버전 bump + 브로드캐스트
         bumpAndBroadcast(bundle);
         return { ok: true };
       } catch (e: any) {
@@ -911,9 +959,9 @@ const resolvers = {
       }
     },
 
-    renameTable: (_: unknown, args: { old: string; fresh: string }, ctx: any) => {
+    renameTable: (_: unknown, args: { old: string; fresh: string; project?: string }, ctx: any) => {
       if (READONLY) return { ok: true };
-      const bundle = bundleFrom(ctx);
+      const bundle = bundleFrom(ctx, args.project);
       const src = (args.old ?? '').trim();
       const dst = (args.fresh ?? '').trim();
 
@@ -935,9 +983,11 @@ const resolvers = {
         }
         bundle.db.exec(`ALTER TABLE ${escapeIdent(src)} RENAME TO ${escapeIdent(dst)}`);
         bundle.db.prepare(`UPDATE admin._row_state SET table_name=@dst WHERE table_name=@src`).run({ src, dst });
+        // 이벤트/감사로그는 과거 히스토리이므로 table_name은 유지(원한다면 아래 주석 해제로 리라이트 가능)
+        // bundle.db.prepare(`UPDATE admin._events SET table_name=@dst WHERE table_name=@src`).run({ src, dst });
+        // bundle.db.prepare(`UPDATE admin._audit_log SET table_name=@dst WHERE table_name=@src`).run({ src, dst });
         bundle.db.exec('COMMIT;');
 
-        // ⚡ 버전 bump + 브로드캐스트 (패치가 없어도 구독자는 PullSince 트리거)
         bumpAndBroadcast(bundle);
         return { ok: true };
       } catch (e: any) {
