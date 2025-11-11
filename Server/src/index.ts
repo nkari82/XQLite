@@ -506,7 +506,7 @@ const typeDefs = /* GraphQL */ `
   }
 
   # ── NEW: normalized snapshot for client (id + row_version + deleted + cells)
-  type RowSnapshotV2 {
+  type RowSnapshot {
     id: String!
     row_version: Int!
     deleted: Int!
@@ -542,9 +542,7 @@ const typeDefs = /* GraphQL */ `
   type Query {
     ping: Float!
     rows(since_version: Int, table: String, project: String): RowsResult!
-    rowsSnapshot(table: String!, include_deleted: Boolean, project: String): [JSON!]!
-    # ── NEW
-    rowsSnapshotV2(table: String!, include_deleted: Boolean, project: String): [RowSnapshotV2!]!
+    rowsSnapshot(table: String!, include_deleted: Boolean, project: String): [RowSnapshot!]!
     rowState(table: String!, keys: [String!], project: String): [RowState!]!
     meta(project: String): JSON
     audit_log(since_version: Int, project: String): [Audit!]!
@@ -633,29 +631,11 @@ const resolvers = {
     rowsSnapshot: (_: unknown, args: { table: string; include_deleted?: boolean; project?: string }, ctx: any) => {
       const bundle = bundleFrom(ctx, args.project);
       const info = bundle.stmts.tableInfo(args.table);
-      if (info.length == 0) return [];
-      const pk = info.find(c => (c.pk | 0) > 0)?.name ?? 'id';
-      const whereDel = args.include_deleted ? '' : `AND rs.deleted=0`;
-      const sql = `
-        SELECT m.*, rs.row_version, rs.ts AS updated_at, rs.deleted
-        FROM ${escapeIdent(args.table)} m
-        LEFT JOIN admin._row_state rs
-          ON rs.table_name=@t AND rs.row_key = m.${escapeIdent(pk)}
-        WHERE 1=1 ${whereDel}
-        ORDER BY m.${escapeIdent(pk)}
-      `;
-      return bundle.db.prepare(sql).all({ t: args.table }) as any[];
-    },
-
-    // ── NEW: normalized snapshot result for client (cells map)
-    rowsSnapshotV2: (_: unknown, args: { table: string; include_deleted?: boolean; project?: string }, ctx: any) => {
-      const bundle = bundleFrom(ctx, args.project);
-      const info = bundle.stmts.tableInfo(args.table);
       if (info.length === 0) return [];
       const pk = info.find(c => (c.pk | 0) > 0)?.name ?? 'id';
       const cols = info.map(c => c.name);
       const colList = cols.map(escapeIdent).join(', ');
-      const whereDel = args.include_deleted ? '' : `WHERE COALESCE(rs.deleted,0)=0`;
+      const whereDel = args.include_deleted ? '' : `AND COALESCE(rs.deleted,0)=0`;
       const sql = `
         SELECT ${colList},
                COALESCE(rs.row_version, 0) AS row_version,
@@ -798,6 +778,7 @@ const resolvers = {
         name: c.name,
         type: sqlType(c.type),
         check: (c.check ?? '').trim(),
+        notNull: !!c.notNull,            // ← 추가
       }));
       const exists = bundle.stmts.tableInfo(args.table).map(x => x.name);
       const existSet = new Set(exists);
@@ -807,6 +788,7 @@ const resolvers = {
           if (!c.name || RESERVED_MAIN.has(c.name) || existSet.has(c.name)) continue;
           let ddl = `ALTER TABLE ${escapeIdent(args.table)} ADD COLUMN ${escapeIdent(c.name)} ${c.type}`;
           if (c.check) ddl += ` CHECK(${c.check})`;
+          if (c.notNull) ddl += ` NOT NULL DEFAULT ${defaultLiteralFor(c.type)}`;
           bundle.db.exec(ddl);
           existSet.add(c.name);
         }
@@ -1314,6 +1296,12 @@ const resolvers = {
 // ────────────────────────────────────────────────────────────
 // helpers for drop/rename
 // ────────────────────────────────────────────────────────────
+function defaultLiteralFor(type: string): string {
+  const t = type.toUpperCase();
+  if (t === 'INTEGER' || t === 'REAL' || t === 'NUMERIC') return '0';
+  return "''"; // TEXT/JSON/DATE 등은 빈 문자열
+}
+
 function tableExists(bundle: DBBundle, name: string): boolean {
   try {
     const row = bundle.db.prepare(
@@ -1448,13 +1436,24 @@ function rebuildTableWithAlters(
     cid: number; name: string; type: string | null; notnull: number; dflt_value: any; pk: number; hidden: number;
   }>;
   const baseInfo = (xinfo.length ? xinfo : curInfo).slice();
+  const wantsMap = wants ?? new Map();
+  const perColCheck = new Map<string, string | null>();
+
+  for (const c of baseInfo) {
+    const w = wantsMap.get(c.name);
+    if (!w) continue;
+    if (w.toType != null) c.type = sqlType(String(w.toType));
+    if (w.toNotNull != null) c.notnull = w.toNotNull ? 1 : 0;
+    if (w.toCheck != null) perColCheck.set(c.name, String(w.toCheck).trim() || null);
+  }
 
   function buildColDef(c: (typeof baseInfo)[number]) {
     const typ = (c.type ?? '').trim();
     const nn = ((c.notnull | 0) === 1) ? ' NOT NULL' : '';
     const pkd = (c.pk | 0) ? ' PRIMARY KEY' : '';
     const dft = (c.dflt_value != null) ? ` DEFAULT ${c.dflt_value}` : '';
-    return `${escapeIdent(c.name)}${typ ? ' ' + typ : ''}${nn}${pkd}${dft}`;
+    const chk = perColCheck.get(c.name) ? ` CHECK(${perColCheck.get(c.name)})` : '';
+    return `${escapeIdent(c.name)}${typ ? ' ' + typ : ''}${nn}${pkd}${dft}${chk}`;
   }
 
   const newColsDef = baseInfo.map(buildColDef).join(', ');

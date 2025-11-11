@@ -154,6 +154,9 @@ namespace XQLite.AddIn
                     NormalizeHeaderAndMark(ws, hdrW.Value!, sm, ws.Name, (spec as HeaderSpec?)?.Columns);
             }
 
+            var tableName = string.IsNullOrWhiteSpace(sm.TableName) ? ws.Name : sm.TableName;
+            RegisterTableSheet(tableName, ws.Name);
+
             InvalidateHeaderCache(ws.Name);
             return true;
         }
@@ -474,7 +477,9 @@ namespace XQLite.AddIn
                     {
                         // ⬇️ 검증 제거 + 잠금만 유지
                         try { target.Validation.Delete(); } catch { }
-                        try { LockIdColumn(ws, target); } catch { }
+                        try { target.Locked = true; } catch { }
+                        // 헤더셀도 잠금 유지
+                        try { if (h.Value != null) h.Value.Locked = true; } catch { }
                     }
                     else
                     {
@@ -904,6 +909,7 @@ namespace XQLite.AddIn
         /// <summary>
         /// 헤더 영역에서 keyName 열을 첫번째로 보정하고, 새 헤더 Range와 컬럼명 목록을 반환.
         /// </summary>
+        // 기존 함수 교체
         private static (Excel.Range newHeader, List<string> names) EnsureIdFirstAndRebuildHeader(
             Excel.Worksheet ws, Excel.Range header, string keyName)
         {
@@ -914,28 +920,37 @@ namespace XQLite.AddIn
 
             var names = BuildHeaderNames(headerW.Value);
 
-            int idIdx1 = -1;
-            for (int i = 0; i < names.Count; i++)
-                if (string.Equals(names[i], keyName, StringComparison.OrdinalIgnoreCase)) { idIdx1 = i + 1; break; }
+            // 1) keyName 위치 찾기
+            int idIdx = names.FindIndex(n => string.Equals(n, keyName, StringComparison.OrdinalIgnoreCase));
 
-            if (idIdx1 < 0)
+            // 2) 없으면 1열 텍스트만 설정
+            if (idIdx < 0)
             {
                 using var idCell = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0]);
                 try { if (idCell.Value != null) idCell.Value.Value2 = keyName; } catch { }
             }
-            else if (idIdx1 != 1)
+            // 3) 있으면 헤더 텍스트만 이동(열 본문은 건드리지 않음)
+            else if (idIdx != 0)
             {
-                int idAbsCol = col0 + (idIdx1 - 1);
-                using var srcCol = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Columns[idAbsCol]);
-                using var dest = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0]);
+                // names[ idIdx ] 를 맨 앞에 오도록 회전
+                var moved = names[idIdx];
+                for (int i = idIdx; i >= 1; --i) names[i] = names[i - 1];
+                names[0] = moved;
+
+                // 헤더 1행에 names 다시 기입
+                var arr = new object[1, names.Count];
+                for (int i = 0; i < names.Count; i++) arr[0, i] = names[i] ?? "";
                 try
                 {
-                    srcCol.Value?.Copy(dest.Value);
-                    srcCol.Value?.Clear();
+                    using var s = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0]);
+                    using var e = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0 + Math.Max(0, cols0 - 1)]);
+                    using var newHdr = SmartCom<Excel.Range>.Wrap(ws.Range[s.Value, e.Value]);
+                    newHdr.Value!.Value2 = arr;
                 }
-                catch { }
+                catch { /* ignore */ }
             }
 
+            // 갱신된 헤더 Range 재획득
             using var start = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0]);
             using var end = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0 + Math.Max(0, cols0 - 1)]);
             using var newHeaderW = SmartCom<Excel.Range>.Wrap(ws.Range[start.Value, end.Value]);
@@ -1013,7 +1028,9 @@ namespace XQLite.AddIn
             }
         }
 
-        private static Excel.Range UpdateHeaderToColumns(Excel.Worksheet ws, Excel.Range oldHeader, XqlSheet.Meta smeta, string tableName, IList<string> columns)
+        // 기존 함수 교체
+        private static Excel.Range UpdateHeaderToColumns(
+            Excel.Worksheet ws, Excel.Range oldHeader, XqlSheet.Meta smeta, string tableName, IList<string> columns)
         {
             string keyName = string.IsNullOrWhiteSpace(smeta.KeyColumn) ? "id" : smeta.KeyColumn!;
             var cols = new List<string>(columns.Count + 1);
@@ -1021,19 +1038,51 @@ namespace XQLite.AddIn
                 cols.Add(keyName);
             cols.AddRange(columns.Where(c => !c.Equals(keyName, StringComparison.OrdinalIgnoreCase)));
 
-            using var start = SmartCom<Range>.Wrap((Excel.Range)ws.Cells[oldHeader.Row, oldHeader.Column]);
-            using var end = SmartCom<Range>.Wrap((Excel.Range)ws.Cells[oldHeader.Row, oldHeader.Column + cols.Count - 1]);
-            using var newHeader = SmartCom<Range>.Wrap(ws.Range[start.Value, end.Value]);
+            int row0 = oldHeader.Row, col0 = oldHeader.Column;
+            int oldCount = oldHeader.Columns.Count;
+            int newCount = Math.Max(1, cols.Count);
 
-            var arr = new object[1, cols.Count];
-            for (int i = 0; i < cols.Count; i++) arr[0, i] = cols[i] ?? "";
+            // 1) 새 헤더 폭만큼 작성
+            using var s = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0]);
+            using var e = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0 + newCount - 1]);
+            using var newHeader = SmartCom<Excel.Range>.Wrap(ws.Range[s.Value, e.Value]);
+            var arr = new object[1, newCount];
+            for (int i = 0; i < newCount; i++) arr[0, i] = cols[i] ?? "";
             newHeader.Value!.Value2 = arr;
+
+            // 2) 남는 꼬리(예: 이전 헤더가 더 길었음) 정리
+            if (oldCount > newCount)
+            {
+                for (int j = newCount; j < oldCount; j++)
+                {
+                    using var cell = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0 + j]);
+                    try
+                    {
+                        if (cell.Value != null)
+                        {
+                            cell.Value.Value2 = "";
+                            try { cell.Value.ClearComments(); } catch { try { cell.Value.Comment?.Delete(); } catch { } }
+                        }
+                    }
+                    catch { }
+                    // 해당 열의 데이터 검증 제거
+                    try
+                    {
+                        using var first = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0 + 1, col0 + j]);
+                        using var last = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[ws.Rows.Count, col0 + j]);
+                        using var below = SmartCom<Excel.Range>.Wrap(ws.Range[first.Value, last.Value]);
+                        try { below.Value?.Validation.Delete(); } catch { }
+                    }
+                    catch { }
+                }
+            }
 
             smeta.KeyColumn = keyName;
             XqlAddIn.Sheet!.EnsureColumns(ws.Name, cols);
             XqlSheet.SetHeaderMarker(ws, newHeader.Value!);
             ApplyHeaderUi(ws, newHeader.Value!, smeta, withValidation: true);
-            InvalidateHeaderCache(ws.Name);
+
+            // 캐시 등록(헤더 변경과 동시에 맵 고정)
             RegisterTableSheet(tableName, ws.Name);
 
             return newHeader.Detach()!;
@@ -1251,6 +1300,7 @@ namespace XQLite.AddIn
                             }
                             catch { return false; }
                         }
+                        try { _ = r.Address[true, true, Excel.XlReferenceStyle.xlA1, false]; } catch { }
                         return true;
                     }
                     catch { return false; }
@@ -1569,12 +1619,6 @@ namespace XQLite.AddIn
                 if (withValidation)
                     ApplyDataValidationForHeader(ws, header, sm);
             }
-        }
-
-        /// <summary>id 컬럼 잠금</summary>
-        private static void LockIdColumn(Excel.Worksheet ws, Excel.Range colData)
-        {
-            try { colData.Locked = true; } catch { }
         }
 
         /// <summary>

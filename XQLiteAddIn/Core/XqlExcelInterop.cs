@@ -17,6 +17,18 @@ namespace XQLite.AddIn
         private readonly XqlBackup _backup;
 
         private bool _started;
+        private bool _eventsHooked;
+
+        // ===== 강한 참조용 이벤트 델리게이트 필드들 (COM 연결점 보존)
+        private Excel.AppEvents_SheetChangeEventHandler? _ehSheetChange;
+        private Excel.AppEvents_SheetTableUpdateEventHandler? _ehSheetTableUpdate;
+        private Excel.AppEvents_SheetSelectionChangeEventHandler? _ehSheetSelectionChange;
+
+        private Excel.AppEvents_WorkbookOpenEventHandler? _ehWorkbookOpen;
+        private Excel.AppEvents_WorkbookBeforeCloseEventHandler? _ehWorkbookBeforeClose;
+        private Excel.AppEvents_WorkbookBeforeSaveEventHandler? _ehWorkbookBeforeSave;
+        private Excel.AppEvents_SheetBeforeDeleteEventHandler? _ehSheetBeforeDelete;
+        private Excel.AppEvents_WorkbookNewSheetEventHandler? _ehWorkbookNewSheet;
 
         public static event System.Action? SchemaChanged;
         public static event System.Action? RequestReevalCommit;
@@ -52,56 +64,99 @@ namespace XQLite.AddIn
         {
             if (!_started) return;
             _started = false;
-
             try { UnhookExcelEvents(); } catch { }
         }
 
         public void Dispose() => Stop();
 
+        // ===== 이벤트 구독/해제 (강참조 유지 + 이중구독 방지)
         private void HookExcelEvents()
         {
+            if (_eventsHooked) return;
+            var app = XqlAddIn.App;
+            if (app == null) return;
+
             try
             {
-                XqlAddIn.App!.SheetChange += App_SheetChange;
-                XqlAddIn.App!.SheetTableUpdate += App_SheetTableUpdate;
-                XqlAddIn.App!.SheetSelectionChange += App_SheetSelectionChange;
+                _ehSheetChange = new Excel.AppEvents_SheetChangeEventHandler(App_SheetChange);
+                _ehSheetTableUpdate = new Excel.AppEvents_SheetTableUpdateEventHandler(App_SheetTableUpdate);
+                _ehSheetSelectionChange = new Excel.AppEvents_SheetSelectionChangeEventHandler(App_SheetSelectionChange);
 
-                XqlAddIn.App!.WorkbookOpen += App_WorkbookOpen;
-                XqlAddIn.App!.WorkbookBeforeClose += App_WorkbookBeforeClose;
-                XqlAddIn.App!.WorkbookBeforeSave += App_WorkbookBeforeSave;
+                _ehWorkbookOpen = new Excel.AppEvents_WorkbookOpenEventHandler(App_WorkbookOpen);
+                _ehWorkbookBeforeClose = new Excel.AppEvents_WorkbookBeforeCloseEventHandler(App_WorkbookBeforeClose);
+                _ehWorkbookBeforeSave = new Excel.AppEvents_WorkbookBeforeSaveEventHandler(App_WorkbookBeforeSave);
 
-                XqlAddIn.App!.SheetBeforeDelete += App_SheetBeforeDelete;
-                // XqlAddIn.App!.SheetActivate += App_SheetActivate; // 보조 안전망 미사용
-                XqlAddIn.App!.WorkbookNewSheet += App_WorkbookNewSheet;
+                _ehSheetBeforeDelete = new Excel.AppEvents_SheetBeforeDeleteEventHandler(App_SheetBeforeDelete);
+                _ehWorkbookNewSheet = new Excel.AppEvents_WorkbookNewSheetEventHandler(App_WorkbookNewSheet);
+
+                app.SheetChange += _ehSheetChange;
+                app.SheetTableUpdate += _ehSheetTableUpdate;
+                app.SheetSelectionChange += _ehSheetSelectionChange;
+
+                app.WorkbookOpen += _ehWorkbookOpen;
+                app.WorkbookBeforeClose += _ehWorkbookBeforeClose;
+                app.WorkbookBeforeSave += _ehWorkbookBeforeSave;
+
+                app.SheetBeforeDelete += _ehSheetBeforeDelete;
+                app.WorkbookNewSheet += _ehWorkbookNewSheet;
+
+                _eventsHooked = true;
             }
-            catch { }
+            catch
+            {
+                // 실패 시 깨끗이 정리 후 재시도는 상위에서 판단
+                try { UnhookExcelEvents(); } catch { }
+            }
         }
 
         private void UnhookExcelEvents()
         {
+            if (!_eventsHooked) { ClearDelegateRefs(); return; }
+            var app = XqlAddIn.App;
+            if (app == null) { ClearDelegateRefs(); _eventsHooked = false; return; }
+
             try
             {
-                XqlAddIn.App!.SheetChange -= App_SheetChange;
-                XqlAddIn.App!.SheetTableUpdate -= App_SheetTableUpdate;
-                XqlAddIn.App!.SheetSelectionChange -= App_SheetSelectionChange;
+                if (_ehSheetChange != null) app.SheetChange -= _ehSheetChange;
+                if (_ehSheetTableUpdate != null) app.SheetTableUpdate -= _ehSheetTableUpdate;
+                if (_ehSheetSelectionChange != null) app.SheetSelectionChange -= _ehSheetSelectionChange;
 
-                XqlAddIn.App!.WorkbookOpen -= App_WorkbookOpen;
-                XqlAddIn.App!.WorkbookBeforeClose -= App_WorkbookBeforeClose;
-                XqlAddIn.App!.WorkbookBeforeSave -= App_WorkbookBeforeSave;
+                if (_ehWorkbookOpen != null) app.WorkbookOpen -= _ehWorkbookOpen;
+                if (_ehWorkbookBeforeClose != null) app.WorkbookBeforeClose -= _ehWorkbookBeforeClose;
+                if (_ehWorkbookBeforeSave != null) app.WorkbookBeforeSave -= _ehWorkbookBeforeSave;
 
-                XqlAddIn.App!.SheetBeforeDelete -= App_SheetBeforeDelete;
-                // XqlAddIn.App!.SheetActivate -= App_SheetActivate;
-                XqlAddIn.App!.WorkbookNewSheet -= App_WorkbookNewSheet;
+                if (_ehSheetBeforeDelete != null) app.SheetBeforeDelete -= _ehSheetBeforeDelete;
+                if (_ehWorkbookNewSheet != null) app.WorkbookNewSheet -= _ehWorkbookNewSheet;
             }
-            catch { }
+            catch { /* ignore */ }
+            finally
+            {
+                ClearDelegateRefs();
+                _eventsHooked = false;
+            }
+
+            void ClearDelegateRefs()
+            {
+                _ehSheetChange = null;
+                _ehSheetTableUpdate = null;
+                _ehSheetSelectionChange = null;
+
+                _ehWorkbookOpen = null;
+                _ehWorkbookBeforeClose = null;
+                _ehWorkbookBeforeSave = null;
+
+                _ehSheetBeforeDelete = null;
+                _ehWorkbookNewSheet = null;
+            }
         }
 
-        // === Commit (신규 upsert → rename 시도 → 펜딩 flush → pull → 스키마 보정) ===
-        public async void Cmd_CommitSync()
+        // ===== Commit: Task 래핑 (async void 지양)
+        public void Cmd_CommitSync() => _ = Cmd_CommitSyncAsync();
+
+        public async Task Cmd_CommitSyncAsync()
         {
             try
             {
-                // (A0) 커밋 직전: 메타 초기화/리네임 후보 수집 (실제 rename은 나중에)
                 var renamePairs = new List<(string oldTable, string newTable, string sheetName)>();
 
                 await OnExcelThreadAsync(() =>
@@ -115,34 +170,28 @@ namespace XQLite.AddIn
                         try
                         {
                             var sheetNameNow = ws.Name ?? "";
-                            if (sheetNameNow.StartsWith(".", StringComparison.Ordinal)) continue; // 내부 시트 제외
+                            if (sheetNameNow.StartsWith(".", StringComparison.Ordinal)) continue;
 
                             var sm = _sheet.GetOrCreateSheet(sheetNameNow);
 
-                            // 최초 커밋: 메타가 비어 있으면 헤더/WS Prop/기존 메타로 테이블명 해석 시도
                             if (string.IsNullOrWhiteSpace(sm.TableName))
                             {
                                 if (XqlSheet.TryResolveTableName(ws, out var canonical) && !string.IsNullOrWhiteSpace(canonical))
                                     sm.TableName = canonical!;
                                 else
-                                    sm.TableName = sheetNameNow; // 최후의 폴백
+                                    sm.TableName = sheetNameNow;
                             }
 
-                            // rename 후보만 수집 (실제 rename은 데이터 커밋 이후)
                             if (!string.Equals(sm.TableName, sheetNameNow, StringComparison.Ordinal))
-                            {
                                 renamePairs.Add((sm.TableName, sheetNameNow, sheetNameNow));
-                            }
                         }
                         catch { /* continue */ }
                     }
                     return 0;
                 }).ConfigureAwait(false);
 
-                // (B) 커밋 전 스키마 보장(활성 시트만)
                 await EnsureActiveSheetSchema().ConfigureAwait(false);
 
-                // (C) Excel 스레드 스냅샷(스칼라만, 신규행만 커밋)
                 var snapshot = await OnExcelThreadAsync(() =>
                 {
                     var ret = new
@@ -205,7 +254,6 @@ namespace XQLite.AddIn
                             obj[col] = v is DateTime dt ? dt : v;
                         }
 
-                        // 신규행만 커밋
                         if (string.IsNullOrWhiteSpace(idStr))
                         {
                             string clientRowKey = r.ToString();
@@ -229,7 +277,6 @@ namespace XQLite.AddIn
                     };
                 }).ConfigureAwait(false);
 
-                // (D) 신규행 Upsert
                 if (!string.IsNullOrEmpty(snapshot.SheetName) && snapshot.Rows.Count > 0)
                 {
                     if (XqlAddIn.Backend is IXqlBackend beUpsert)
@@ -238,7 +285,6 @@ namespace XQLite.AddIn
                         if (resp?.Errors is { Count: > 0 })
                             XqlLog.Warn("Commit errors (upsertRows): " + string.Join("; ", resp.Errors));
 
-                        // Assigned → Excel에 반영
                         if (resp?.Assigned is { Count: > 0 } && snapshot.TempRowToExcelRow.Count > 0)
                         {
                             await OnExcelThreadAsync(() =>
@@ -267,7 +313,6 @@ namespace XQLite.AddIn
                     }
                 }
 
-                // (E) 이제서야 Rename 시도. (헤더 기반 서버, project 인자 불필요)
                 if (renamePairs.Count > 0 && XqlAddIn.Backend is IXqlBackend beRename)
                 {
                     string project = XqlConfig.Project ?? "default";
@@ -279,12 +324,10 @@ namespace XQLite.AddIn
                             bool ok = await beRename.TryRenameTable(oldTable, newTable).ConfigureAwait(false);
                             if (ok)
                             {
-                                // 리네임 성공 → 메타 단일화 처리
                                 _sheet.OnServerRenameSuccess(sheetName, oldTable, newTable);
                             }
                             else
                             {
-                                // 실패 시 펜딩(프로젝트 포함)으로 남겨 재시도
                                 EnqueuePendingRenameProjectAware(project, oldTable, newTable);
                             }
                         }
@@ -295,15 +338,12 @@ namespace XQLite.AddIn
                     }
                 }
 
-                // (F) 펜딩 최종 플러시(특히 rename/drop 포함)
                 await _sync.FlushAllPendingsNowAsync(processTableOpsFirst: true).ConfigureAwait(false);
 
 #pragma warning disable CS4014
-                // (G) 최신 반영을 위해 증분 Pull
                 _sync.PullSince(null);
 #pragma warning restore CS4014
 
-                // (H) 리네임 직후 스키마 보정
                 await EnsureActiveSheetSchema().ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -364,7 +404,6 @@ namespace XQLite.AddIn
                 var sheetName = ws.Name ?? "";
                 if (sheetName.StartsWith(".", StringComparison.Ordinal)) return;
 
-                // 삭제 테이블명은 헤더/메타를 통해 확정
                 string table;
                 if (XqlSheet.TryResolveTableName(ws, out var tbl) && !string.IsNullOrWhiteSpace(tbl))
                     table = tbl!;
@@ -374,7 +413,6 @@ namespace XQLite.AddIn
                     table = string.IsNullOrWhiteSpace(sm.TableName) ? sheetName : sm.TableName!;
                 }
 
-                // 프로젝트 포함 펜딩 등록 (서버 호출은 XqlSync가 처리)
                 EnqueuePendingDropProjectAware(XqlConfig.Project ?? "default", table);
 
 #pragma warning disable CS4014
@@ -420,7 +458,6 @@ namespace XQLite.AddIn
                 using var intersect = SmartCom<Excel.Range>.Wrap(SafeIntersect(target, data));
                 if (intersect?.Value == null) return;
 
-                // 항상 헤더/메타 우선 해석 (rename 직후에도 정확)
                 var table = ResolveTableNameLocal(sh, sm);
                 var keyColName = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn!;
 
@@ -507,7 +544,6 @@ namespace XQLite.AddIn
 
                 _sheet.EnsureColumns(ws.Value.Name, normalizedHeader);
 
-                // 테이블명 해석 통일(메타 우선/폴백)
                 var tableResolved = ResolveTableNameLocal(ws.Value, sm);
 
                 result.SheetName = ws.Value.Name;
@@ -761,7 +797,6 @@ namespace XQLite.AddIn
             try { var v = c.Value?.Value2; return v ?? null; } catch { return null; }
         }
 
-        // 로컬 테이블명 해석(헤더/메타 우선, 폴백 시트명)
         private static string ResolveTableNameLocal(Excel.Worksheet ws, XqlSheet.Meta sm)
         {
             try
@@ -773,9 +808,6 @@ namespace XQLite.AddIn
             return string.IsNullOrWhiteSpace(sm.TableName) ? ws.Name : sm.TableName!;
         }
 
-        // ─────────────────────────────────────────────────────────────
-        // 펜딩 등록 래퍼 (프로젝트 포함) — 서버 호출은 XqlSync가 담당
-        // ─────────────────────────────────────────────────────────────
         private void EnqueuePendingRenameProjectAware(string project, string oldName, string newName)
         {
             try { _sync.EnqueuePendingRename(project, oldName, newName); } catch { }

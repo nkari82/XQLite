@@ -29,12 +29,16 @@ namespace XQLite.AddIn
         public bool HasPendingEdits => !_pendingQueue.IsEmpty;
         public int PendingCount => _pendingQueue.Count;
 
-        public bool IsPulling => System.Threading.Volatile.Read(ref _pulling) == 1;
+        public bool IsPulling => Volatile.Read(ref _pulling) == 1;
 
         /// <summary>Pull 시작/종료 알림(true=start, false=end)</summary>
         public event Action<bool>? PullStateChanged;
 
         public long MaxRowVersion => Interlocked.Read(ref _maxRowVersionGlobal);
+        
+        private long _lastGapPullSince = 0;
+
+        private const int PENDING_JSON_MAX_BYTES = 2 * 1024 * 1024;
 
         public XqlSync(IXqlBackend backend, XqlSheet sheet, int pushIntervalMs = 2000, int pullIntervalMs = 10000)
         {
@@ -129,6 +133,7 @@ namespace XQLite.AddIn
 
         // ----- 테이블 별칭(리네임 성공 이후 old→new 맵) -----
         private readonly ConcurrentDictionary<string, string> _tableAlias = new(StringComparer.Ordinal);
+
         private string ApplyAlias(string table)
         {
             if (string.IsNullOrWhiteSpace(table)) return table;
@@ -284,19 +289,19 @@ namespace XQLite.AddIn
                         }
                         catch { }
 
-                        UpdateVersions(ref _maxRowVersionGlobal, _maxRowVersionByTable, pr?.MaxRowVersion, pr?.MaxByTable);
+                        UpdateVersions(ref _maxRowVersionGlobal, _maxRowVersionByTable, pr?.MaxRowVersion, pr?.MaxByTable, ApplyAlias);
                         _pullErr = 0; _pullBackoffUntilMs = 0;
                         _state.LastMaxRowVersion = MaxRowVersion; PersistState();
                         return;
                     }
 
-                    var filtered = FilterPatchesByTableVersion(pr?.Patches, pr?.MaxByTable, _maxRowVersionByTable);
+                    var filtered = FilterPatchesByTableVersion(pr?.Patches, pr?.MaxByTable, _maxRowVersionByTable, ApplyAlias);
                     if (filtered is { Count: > 0 })
                     {
                         XqlSheetView.ApplyPlanAndPatches(null, filtered);
                     }
 
-                    UpdateVersions(ref _maxRowVersionGlobal, _maxRowVersionByTable, pr?.MaxRowVersion, pr?.MaxByTable);
+                    UpdateVersions(ref _maxRowVersionGlobal, _maxRowVersionByTable, pr?.MaxRowVersion, pr?.MaxByTable, ApplyAlias);
                     _pullErr = 0; _pullBackoffUntilMs = 0;
                     _state.LastMaxRowVersion = MaxRowVersion; PersistState();
                     return;
@@ -339,7 +344,7 @@ namespace XQLite.AddIn
                         var pr0 = await _backend.PullRows(0, _cts.Token).ConfigureAwait(false);
 
                         // ★ 부트스트랩 후에도 패치 적용(일부 서버/상황에서 데이터가 패치로만 오는 경우 방지)
-                        var filtered0 = FilterPatchesByTableVersion(pr0?.Patches, pr0?.MaxByTable, _maxRowVersionByTable);
+                        var filtered0 = FilterPatchesByTableVersion(pr0?.Patches, pr0?.MaxByTable, _maxRowVersionByTable, ApplyAlias);
                         if (filtered0 is { Count: > 0 })
                         {
                             XqlSheetView.ApplyPlanAndPatches(null, filtered0);
@@ -579,24 +584,26 @@ namespace XQLite.AddIn
             _state.LastSessionId = Guid.NewGuid().ToString("N");
             PersistState();
 
-            if (XqlConfig.FullPullWhenSchemaChanged)
+            Task.Run(async () =>
             {
-                Task.Run(async () =>
+                try
                 {
-                    try
-                    {
-                        var meta = await _backend.TryFetchServerMeta().ConfigureAwait(false);
-                        var hash = meta?["schema_hash"]?.ToString();
-                        if (!string.IsNullOrWhiteSpace(hash) &&
-                            !string.Equals(hash, _state.LastSchemaHash, StringComparison.Ordinal))
-                            _forceFullPull = true;
+                    var meta = await _backend.TryFetchServerMeta().ConfigureAwait(false);
+                    var hash = meta?["schema_hash"]?.ToString();
+                    if (!string.IsNullOrWhiteSpace(hash) &&
+                        !string.Equals(hash, _state.LastSchemaHash, StringComparison.Ordinal))
+                        _forceFullPull = true;
 
-                        _state.LastSchemaHash = hash;
-                        _state.LastMetaUtc = DateTime.UtcNow;
-                        PersistState();
-                    }
-                    catch { }
-                });
+                    _state.LastSchemaHash = hash;
+                    _state.LastMetaUtc = DateTime.UtcNow;
+                    PersistState();
+                }
+                catch { }
+            });
+
+            if (_lastPendingSetCell.Count > 200_000) // 환경에 맞게 상수 조정
+            {
+                _lastPendingSetCell.Clear();
             }
         }
 
@@ -642,7 +649,18 @@ namespace XQLite.AddIn
             {
                 if (_workbookFullName == null) return;
 
-                var json = SerializePendingsToJson().ToString(Newtonsoft.Json.Formatting.None);
+                var arr = SerializePendingsToJson();
+
+                // 사이즈 가드
+                var bytes = System.Text.Encoding.UTF8.GetByteCount(arr.ToString(Newtonsoft.Json.Formatting.None));
+                if (bytes > PENDING_JSON_MAX_BYTES)
+                {
+                    // 오래된 것부터 절반 버리기
+                    var drop = Math.Max(0, arr.Count / 2);
+                    for (int i = 0; i < drop; i++) arr.RemoveAt(0);
+                }
+
+                var json = arr.ToString(Newtonsoft.Json.Formatting.None);
                 var kv = new Dictionary<string, string>(StringComparer.Ordinal)
                 {
                     [STATE_KEY_PENDING_JSON] = json,
@@ -949,6 +967,7 @@ namespace XQLite.AddIn
                         {
                             var p = kv3.Value;
                             SetLastSentValue(kv3.Key, XqlCommon.Canonicalize(p.Value));
+                            _lastPendingSetCell.TryRemove(kv3.Key, out _); // ★ 추가
                             totalDone++;
                         }
                     }
@@ -1212,7 +1231,7 @@ namespace XQLite.AddIn
                             }
                             else
                             {
-                                var filtered = FilterPatchesByTableVersion(ev.Patches, ev.MaxByTable, _maxRowVersionByTable);
+                                var filtered = FilterPatchesByTableVersion(ev.Patches, ev.MaxByTable, _maxRowVersionByTable, ApplyAlias);
                                 if (filtered is { Count: > 0 })
                                 {
                                     XqlSheetView.ApplyPlanAndPatches(null, filtered);
@@ -1238,8 +1257,10 @@ namespace XQLite.AddIn
 
                 if (ev.MaxRowVersion > before + 1)
                 {
+                    var sinceArg = Math.Max(before, Interlocked.Read(ref _lastGapPullSince));
+                    Interlocked.Exchange(ref _lastGapPullSince, ev.MaxRowVersion);
 #pragma warning disable CS4014
-                    PullSince(before);
+                    PullSince(sinceArg);
 #pragma warning restore CS4014
                 }
 
@@ -1255,14 +1276,18 @@ namespace XQLite.AddIn
             ref long globalMax,
             ConcurrentDictionary<string, long> perTable,
             long? incomingGlobal,
-            IReadOnlyDictionary<string, long>? incomingByTable)
+            IReadOnlyDictionary<string, long>? incomingByTable,
+            Func<string, string>? alias = null)
         {
             try
             {
                 if (incomingByTable is { Count: > 0 })
                 {
                     foreach (var kv in incomingByTable)
-                        perTable.AddOrUpdate(kv.Key, kv.Value, (_, oldv) => Math.Max(oldv, kv.Value));
+                    {
+                        var key = alias != null ? alias(kv.Key) : kv.Key;
+                        perTable.AddOrUpdate(key, kv.Value, (_, oldv) => Math.Max(oldv, kv.Value));
+                    }
                 }
 
                 long maxAmongTables = 0;
@@ -1288,7 +1313,8 @@ namespace XQLite.AddIn
             if (incoming == null || incoming.Count == 0) return false;
             foreach (var kv in incoming)
             {
-                var local = _maxRowVersionByTable.TryGetValue(kv.Key, out var cur) ? cur : 0;
+                var key = ApplyAlias(kv.Key);
+                var local = _maxRowVersionByTable.TryGetValue(key, out var cur) ? cur : 0;
                 if (kv.Value > local) return true;
             }
             return false;
@@ -1297,7 +1323,8 @@ namespace XQLite.AddIn
         private static IReadOnlyList<RowPatch>? FilterPatchesByTableVersion(
             IReadOnlyList<RowPatch>? patches,
             IReadOnlyDictionary<string, long>? incomingMaxByTable,
-            ConcurrentDictionary<string, long> localMaxByTable)
+            ConcurrentDictionary<string, long> localMaxByTable,
+            Func<string, string>? alias = null) // ← 추가
         {
             if (patches == null || patches.Count == 0) return patches;
             if (incomingMaxByTable == null || incomingMaxByTable.Count == 0) return patches;
@@ -1305,13 +1332,14 @@ namespace XQLite.AddIn
             var keep = new List<RowPatch>(patches.Count);
             foreach (var g in patches.GroupBy(p => p.Table ?? "", StringComparer.Ordinal))
             {
-                var tbl = g.Key;
+                var tbl = alias != null ? alias(g.Key) : g.Key;
                 var incoming = incomingMaxByTable.TryGetValue(tbl, out var v) ? v : 0;
                 var local = localMaxByTable.TryGetValue(tbl, out var cur) ? cur : 0;
                 if (incoming > local) keep.AddRange(g);
             }
             return keep;
         }
+
 
         private static void InterlockedMax(ref long target, long value)
         {

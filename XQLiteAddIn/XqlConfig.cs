@@ -35,8 +35,6 @@ namespace XQLite.AddIn
         [JsonProperty]
         public static bool EnableSheetLog { get; set; } = false;
         [JsonProperty]
-        public static bool FullPullWhenSchemaChanged { get; set; } = true;
-        [JsonProperty]
         public static string StateDirName { get; set; } = ".xql";
 
         private static string? _resolvedPath;
@@ -79,7 +77,6 @@ namespace XQLite.AddIn
                 HeartbeatSec,
                 LockTtlSec,
                 AlwaysFullPullOnStartup,
-                FullPullWhenSchemaChanged,
                 StateDirName,
             };
 
@@ -128,7 +125,6 @@ namespace XQLite.AddIn
                 HeartbeatSec = (int?)x["HeartbeatSec"] ?? HeartbeatSec;
                 LockTtlSec = (int?)x["LockTtlSec"] ?? LockTtlSec;
                 AlwaysFullPullOnStartup = (bool?)x["AlwaysFullPullOnStartup"] ?? AlwaysFullPullOnStartup;
-                FullPullWhenSchemaChanged = (bool?)x["FullPullWhenSchemaChanged"] ?? FullPullWhenSchemaChanged;
                 StateDirName = (string?)x["StateDirName"] ?? StateDirName;
 
                 return true;

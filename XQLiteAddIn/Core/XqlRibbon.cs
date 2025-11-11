@@ -1,4 +1,4 @@
-﻿// XqlRibbon.cs (EnsureStateSheet 레거시 제거, 커스텀프로퍼티 기반 로컬상태 판단)
+﻿// XqlRibbon.cs (EnsureStateSheet 레거시 제거, 커스텀프로퍼티 기반 로컬상태 판단 + 이벤트 강참조)
 using ExcelDna.Integration;
 using ExcelDna.Integration.CustomUI;
 using System;
@@ -20,6 +20,10 @@ namespace XQLite.AddIn
         private volatile bool _blockCommit;     // true면 Commit 비활성화
         private long _blockCheckedMs;           // 마지막 점검 시각(ms) - Interlocked로 접근
         private readonly object _blockSync = new();
+
+        // ── Excel.Application 이벤트 강참조(연결점 끊김 방지)
+        private Excel.AppEvents_SheetActivateEventHandler? _ehSheetActivate;
+        private Excel.AppEvents_WorkbookNewSheetEventHandler? _ehWorkbookNewSheet;
 
         // ───────────────────────── Ribbon XML ─────────────────────────
         public override string GetCustomUI(string ribbonId) => @"
@@ -138,13 +142,15 @@ namespace XQLite.AddIn
         {
             _ribbon = ribbon;
 
-            // Excel Application 이벤트 구독: 새 시트 생성 / 시트 전환 시 즉시 재평가
+            // Excel Application 이벤트 구독: 새 시트 생성 / 시트 전환 시 즉시 재평가 (강참조 유지)
             try
             {
                 if (XqlAddIn.App != null)
                 {
-                    XqlAddIn.App.SheetActivate += App_SheetActivate;
-                    XqlAddIn.App.WorkbookNewSheet += App_WorkbookNewSheet; // (Excel.Workbook, object)
+                    _ehSheetActivate = new Excel.AppEvents_SheetActivateEventHandler(App_SheetActivate);
+                    _ehWorkbookNewSheet = new Excel.AppEvents_WorkbookNewSheetEventHandler(App_WorkbookNewSheet);
+                    XqlAddIn.App.SheetActivate += _ehSheetActivate;
+                    XqlAddIn.App.WorkbookNewSheet += _ehWorkbookNewSheet;
                 }
             }
             catch { /* ignore */ }
@@ -184,6 +190,25 @@ namespace XQLite.AddIn
             };
         }
 
+        // Excel-DNA에는 기본 언로드 훅이 별도 없으므로, AddIn 쪽 Dispose/Stop에서 호출해도 됨.
+        internal void DetachApplicationEvents()
+        {
+            try
+            {
+                if (XqlAddIn.App != null)
+                {
+                    if (_ehSheetActivate != null) XqlAddIn.App.SheetActivate -= _ehSheetActivate;
+                    if (_ehWorkbookNewSheet != null) XqlAddIn.App.WorkbookNewSheet -= _ehWorkbookNewSheet;
+                }
+            }
+            catch { /* ignore */ }
+            finally
+            {
+                _ehSheetActivate = null;
+                _ehWorkbookNewSheet = null;
+            }
+        }
+
         private void App_WorkbookNewSheet(Excel.Workbook wb, object sh)
         {
             ExcelAsyncUtil.QueueAsMacro(SafeReevalCommit);
@@ -213,6 +238,9 @@ namespace XQLite.AddIn
         // Commit 활성/비활성 동적 제어
         public bool Commit_GetEnabled(IRibbonControl _)
         {
+            // Pull 중일 땐 커밋 버튼 비활성
+            if (XqlAddIn.Sync?.IsPulling == true) return false;
+
             if (ShouldRecheck())
 #pragma warning disable CS4014
                 RefreshCommitEnabled(); // 비동기 재평가
@@ -402,6 +430,13 @@ namespace XQLite.AddIn
             if (be == null) return;
             try { await be.Ping(); }
             catch { /* 실패해도 상태 이벤트로 갱신됨 */ }
+            finally
+            {
+                ExcelAsyncUtil.QueueAsMacro(() =>
+                {
+                    try { RefreshUi(statusButton: true, commitButton: false, commitEval: false, statusBar: true); } catch { }
+                });
+            }
         }
 
         // ───────────────────────── Backup / Recover / Diagnostics ─────────────────────────

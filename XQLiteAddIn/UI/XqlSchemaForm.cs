@@ -207,6 +207,7 @@ namespace XQLite.AddIn
 
         private void BindTables(TableItem[] tables)
         {
+            // #FIXME 크로쓰 쓰레드 이슈 발생
             lvTables.BeginUpdate();
             lvTables.Items.Clear();
             foreach (var t in tables)

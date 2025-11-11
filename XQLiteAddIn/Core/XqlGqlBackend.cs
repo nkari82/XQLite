@@ -180,9 +180,9 @@ namespace XQLite.AddIn
         }";
 
         // V2: 오브젝트 배열 스냅샷 (cells는 컬럼맵)
-        private const string Q_ROWS_SNAPSHOT_V2 = @"
+        private const string Q_ROWS_SNAPSHOT = @"
         query($t:String!) {
-          rowsSnapshotV2(table:$t) {
+          rowsSnapshot(table:$t) {
             id
             row_version
             deleted
@@ -195,6 +195,7 @@ namespace XQLite.AddIn
         private readonly GraphQLHttpClient _ws;
         private IDisposable? _subscription;
         private int _subRetry;
+        private long _lastSeenVersion = 0;
 
         private readonly Timer _heartbeat;
         private Timer? _resubTimer;
@@ -206,28 +207,52 @@ namespace XQLite.AddIn
 
         private const int HB_TTL_MS = 10_000;
 
+
         // ── 생성자 ───────────────────────────────────────────────────────────
         internal XqlGqlBackend(string httpEndpoint, string? apiKey, string? project = null, int heartbeatSec = 3)
         {
             var httpUri = new Uri(httpEndpoint);
             var wsUri = new UriBuilder(httpUri) { Scheme = httpUri.Scheme == "https" ? "wss" : "ws" }.Uri;
 
-            _http = new GraphQLHttpClient(new GraphQLHttpClientOptions { EndPoint = httpUri }, new NewtonsoftJsonSerializer());
-            _ws = new GraphQLHttpClient(new GraphQLHttpClientOptions { EndPoint = wsUri, UseWebSocketForQueriesAndMutations = false }, new NewtonsoftJsonSerializer());
+            // project 헤더 고정
+            var prj = string.IsNullOrWhiteSpace(project) ? "default" : project!.Trim();
+
+            _http = new GraphQLHttpClient(
+                new GraphQLHttpClientOptions { EndPoint = httpUri },
+                new NewtonsoftJsonSerializer()
+            );
+
+            // WebSocket에도 헤더를 확실히 실어줌
+            _ws = new GraphQLHttpClient(
+                new GraphQLHttpClientOptions
+                {
+                    EndPoint = wsUri,
+                    UseWebSocketForQueriesAndMutations = false,
+                    ConfigureWebsocketOptions = o =>
+                    {
+                        o.SetRequestHeader("x-project", prj);
+                        if (!string.IsNullOrWhiteSpace(apiKey))
+                            o.SetRequestHeader("x-api-key", apiKey);
+                    }
+                },
+                new NewtonsoftJsonSerializer()
+            );
 
             if (!string.IsNullOrWhiteSpace(apiKey))
             {
                 _http.HttpClient.DefaultRequestHeaders.Add("x-api-key", apiKey);
                 _ws.HttpClient.DefaultRequestHeaders.Add("x-api-key", apiKey);
             }
-
-            // project 헤더 고정
-            var prj = string.IsNullOrWhiteSpace(project) ? "default" : project!.Trim();
+            
             const string H = "x-project";
             try
             {
-                if (_http.HttpClient.DefaultRequestHeaders.Contains(H)) _http.HttpClient.DefaultRequestHeaders.Remove(H);
-                if (_ws.HttpClient.DefaultRequestHeaders.Contains(H)) _ws.HttpClient.DefaultRequestHeaders.Remove(H);
+                if (_http.HttpClient.DefaultRequestHeaders.Contains(H)) 
+                    _http.HttpClient.DefaultRequestHeaders.Remove(H);
+
+                if (_ws.HttpClient.DefaultRequestHeaders.Contains(H)) 
+                    _ws.HttpClient.DefaultRequestHeaders.Remove(H);
+
                 _http.HttpClient.DefaultRequestHeaders.Add(H, prj);
                 _ws.HttpClient.DefaultRequestHeaders.Add(H, prj);
             }
@@ -355,8 +380,9 @@ namespace XQLite.AddIn
         {
             StopSubscription();
 
-            // 서버는 Int → 안전하게 clamp
-            var since32 = (int)XqlCommon.Clamp(since, int.MinValue, int.MaxValue);
+            // 마지막 본 버전 기준으로 보정
+            var start = Math.Max(since, Interlocked.Read(ref _lastSeenVersion));
+            var since32 = (int)XqlCommon.Clamp(start, int.MinValue, int.MaxValue);
             var req = new GraphQLRequest { Query = SUB_ROWS, Variables = new { since = (int?)since32 } };
 
             var observable = _ws.CreateSubscriptionStream<JObject>(req);
@@ -367,6 +393,10 @@ namespace XQLite.AddIn
                     try
                     {
                         var ev = ParseSub(p.Data);
+                        // 최신 버전 기억
+                        if (ev.MaxRowVersion > 0)
+                            Interlocked.Exchange(ref _lastSeenVersion, ev.MaxRowVersion);
+
                         SetState(IXqlBackend.ConnState.Online, "sub event");
                         onEvent(ev);
                     }
@@ -403,10 +433,18 @@ namespace XQLite.AddIn
         // ── Collab ───────────────────────────────────────────────────────────
         public async Task PresenceTouch(string nickname, string? sheet, string? cell, CancellationToken ct = default)
         {
-            var req = new GraphQLRequest { Query = MUT_PRESENCE, Variables = new { n = nickname, s = sheet, c = cell } };
-            var resp = await SendMutationSafeAsync<PresenceTouchMutation>(req, ct).ConfigureAwait(false);
-            if (resp.Data?.presenceTouch?.ok != true)
-                throw new Exception("presenceTouch failed");
+            try
+            {
+                var req = new GraphQLRequest { Query = MUT_PRESENCE, Variables = new { n = nickname, s = sheet, c = cell } };
+                var resp = await SendMutationSafeAsync<PresenceTouchMutation>(req, ct).ConfigureAwait(false);
+                if (resp.Data?.presenceTouch?.ok != true)
+                    throw new Exception("presenceTouch failed");
+            }
+            catch (Exception ex)
+            {
+                SetState(IXqlBackend.ConnState.Degraded, "presenceTouch: " + ex.Message);
+                throw;
+            }
         }
 
         public Task AcquireLock(string cellOrResourceKey, string by, CancellationToken ct = default)
@@ -564,7 +602,7 @@ namespace XQLite.AddIn
         {
             try
             {
-                var req = new GraphQLRequest { Query = Q_ROWS_SNAPSHOT_V2, Variables = new { t = table } };
+                var req = new GraphQLRequest { Query = Q_ROWS_SNAPSHOT, Variables = new { t = table } };
                 var resp = await SendQuerySafeAsync<JObject>(req, ct).ConfigureAwait(false);
 
                 var arr = resp.Data?["rowsSnapshotV2"] as JArray;
@@ -759,17 +797,27 @@ namespace XQLite.AddIn
                 if (name.Length == 0) continue;
 
                 long v = 0;
-                if (p.Value is JValue jv)
-                {
-                    if (jv.Type == JTokenType.Integer) v = jv.ToObject<long>();
-                    else if (jv.Type == JTokenType.String && long.TryParse((string)jv.Value!, out var t)) v = t;
-                    else if (jv.Type == JTokenType.Boolean) v = (bool)jv ? 1 : 0;
-                }
-                else if (p.Value is JObject inner && inner["max_row_version"] != null)
-                {
-                    v = inner["max_row_version"]!.ToObject<long>();
-                }
+                var val = p.Value;
 
+                if (val == null || val.Type == JTokenType.Null) { dict[name] = 0; continue; }
+
+                switch (val.Type)
+                {
+                    case JTokenType.Integer:
+                        v = val.Value<long>();
+                        break;
+                    case JTokenType.String:
+                        long.TryParse(val.Value<string>(), out v);
+                        break;
+                    case JTokenType.Boolean:
+                        v = val.Value<bool>() ? 1 : 0;
+                        break;
+                    case JTokenType.Object:
+                        var inner = (JObject)val;
+                        if (inner["max_row_version"] != null)
+                            v = inner["max_row_version"]!.Value<long>();
+                        break;
+                }
                 dict[name] = Math.Max(0, v);
             }
             return dict.Count == 0 ? null : dict;

@@ -570,13 +570,16 @@ namespace XQLite.AddIn
             var names = new List<string>(Math.Max(1, header?.Columns.Count ?? 0));
             if (header == null) return names;
 
-            var v = header.Value2 as object[,];
-            if (v != null)
+            var v2 = header.Value2;
+            if (v2 is object[,] v)
             {
+                int rows = header.Rows.Count;
                 int cols = header.Columns.Count;
+
+                // 단일열일 때도 2D 인덱스로 접근 보장
                 for (int c = 1; c <= cols; c++)
                 {
-                    var raw = (Convert.ToString(v[1, c], CultureInfo.InvariantCulture) ?? string.Empty).Trim();
+                    var raw = (Convert.ToString(v[Math.Min(1, rows), c], CultureInfo.InvariantCulture) ?? string.Empty).Trim();
                     if (string.IsNullOrEmpty(raw))
                     {
                         using var hc = SmartCom<Range>.Wrap(header.Cells[1, c] as Excel.Range);
@@ -587,6 +590,7 @@ namespace XQLite.AddIn
                 return names;
             }
 
+            // 단일 셀 혹은 1차원
             for (int i = 1; i <= header.Columns.Count; i++)
             {
                 using var hc = SmartCom<Range>.Wrap(header.Cells[1, i] as Excel.Range);
@@ -632,17 +636,13 @@ namespace XQLite.AddIn
                 int n = books.Value?.Count ?? 0;
                 for (int i = 1; i <= n; i++)
                 {
-                    Excel.Workbook? wb = null;
-                    try
+                    using var wb = SmartCom<Excel.Workbook>.Wrap(books.Value![i]);
+                    if (wb.Value == null) continue;
+                    foreach (Excel.Worksheet ws in wb.Value.Worksheets)
                     {
-                        wb = books.Value![i];
-                        foreach (Excel.Worksheet ws in wb.Worksheets)
-                        {
-                            try { if (string.Equals(ws.Name, sheetName, StringComparison.Ordinal)) return ws; }
-                            catch { }
-                        }
+                        try { if (string.Equals(ws.Name, sheetName, StringComparison.Ordinal)) return ws; }
+                        catch { }
                     }
-                    catch { }
                 }
             }
             return null;
@@ -857,11 +857,7 @@ namespace XQLite.AddIn
             catch { return false; }
         }
 
-        internal static bool TryResolve(
-            RelDesc d,
-            out Excel.Range? target,
-            out int? targetHeaderCol,
-            out Excel.ListObject? lo)
+        internal static bool TryResolve(RelDesc d, out Excel.Range? target, out int? targetHeaderCol, out Excel.ListObject? lo)
         {
             target = null; targetHeaderCol = null; lo = null;
 
@@ -870,6 +866,7 @@ namespace XQLite.AddIn
                 using var _ws = SmartCom<Excel.Worksheet>.Wrap(FindWorksheet(d.Sheet));
                 if (_ws.Value == null) return false;
 
+                // 1) ListObject 우선
                 using var _lo = SmartCom<Excel.ListObject>.Wrap(
                     FindListObject(_ws.Value, d.Table) ?? FindListObjectByTable(_ws.Value, d.Table));
 
@@ -884,13 +881,13 @@ namespace XQLite.AddIn
                 }
                 else
                 {
+                    // 2) 이름관리자(헤더마커) → 3) 1행 Fallback
                     Excel.Range? hdr = null;
-                    if (TryGetHeaderMarker(_ws.Value, out var m)) hdr = m;
-                    hdr ??= GetHeaderRange(_ws.Value);
+                    if (!TryGetHeaderMarker(_ws.Value, out hdr) || hdr == null)
+                        hdr = GetHeaderRange(_ws.Value);
 
                     using var _hdr = SmartCom<Excel.Range>.Wrap(hdr);
                     if (_hdr.Value == null) return false;
-
                     anchorRow = _hdr.Value.Row;
                     anchorCol = _hdr.Value.Column;
                 }
@@ -899,32 +896,24 @@ namespace XQLite.AddIn
                 {
                     int col = anchorCol + d.ColOffset;
                     targetHeaderCol = col;
-
-                    using var _cell = SmartCom<Excel.Range>.Acquire(() =>
-                        (Excel.Range)_ws.Value!.Cells[anchorRow, col]);
-
+                    using var _cell = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)_ws.Value!.Cells[anchorRow, col]);
                     target = _cell.Detach();
                     return target != null;
                 }
                 else if (string.Equals(d.Kind, "cell", StringComparison.OrdinalIgnoreCase))
                 {
-                    int row = (anchorRow + 1) + d.RowOffset;   // 데이터 첫 행 = header+1
+                    int row = (anchorRow + 1) + d.RowOffset; // 데이터 첫행
                     int col = anchorCol + d.ColOffset;
-
-                    using var _cell = SmartCom<Excel.Range>.Acquire(() =>
-                        (Excel.Range)_ws.Value!.Cells[row, col]);
-
+                    using var _cell = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)_ws.Value!.Cells[row, col]);
                     target = _cell.Detach();
                     return target != null;
                 }
 
                 return false;
             }
-            catch
-            {
-                return false;
-            }
+            catch { return false; }
         }
+
 
         // ───────────────────────── 기타 유틸
         public static int? FindRowByKey(Excel.Worksheet ws, int firstDataRow, int keyAbsCol, object rowKey)
@@ -1023,49 +1012,37 @@ namespace XQLite.AddIn
             try
             {
                 if (string.IsNullOrWhiteSpace(refersTo)) return false;
-
-                // "=...'시트'!$A$1:$Z$1" 형태 정규화
                 var s = refersTo.Trim();
                 if (s.StartsWith("=")) s = s.Substring(1);
 
-                // 외부통합문서/3D참조/함수 등은 배제
-                if (s.Contains('[') || s.Contains(']')) return false;
-                if (s.Contains(":") && s.Contains("!"))
-                {
-                    // "Sheet1:Sheet3!A1" 같은 3D는 시트명 안의 ':'와 구분 어려우니 배제
-                    var excl = s.Split('!')[0];
-                    if (excl.Contains(':')) return false;
-                }
-                if (s.Contains('(')) return false; // 함수식
-
-                string sheetName;
-                string addr;
-
+                // 함수/외부통합문서/3D참조 배제
+                if (s.IndexOf('(') >= 0) return false;
+                if (s.IndexOf('[') >= 0 || s.IndexOf(']') >= 0) return false;
                 var bang = s.LastIndexOf('!');
                 if (bang < 0)
                 {
-                    // 시트 미지정(워크북 범위 이름 등) → 현재 활성 시트 기준
-                    sheetName = (wb.ActiveSheet as Excel.Worksheet)?.Name ?? "";
-                    addr = s;
-                }
-                else
-                {
-                    sheetName = s.Substring(0, bang).Trim();
-                    addr = s.Substring(bang + 1).Trim();
-                    if (sheetName.StartsWith("'") && sheetName.EndsWith("'"))
-                        sheetName = sheetName.Substring(1, sheetName.Length - 2).Replace("''", "'");
+                    var defSheet = (wb.ActiveSheet as Excel.Worksheet)?.Name ?? "";
+                    if (string.IsNullOrWhiteSpace(defSheet)) return false;
+                    using var ws = SmartCom<Worksheet>.Wrap((Excel.Worksheet)wb.Worksheets[defSheet]);
+                    using var r = SmartCom<Range>.Wrap(ws.Value!.Range[s]);
+                    if (r.Value == null) return false;
+                    range = r.Detach();
+                    return true;
                 }
 
-                if (string.IsNullOrWhiteSpace(sheetName) || string.IsNullOrWhiteSpace(addr)) return false;
+                var sheetName = s.Substring(0, bang).Trim();
+                var addr = s.Substring(bang + 1).Trim();
 
-                Excel.Worksheet? ws = null;
-                try { ws = (Excel.Worksheet)wb.Worksheets[sheetName]; }
+                if (sheetName.StartsWith("'") && sheetName.EndsWith("'"))
+                    sheetName = sheetName.Substring(1, sheetName.Length - 2).Replace("''", "'");
+
+                Excel.Worksheet? ws2 = null;
+                try { ws2 = (Excel.Worksheet)wb.Worksheets[sheetName]; }
                 catch { return false; }
 
-                using var r1 = SmartCom<Range>.Wrap(ws.Range[addr]);
-                if (r1.Value == null) return false;
-
-                range = r1.Detach();
+                using var rg = SmartCom<Range>.Wrap(ws2.Range[addr]);
+                if (rg.Value == null) return false;
+                range = rg.Detach();
                 return true;
             }
             catch { return false; }
@@ -1395,42 +1372,32 @@ namespace XQLite.AddIn
             try
             {
                 LazyLoadMetaFromActiveWorkbook();
+                if (string.IsNullOrWhiteSpace(sheetName) || string.IsNullOrWhiteSpace(oldTable) || string.IsNullOrWhiteSpace(newTable)) return;
 
-                if (string.IsNullOrWhiteSpace(sheetName) ||
-                    string.IsNullOrWhiteSpace(oldTable) ||
-                    string.IsNullOrWhiteSpace(newTable))
-                    return;
-
-                // 1) 새 시트 키 보장
                 var meta = GetOrCreateSheet(sheetName);
                 meta.TableName = newTable;
 
-                // 2) 동일 canonical(oldTable/newTable) 을 가리키는 "다른 시트키" 제거
+                // 1) 동일 canonical을 가리키는 다른 시트키 제거
                 static string CanonicalOf(KeyValuePair<string, Meta> kv)
                     => string.IsNullOrWhiteSpace(kv.Value.TableName) ? kv.Key : kv.Value.TableName;
-
                 var toRemove = new List<string>();
                 foreach (var kv in _sheets)
                 {
                     if (string.Equals(kv.Key, sheetName, StringComparison.Ordinal)) continue;
-
                     var can = CanonicalOf(kv);
                     if (string.Equals(can, oldTable, StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(can, newTable, StringComparison.OrdinalIgnoreCase))
-                    {
                         toRemove.Add(kv.Key);
-                    }
                 }
                 foreach (var k in toRemove) _sheets.Remove(k);
 
-                // 3) 워크시트 CustomProperty(WS_PROP_TABLE) 업데이트
+                // 2) 워크시트 커스텀 속성 갱신 + 이전 잔재 청소
                 using var ws = SmartCom<Excel.Worksheet>.Wrap(FindWorksheet(sheetName));
                 if (ws?.Value != null)
                 {
                     try { SetWsProp(ws.Value, WS_PROP_TABLE, newTable); } catch { }
                     try
                     {
-                        // 메타 DTO도 즉시 반영(저장은 호출측에서 일괄 SaveMetaToWorkbook)
                         var dto = new MetaDto.SheetMeta
                         {
                             TableName = newTable,
@@ -1442,6 +1409,12 @@ namespace XQLite.AddIn
                         SetWsProp(ws.Value, WS_PROP_META, JsonConvert.SerializeObject(dto));
                     }
                     catch { }
+                }
+
+                // 3) 이름관리자 헤더마커도 최신 시트명으로 재설정(안전)
+                if (ws?.Value != null && TryGetHeaderMarker(ws.Value, out var hdr))
+                {
+                    try { SetHeaderMarker(ws.Value, hdr); } catch { }
                 }
             }
             catch (Exception ex)
