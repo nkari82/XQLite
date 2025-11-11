@@ -151,7 +151,7 @@ namespace XQLite.AddIn
             using (new ExcelBatchScope())
             {
                 var _ =
-                    NormalizeHeaderAndMark(ws, hdrW.Value!, sm, ws.Name, (spec as HeaderSpec?)?.Columns);
+                    NormalizeHeaderAndMark(ws, hdrW.Value!, sm, ws.Name, spec.HasValue ? spec.Value.Columns : null);
             }
 
             var tableName = string.IsNullOrWhiteSpace(sm.TableName) ? ws.Name : sm.TableName;
@@ -1019,7 +1019,7 @@ namespace XQLite.AddIn
                         }
                         if (!row.HasValue) row = AppendNewRow(wsW.Value, firstDataRow, lo);
 
-                        ApplyCells(wsW.Value, row!.Value, headerFinal, headers, smeta, patch.Cells);
+                        ApplyCells(wsW.Value, row!.Value, headerFinal, headers, smeta, patch.Cells, (string)patch.RowKey);
                     }
                     catch { /* per-row 안전 */ }
 
@@ -1110,9 +1110,50 @@ namespace XQLite.AddIn
             return Math.Max(firstDataRow, last + 1);
         }
 
+
+        // 변경: rowKey 인자 추가
         private static void ApplyCells(Excel.Worksheet ws, int row, Excel.Range header,
-                                       List<string> headers, XqlSheet.Meta meta, Dictionary<string, object?> cells)
+                                       List<string> headers, XqlSheet.Meta meta, Dictionary<string, object?> cells,
+                                       string? rowKey)
         {
+            // 0) PK(id) 셀 선기입: rowKey 우선, 없으면 cells[key] 사용
+            try
+            {
+                string keyName = string.IsNullOrWhiteSpace(meta.KeyColumn) ? "id" : meta.KeyColumn!;
+                int keyIdx1 = XqlSheet.FindKeyColumnIndex(headers, keyName);
+                if (keyIdx1 > 0)
+                {
+                    int keyAbsCol = header.Column + keyIdx1 - 1;
+                    using var keyRg = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row, keyAbsCol]);
+                    if (keyRg.Value != null)
+                    {
+                        var cur = keyRg.Value.Value2;
+                        bool empty = cur == null || (cur is string s && string.IsNullOrWhiteSpace(s));
+                        object? v = rowKey;
+                        if (v == null && cells != null && cells.TryGetValue(keyName, out var fromCells)) v = fromCells;
+
+                        if (empty && v != null)
+                        {
+                            // 숫자/날짜 등 형식 대응
+                            switch (v)
+                            {
+                                case bool b: keyRg.Value.Value2 = b; break;
+                                case long l: keyRg.Value.Value2 = (double)l; break;
+                                case int i: keyRg.Value.Value2 = (double)i; break;
+                                case double d: keyRg.Value.Value2 = d; break;
+                                case float f: keyRg.Value.Value2 = (double)f; break;
+                                case decimal m: keyRg.Value.Value2 = (double)m; break;
+                                case DateTime dt: keyRg.Value.Value2 = dt.ToOADate(); break;
+                                default: keyRg.Value.Value2 = Convert.ToString(v, CultureInfo.InvariantCulture); break;
+                            }
+                            XqlSheetView.MarkTouchedCell(keyRg.Value);
+                        }
+                    }
+                }
+            }
+            catch { /* ignore */ }
+
+            // 1) 기존 로직: 나머지 칼럼 채우기
             for (int c = 0; c < headers.Count; c++)
             {
                 var colName = headers[c];
@@ -1138,7 +1179,7 @@ namespace XQLite.AddIn
 
                 try
                 {
-                    if (val == null) { rg.Value.Value2 = null; MarkTouchedCell(rg.Value); continue; }
+                    if (val == null) { rg.Value.Value2 = null; XqlSheetView.MarkTouchedCell(rg.Value); continue; }
 
                     switch (val)
                     {
@@ -1150,10 +1191,10 @@ namespace XQLite.AddIn
                         case decimal m: rg.Value.Value2 = (double)m; break;
                         case DateTime dt: rg.Value.Value2 = dt.ToOADate(); break;
                         default:
-                            rg.Value.Value2 = Convert.ToString(val, System.Globalization.CultureInfo.InvariantCulture);
+                            rg.Value.Value2 = Convert.ToString(val, CultureInfo.InvariantCulture);
                             break;
                     }
-                    MarkTouchedCell(rg.Value);
+                    XqlSheetView.MarkTouchedCell(rg.Value);
                 }
                 catch (Exception ex)
                 {

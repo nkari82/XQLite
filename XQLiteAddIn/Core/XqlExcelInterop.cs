@@ -30,6 +30,9 @@ namespace XQLite.AddIn
         private Excel.AppEvents_SheetBeforeDeleteEventHandler? _ehSheetBeforeDelete;
         private Excel.AppEvents_WorkbookNewSheetEventHandler? _ehWorkbookNewSheet;
 
+        // 프로그램적 갱신 시 SheetChange 무시 플래그
+        private bool _squelchSheetChange;
+
         public static event System.Action? SchemaChanged;
         public static event System.Action? RequestReevalCommit;
 
@@ -104,7 +107,6 @@ namespace XQLite.AddIn
             }
             catch
             {
-                // 실패 시 깨끗이 정리 후 재시도는 상위에서 판단
                 try { UnhookExcelEvents(); } catch { }
             }
         }
@@ -254,6 +256,7 @@ namespace XQLite.AddIn
                             obj[col] = v is DateTime dt ? dt : v;
                         }
 
+                        // 신규행만 커밋
                         if (string.IsNullOrWhiteSpace(idStr))
                         {
                             string clientRowKey = r.ToString();
@@ -277,6 +280,7 @@ namespace XQLite.AddIn
                     };
                 }).ConfigureAwait(false);
 
+                // (D) 신규행 Upsert
                 if (!string.IsNullOrEmpty(snapshot.SheetName) && snapshot.Rows.Count > 0)
                 {
                     if (XqlAddIn.Backend is IXqlBackend beUpsert)
@@ -285,6 +289,7 @@ namespace XQLite.AddIn
                         if (resp?.Errors is { Count: > 0 })
                             XqlLog.Warn("Commit errors (upsertRows): " + string.Join("; ", resp.Errors));
 
+                        // Assigned → Excel에 반영 (이때 이벤트/SheetChange 무시 + id 컬럼만 써줌)
                         if (resp?.Assigned is { Count: > 0 } && snapshot.TempRowToExcelRow.Count > 0)
                         {
                             await OnExcelThreadAsync(() =>
@@ -294,18 +299,32 @@ namespace XQLite.AddIn
                                     ?? XqlSheet.FindWorksheet(snapshot.SheetName));
                                 if (wsW?.Value == null) return 0;
 
-                                foreach (var a in resp.Assigned)
+                                var app = XqlAddIn.App;
+                                bool prevEnable = true;
+                                try { prevEnable = app!.EnableEvents; } catch { }
+                                try
                                 {
-                                    if (a == null || string.IsNullOrWhiteSpace(a.NewId) || string.IsNullOrWhiteSpace(a.TempRowKey))
-                                        continue;
-                                    if (!snapshot.TempRowToExcelRow.TryGetValue(a.TempRowKey!, out var rowIdx))
-                                        continue;
+                                    _squelchSheetChange = true;
+                                    try { app!.EnableEvents = false; } catch { }
 
-                                    using var keyCell = SmartCom<Excel.Range>.Acquire(
-                                        () => (Excel.Range)wsW.Value!.Cells[rowIdx, snapshot.KeyAbsCol]);
+                                    foreach (var a in resp.Assigned)
+                                    {
+                                        if (a == null || string.IsNullOrWhiteSpace(a.NewId) || string.IsNullOrWhiteSpace(a.TempRowKey))
+                                            continue;
+                                        if (!snapshot.TempRowToExcelRow.TryGetValue(a.TempRowKey!, out var rowIdx))
+                                            continue;
 
-                                    try { if (keyCell != null) keyCell.Value!.Value2 = a.NewId; }
-                                    catch { try { if (keyCell != null) keyCell.Value!.Value2 = a.NewId; } catch { } }
+                                        using var keyCell = SmartCom<Excel.Range>.Acquire(
+                                            () => (Excel.Range)wsW.Value!.Cells[rowIdx, snapshot.KeyAbsCol]);
+
+                                        try { if (keyCell != null) keyCell.Value!.Value2 = a.NewId; }
+                                        catch { try { if (keyCell != null) keyCell.Value!.Value2 = a.NewId; } catch { } }
+                                    }
+                                }
+                                finally
+                                {
+                                    try { app!.EnableEvents = prevEnable; } catch { }
+                                    _squelchSheetChange = false;
                                 }
                                 return 0;
                             }).ConfigureAwait(false);
@@ -313,6 +332,7 @@ namespace XQLite.AddIn
                     }
                 }
 
+                // (E) 이제서야 Rename 시도
                 if (renamePairs.Count > 0 && XqlAddIn.Backend is IXqlBackend beRename)
                 {
                     string project = XqlConfig.Project ?? "default";
@@ -438,6 +458,8 @@ namespace XQLite.AddIn
         {
             try
             {
+                if (_squelchSheetChange) return; // 프로그램적 갱신은 무시
+
                 var sh = Sh as Excel.Worksheet; if (sh == null) return;
 
                 var sm = _sheet.GetOrCreateSheet(sh.Name);
@@ -458,6 +480,7 @@ namespace XQLite.AddIn
                 using var intersect = SmartCom<Excel.Range>.Wrap(SafeIntersect(target, data));
                 if (intersect?.Value == null) return;
 
+                // 항상 헤더/메타 우선 해석
                 var table = ResolveTableNameLocal(sh, sm);
                 var keyColName = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn!;
 
@@ -483,6 +506,10 @@ namespace XQLite.AddIn
                         string? colName = (hdrCell.Value.Value2 as string)?.Trim();
                         if (string.IsNullOrWhiteSpace(colName))
                             colName = XqlCommon.ColumnIndexToLetter(hdrCell.Value.Column);
+
+                        // 🔒 키 컬럼(id)은 절대 큐잉하지 않는다 (서버가 배정/관리)
+                        if (string.Equals(colName, keyColName, StringComparison.OrdinalIgnoreCase))
+                            continue;
 
                         int keyAbsCol = XqlSheet.FindKeyColumnAbsolute(header, sm.KeyColumn);
 
@@ -797,6 +824,7 @@ namespace XQLite.AddIn
             try { var v = c.Value?.Value2; return v ?? null; } catch { return null; }
         }
 
+        // 로컬 테이블명 해석(헤더/메타 우선, 폴백 시트명)
         private static string ResolveTableNameLocal(Excel.Worksheet ws, XqlSheet.Meta sm)
         {
             try
@@ -808,6 +836,9 @@ namespace XQLite.AddIn
             return string.IsNullOrWhiteSpace(sm.TableName) ? ws.Name : sm.TableName!;
         }
 
+        // ─────────────────────────────────────────────────────────────
+        // 펜딩 등록 래퍼 (프로젝트 포함)
+        // ─────────────────────────────────────────────────────────────
         private void EnqueuePendingRenameProjectAware(string project, string oldName, string newName)
         {
             try { _sync.EnqueuePendingRename(project, oldName, newName); } catch { }

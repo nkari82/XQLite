@@ -60,7 +60,6 @@ function dataPath(project: string) { ensureDir(DATA_DIR); return path.join(DATA_
 function adminPath(project: string) { ensureDir(DATA_DIR); return path.join(DATA_DIR, `${project}.admin.sqlite`); }
 function projectFromCtx(ctx: any): string | undefined {
   try {
-    // yoga의 WHATWG Headers 또는 일반 객체 모두 대응
     const h = ctx?.request?.headers;
     if (typeof h?.get === 'function') return h.get('x-project') ?? undefined;
     const raw = (h?.['x-project'] ?? h?.['X-Project'] ?? h?.['X-project']);
@@ -405,7 +404,6 @@ function computeSchemaHash(bundle: DBBundle): string {
 // 🔔 테이블 연산 후 강제 버전 증가 + 브로드캐스트
 function bumpAndBroadcast(bundle: DBBundle) {
   const rv = nextRowVersion(bundle);
-  // 이벤트가 없어도 max_row_version이 증가했음을 알리기 위해 publish
   publishEvents(bundle, Math.max(0, rv - BROADCAST_BACKSCAN)).catch(() => { });
 }
 
@@ -778,7 +776,7 @@ const resolvers = {
         name: c.name,
         type: sqlType(c.type),
         check: (c.check ?? '').trim(),
-        notNull: !!c.notNull,            // ← 추가
+        notNull: !!c.notNull,
       }));
       const exists = bundle.stmts.tableInfo(args.table).map(x => x.name);
       const existSet = new Set(exists);
@@ -965,9 +963,6 @@ const resolvers = {
         }
         bundle.db.exec(`ALTER TABLE ${escapeIdent(src)} RENAME TO ${escapeIdent(dst)}`);
         bundle.db.prepare(`UPDATE admin._row_state SET table_name=@dst WHERE table_name=@src`).run({ src, dst });
-        // 이벤트/감사로그는 과거 히스토리이므로 table_name은 유지(원한다면 아래 주석 해제로 리라이트 가능)
-        // bundle.db.prepare(`UPDATE admin._events SET table_name=@dst WHERE table_name=@src`).run({ src, dst });
-        // bundle.db.prepare(`UPDATE admin._audit_log SET table_name=@dst WHERE table_name=@src`).run({ src, dst });
         bundle.db.exec('COMMIT;');
 
         bumpAndBroadcast(bundle);
@@ -1130,7 +1125,6 @@ const resolvers = {
       const pk = info0.find(c => (c.pk | 0) > 0)?.name ?? 'id';
       keys.delete(pk);
       keys.delete('__row');
-      ensureColumns(bundle, args.table, Array.from(keys));
 
       const errors: string[] = [];
       const assigned: Array<{ table: string; temp_row_key: string | null; new_id: string }> = [];

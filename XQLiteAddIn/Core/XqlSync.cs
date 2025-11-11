@@ -35,7 +35,7 @@ namespace XQLite.AddIn
         public event Action<bool>? PullStateChanged;
 
         public long MaxRowVersion => Interlocked.Read(ref _maxRowVersionGlobal);
-        
+
         private long _lastGapPullSince = 0;
 
         private const int PENDING_JSON_MAX_BYTES = 2 * 1024 * 1024;
@@ -339,8 +339,6 @@ namespace XQLite.AddIn
 
                     try
                     {
-
-
                         var pr0 = await _backend.PullRows(0, _cts.Token).ConfigureAwait(false);
 
                         // ★ 부트스트랩 후에도 패치 적용(일부 서버/상황에서 데이터가 패치로만 오는 경우 방지)
@@ -996,13 +994,13 @@ namespace XQLite.AddIn
                     if (cols.Count == 0) return null;
                 }
 
+                // 서버가 보고한 실제 PK명
                 string pk = cols.FirstOrDefault(c => c.pk)?.name ?? key;
                 var ordered = new List<string> { pk };
                 ordered.AddRange(cols.Where(c => !c.pk).Select(c => c.name));
 
                 await OnExcelThreadAsync(() =>
                 {
-                    // ★ 리네임 이후에도 기존 시트명에 정확히 반영되도록 우선적으로 oldTable 기준 시트 탐색
                     string targetSheetName = forSheetName;
                     if (_sheet.TryGetSheetNameByTable(serverTableName, out var mappedSheet) && !string.IsNullOrWhiteSpace(mappedSheet))
                         targetSheetName = mappedSheet!;
@@ -1024,14 +1022,12 @@ namespace XQLite.AddIn
 
                     for (int i = 0; i < ordered.Count; i++)
                     {
-                        using var c = SmartCom<Excel.Range>.Acquire(
-                            () => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + i]);
+                        using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + i]);
                         try { if (c?.Value != null) c.Value!.Value2 = ordered[i]; } catch { }
                     }
                     for (int j = ordered.Count; j < Math.Max(ordered.Count, names0.Count); j++)
                     {
-                        using var c = SmartCom<Excel.Range>.Acquire(
-                            () => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + j]);
+                        using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + j]);
                         try { if (c?.Value != null) c.Value!.Value2 = ""; } catch { }
                     }
                     return 0;
@@ -1039,30 +1035,25 @@ namespace XQLite.AddIn
 
                 _sheet.EnsureColumns(forSheetName, ordered);
 
-                // ★ 부트스트랩 시점에도 시트↔테이블 매핑을 확정
+                // ✅ 메타에도 서버 PK를 기록해서 이후 UI/잠금/검증이 일관되게 동작
                 var m = _sheet.GetOrCreateSheet(forSheetName);
-                if (string.IsNullOrWhiteSpace(m.TableName))
-                    m.TableName = serverTableName;
+                m.TableName ??= serverTableName;
+                m.KeyColumn = string.IsNullOrWhiteSpace(m.KeyColumn) ? pk : m.KeyColumn; // 비어있으면 서버 PK로 설정
 
-                // 커스텀 프로퍼티로 영속
                 XqlSheet.SaveMetaToActiveWorkbookIfAny();
-
                 return (ordered, serverTableName);
             }
 
             table = ApplyAlias(table);
 
-            // 1) canonical(table) 우선
             var hit = await TryOneAsync(table, sheetName).ConfigureAwait(false);
             if (hit != null) return hit;
 
-            // 2) 폴백: 시트명(최초 커밋 전/메타 비어있는 경우)
             if (!string.Equals(sheetName, table, StringComparison.OrdinalIgnoreCase))
             {
                 hit = await TryOneAsync(sheetName, sheetName).ConfigureAwait(false);
                 if (hit != null) return hit;
             }
-
             return null;
         }
 
@@ -1087,7 +1078,6 @@ namespace XQLite.AddIn
                     XqlSheet.FindWorksheet(targetSheet) ??
                     XqlSheet.FindWorksheetByTable(table, out _) ??
                     XqlSheet.FindWorksheet(sheetName));
-
                 if (wsW?.Value == null) return 0;
 
                 using var batch = new ExcelBatchScope();
@@ -1101,7 +1091,19 @@ namespace XQLite.AddIn
                 int firstColAbs = hdr.Value.Column;
                 int lastColAbs = firstColAbs + colCount - 1;
 
-                // 1) 데이터 영역 클리어(기존 그대로)
+                // ── 인덱스 맵 및 실제 PK명 결정(헤더 첫 칼럼이 PK)
+                var idx = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < header.Count; i++) idx[header[i]] = i;
+
+                string keyName = header.Count > 0 ? header[0] : "id"; // ✅ 실제 PK명
+                if (!_sheet.TryGetSheet(targetSheet, out var sm) || string.IsNullOrWhiteSpace(sm.KeyColumn))
+                {
+                    // 시트 메타에 키가 없으면 헤더 기준으로 메타도 보정
+                    var meta = _sheet.GetOrCreateSheet(targetSheet);
+                    meta.KeyColumn = keyName;
+                }
+
+                // 1) 데이터 영역 클리어 — ✅ PK열은 절대 지우지 않음
                 Excel.Range? clearRange = null;
                 try
                 {
@@ -1118,12 +1120,10 @@ namespace XQLite.AddIn
                             try
                             {
                                 int absCol = firstColAbs + i;
-                                using var lastCell = SmartCom<Excel.Range>.Acquire(
-                                    () => (Excel.Range)wsW.Value.Cells[wsW.Value.Rows.Count, absCol]);
+                                using var lastCell = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[wsW.Value.Rows.Count, absCol]);
                                 if (lastCell?.Value == null) continue;
 
-                                using var hit2 = SmartCom<Excel.Range>.Acquire(
-                                    () => (Excel.Range)lastCell.Value.End[Excel.XlDirection.xlUp]);
+                                using var hit2 = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)lastCell.Value.End[Excel.XlDirection.xlUp]);
                                 if (hit2?.Value == null) continue;
 
                                 if (hit2.Value.Row >= firstDataRow && hit2.Value.Row > lastData)
@@ -1144,14 +1144,37 @@ namespace XQLite.AddIn
 
                 if (clearRange != null)
                 {
-                    try { clearRange.ClearContents(); } catch { try { clearRange.Value2 = null; } catch { } }
+                    try
+                    {
+                        if (!idx.TryGetValue(keyName, out var keyCol0)) keyCol0 = -1;
+
+                        if (keyCol0 < 0)
+                        {
+                            clearRange.ClearContents();
+                        }
+                        else
+                        {
+                            int keyAbsCol = firstColAbs + keyCol0;
+
+                            if (keyAbsCol > firstColAbs)
+                            {
+                                var tl = (Excel.Range)wsW.Value.Cells[firstDataRow, firstColAbs];
+                                var br = (Excel.Range)wsW.Value.Cells[Math.Max(firstDataRow, clearRange.Row + clearRange.Rows.Count - 1), keyAbsCol - 1];
+                                try { wsW.Value.Range[tl, br].ClearContents(); } catch { try { wsW.Value.Range[tl, br].Value2 = null; } catch { } }
+                            }
+                            if (keyAbsCol < lastColAbs)
+                            {
+                                var tl = (Excel.Range)wsW.Value.Cells[firstDataRow, keyAbsCol + 1];
+                                var br = (Excel.Range)wsW.Value.Cells[Math.Max(firstDataRow, clearRange.Row + clearRange.Rows.Count - 1), lastColAbs];
+                                try { wsW.Value.Range[tl, br].ClearContents(); } catch { try { wsW.Value.Range[tl, br].Value2 = null; } catch { } }
+                            }
+                            // PK열은 유지
+                        }
+                    }
+                    catch { try { clearRange.Value2 = null; } catch { } }
                 }
 
-                // 2) 인덱스 맵
-                var idx = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                for (int i = 0; i < header.Count; i++) idx[header[i]] = i;
-
-                // 3) rows를 2D 배열로 만들어 한 번에 씀 (행 >= 1일 때만)
+                // 2) rows를 2D로 만들어 한 번에 기록
                 var writeRows = rows.Where(p => !p.Deleted).ToList();
                 if (writeRows.Count > 0)
                 {
@@ -1161,16 +1184,15 @@ namespace XQLite.AddIn
                     {
                         var p = writeRows[r];
 
-                        // id 컬럼
-                        if (idx.TryGetValue("id", out int idCol0))
+                        // ✅ PK 칼럼 채우기: RowKey 우선, 없으면 셀 딕셔너리에서 keyName 찾기
+                        if (idx.TryGetValue(keyName, out int keyCol0))
                         {
-                            data[r, idCol0] = p.RowKey ?? (p.Cells.TryGetValue("id", out var idv) ? idv : null);
+                            data[r, keyCol0] = p.RowKey ?? (p.Cells.TryGetValue(keyName, out var kv) ? kv : null);
                         }
 
-                        // 나머지 컬럼
                         foreach (var kv in p.Cells)
                         {
-                            if (kv.Key.Equals("id", StringComparison.OrdinalIgnoreCase)) continue;
+                            if (kv.Key.Equals(keyName, StringComparison.OrdinalIgnoreCase)) continue;
                             if (!idx.TryGetValue(kv.Key, out int ci)) continue;
                             data[r, ci] = kv.Value;
                         }
@@ -1180,19 +1202,16 @@ namespace XQLite.AddIn
                     using var bottomRight = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[firstDataRow + writeRows.Count - 1, lastColAbs]);
                     using var destRange = SmartCom<Excel.Range>.Wrap(wsW.Value.Range[topLeft.Value, bottomRight.Value]);
 
-                    // 한 방에 써준다
                     destRange.Value!.Value2 = data;
-
-                    // UsedRange 강제 갱신(일부 Excel에서 표시 갱신 보장)
                     try { _ = wsW.Value.UsedRange.Address[true, true, Excel.XlReferenceStyle.xlA1, false]; } catch { }
                 }
 
-                // 4) UI/메타 정리
-                var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);
-                if (string.IsNullOrWhiteSpace(sm.TableName))
-                    sm.TableName = table;
+                // 3) 메타/UI 정리
+                var smeta = _sheet.GetOrCreateSheet(wsW.Value.Name);
+                smeta.TableName ??= table;
+                if (string.IsNullOrWhiteSpace(smeta.KeyColumn)) smeta.KeyColumn = keyName;
 
-                XqlSheetView.ApplyHeaderUi(wsW.Value, hdr.Value, sm, withValidation: true);
+                XqlSheetView.ApplyHeaderUi(wsW.Value, hdr.Value, smeta, withValidation: true);
                 XqlSheet.SetHeaderMarker(wsW.Value, hdr.Value);
 
                 XqlSheet.SetWsProp(wsW.Value, XqlSheet.WS_PROP_TABLE, table);
