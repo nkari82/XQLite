@@ -600,8 +600,6 @@ async function publishEvents(bundle: DBBundle, since: number) {
 }
 
 // ────────────────────────────────────────────────────────────
-// Resolvers
-// ────────────────────────────────────────────────────────────
 const resolvers = {
   JSON: GraphQLJSON,
 
