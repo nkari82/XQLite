@@ -38,6 +38,8 @@ namespace XQLite.AddIn
 
         private long _lastGapPullSince = 0;
 
+        private readonly Dictionary<string, string?> _lastCommittedCellValue = new(StringComparer.Ordinal);
+
         private const int PENDING_JSON_MAX_BYTES = 2 * 1024 * 1024;
 
         public XqlSync(IXqlBackend backend, XqlSheet sheet, int pushIntervalMs = 2000, int pullIntervalMs = 10000)
@@ -71,7 +73,7 @@ namespace XQLite.AddIn
                     await Task.Delay(200).ConfigureAwait(false);
                     await PullSince(0).ConfigureAwait(false);
                 }
-                catch { /* ignore */ }
+                catch { }
             });
         }
 
@@ -107,7 +109,7 @@ namespace XQLite.AddIn
             public PendingKind Kind;
             // 공통
             public string Table = "";
-            public string? Project;  // ★ project-aware(영속만, 호출은 헤더 기반)
+            public string? Project;  // project-aware(영속만, 호출은 헤더 기반)
             public DateTime Utc = DateTime.UtcNow;
             public int Retry; // 실패 재큐 횟수(진단용)
             // SetCell
@@ -139,7 +141,9 @@ namespace XQLite.AddIn
             if (string.IsNullOrWhiteSpace(table)) return table;
             string cur = table;
             int guard = 0;
-            while (_tableAlias.TryGetValue(cur, out var next) && !string.IsNullOrWhiteSpace(next) && !string.Equals(next, cur, StringComparison.Ordinal))
+            while (_tableAlias.TryGetValue(cur, out var next) &&
+                   !string.IsNullOrWhiteSpace(next) &&
+                   !string.Equals(next, cur, StringComparison.Ordinal))
             {
                 cur = next;
                 if (++guard > 8) break; // 사이클 가드
@@ -278,7 +282,7 @@ namespace XQLite.AddIn
                             if (ui2.needs)
                             {
                                 var hdrInfo2 = await EnsureHeaderFromServerAsync(ui2.sheetName, ui2.table, ui2.key, allowCreate: false)
-                                                        .ConfigureAwait(false);
+                                                            .ConfigureAwait(false);
                                 if (hdrInfo2 != null)
                                 {
                                     var (header2, serverTable2) = hdrInfo2.Value;
@@ -341,7 +345,7 @@ namespace XQLite.AddIn
                     {
                         var pr0 = await _backend.PullRows(0, _cts.Token).ConfigureAwait(false);
 
-                        // ★ 부트스트랩 후에도 패치 적용(일부 서버/상황에서 데이터가 패치로만 오는 경우 방지)
+                        // 부트스트랩 후에도 패치 적용
                         var filtered0 = FilterPatchesByTableVersion(pr0?.Patches, pr0?.MaxByTable, _maxRowVersionByTable, ApplyAlias);
                         if (filtered0 is { Count: > 0 })
                         {
@@ -403,7 +407,7 @@ namespace XQLite.AddIn
         private readonly ConcurrentQueue<PendingItem> _pendingQueue = new();
         // SetCell 최적화: key = table\nrowKey\ncolumn → last canonical value
         private readonly ConcurrentDictionary<string, string?> _lastPendingSetCell = new(StringComparer.Ordinal);
-        // 전송 중 중복 제어(선택적)
+        // 전송 중 중복 제어
         private readonly ConcurrentDictionary<string, byte> _inflightKeys = new(StringComparer.Ordinal);
 
         private readonly SemaphoreSlim _pushSem = new(1, 1);
@@ -440,7 +444,6 @@ namespace XQLite.AddIn
         private CancellationTokenSource _cts = new();
 
         private const string STATE_KEY_MAX_BY_TABLE = "last_max_row_version_by_table";
-        // 통합 펜딩 영속 키(.xql_state)
         private const string STATE_KEY_PENDING_JSON = "pending_json";
         private const string STATE_KEY_PENDING_SINCE = "pending_since_utc";
 
@@ -482,7 +485,7 @@ namespace XQLite.AddIn
         public void InitPersistentState(string workbookFullName, string? project = null)
         {
             _workbookFullName = workbookFullName;
-            _maxRowVersionByTable.Clear(); // 워크북 전환시 잔여 제거
+            _maxRowVersionByTable.Clear();
             _tableAlias.Clear();
 
             var wbName = Path.GetFileNameWithoutExtension(workbookFullName) ?? "wb";
@@ -543,7 +546,7 @@ namespace XQLite.AddIn
                 Interlocked.Exchange(ref _maxRowVersionGlobal, Math.Max(_maxRowVersionGlobal, _state.LastMaxRowVersion));
             }
 
-            // ★ 통합 펜딩 복구
+            // 통합 펜딩 복구
             if (loaded.TryGetValue(STATE_KEY_PENDING_JSON, out var pj) && !string.IsNullOrWhiteSpace(pj))
             {
                 try
@@ -564,15 +567,14 @@ namespace XQLite.AddIn
                             ClientRowKey = t.Value<string>("cr"),
                             Retry = t.Value<int?>("ry") ?? 0,
                             Utc = t.Value<DateTime?>("u") ?? DateTime.UtcNow,
-                            Project = t.Value<string>("p") // ← project 복구(구버전 JSON엔 없을 수 있음)
+                            Project = t.Value<string>("p")
                         };
-                        // SetCell의 마지막 값 캐시도 복구(가능한 경우)
                         if (p.Kind == PendingKind.SetCell && p.RowKey != null && p.Column != null)
                         {
-                            var k = CompoundKey(p);
-                            _lastPendingSetCell[k] = XqlCommon.Canonicalize(p.Value);
+                            var k2 = CompoundKey(p);
+                            _lastPendingSetCell[k2] = XqlCommon.Canonicalize(p.Value);
                         }
-                        _pendingQueue.Enqueue(Aliasify(p)); // 복구시에도 별칭 정규화
+                        _pendingQueue.Enqueue(Aliasify(p));
                     }
                 }
                 catch { }
@@ -599,7 +601,7 @@ namespace XQLite.AddIn
                 catch { }
             });
 
-            if (_lastPendingSetCell.Count > 200_000) // 환경에 맞게 상수 조정
+            if (_lastPendingSetCell.Count > 200_000)
             {
                 _lastPendingSetCell.Clear();
             }
@@ -627,7 +629,7 @@ namespace XQLite.AddIn
                 {
                     ["k"] = p.Kind.ToString(),
                     ["t"] = p.Table,
-                    ["p"] = p.Project, // ★ project 포함
+                    ["p"] = p.Project,
                     ["r"] = p.RowKey,
                     ["c"] = p.Column,
                     ["v"] = p.Value == null ? null : JToken.FromObject(p.Value),
@@ -649,11 +651,9 @@ namespace XQLite.AddIn
 
                 var arr = SerializePendingsToJson();
 
-                // 사이즈 가드
                 var bytes = System.Text.Encoding.UTF8.GetByteCount(arr.ToString(Newtonsoft.Json.Formatting.None));
                 if (bytes > PENDING_JSON_MAX_BYTES)
                 {
-                    // 오래된 것부터 절반 버리기
                     var drop = Math.Max(0, arr.Count / 2);
                     for (int i = 0; i < drop; i++) arr.RemoveAt(0);
                 }
@@ -723,7 +723,7 @@ namespace XQLite.AddIn
                 if (!_pushSem.Wait(0)) return;
                 _ = Task.Run(async () =>
                 {
-                    try { await FlushPendingsCore(processTableOpsFirst: false); }
+                    try { await FlushPendingsCore(processTableOpsFirst: true); }
                     catch (Exception ex) { PushConflict(Conflict.System("pending.core", ex.Message)); }
                     finally { _pushSem.Release(); }
                 });
@@ -757,7 +757,6 @@ namespace XQLite.AddIn
             }
         }
 
-        // 실제 플러시
         private async Task<int> FlushPendingsCore(bool processTableOpsFirst)
         {
             try
@@ -773,7 +772,7 @@ namespace XQLite.AddIn
                 }
                 while (!_pendingQueue.IsEmpty && XqlCommon.NowMs() < deadline);
 
-                PersistPendings(); // 처리 후 스냅샷 저장
+                PersistPendings();
                 return 1;
             }
             catch (Exception ex)
@@ -785,26 +784,23 @@ namespace XQLite.AddIn
 
         private async Task<int> ProcessPendingOnce(int maxBatch, bool processTableOpsFirst)
         {
-            // 1) 드레인
             var pulled = new List<PendingItem>(Math.Min(maxBatch * 2, 4096));
             for (int i = 0; i < maxBatch && _pendingQueue.TryDequeue(out var p); i++)
-                pulled.Add(Aliasify(p));
+                pulled.Add(p);
             if (pulled.Count == 0) return 0;
 
-            // 2) 우선순위(옵션)
             IEnumerable<PendingItem> ordered = pulled;
             if (processTableOpsFirst)
-                ordered = pulled.OrderBy(p => p.Kind == PendingKind.SetCell ? 1 : 0); // Rename/Drop → SetCell
+                ordered = pulled.OrderBy(p => p.Kind == PendingKind.SetCell ? 1 : 0);
 
-            // 3) SetCell last-write-wins 집약 + inflight 중복회피
-            var setMap = new Dictionary<string, PendingItem>(StringComparer.Ordinal);
+            var setRaw = new Dictionary<string, PendingItem>(StringComparer.Ordinal);
             var tableOps = new List<PendingItem>();
             foreach (var p in ordered)
             {
                 if (p.Kind == PendingKind.SetCell && p.RowKey != null && p.Column != null)
                 {
-                    var key = CompoundKey(p);
-                    setMap[key] = p; // 마지막 값 우선
+                    var key0 = CompoundKey(p);
+                    setRaw[key0] = p;
                 }
                 else
                 {
@@ -812,10 +808,13 @@ namespace XQLite.AddIn
                 }
             }
 
-            // 4) 테이블 연산 먼저 처리 (헤더 기반 호출)
             int totalDone = 0;
             foreach (var op in tableOps)
             {
+                op.Table = ApplyAlias(op.Table);
+                if (!string.IsNullOrWhiteSpace(op.NewTable))
+                    op.NewTable = ApplyAlias(op.NewTable!);
+
                 bool ok = false;
                 try
                 {
@@ -826,7 +825,6 @@ namespace XQLite.AddIn
 
                         _sheet.TryGetSheetNameByTable(op.Table, out var prevSheetName);
 
-                        // 낙관적 로컬 갱신
                         try
                         {
                             if (_sheet.TryGetSheet(newTable, out var metaNew))
@@ -839,13 +837,11 @@ namespace XQLite.AddIn
                         }
                         catch { }
 
-                        // 서버 rename (헤더 기반 → project 인자 불필요)
                         ok = await _backend.TryRenameTable(oldTable, newTable, _cts.Token).ConfigureAwait(false);
 
                         if (!ok)
                         {
                             XqlLog.Warn($"renameTable failed: {oldTable} -> {newTable}");
-                            // 롤백
                             try
                             {
                                 if (_sheet.TryGetSheet(oldTable, out var metaOld))
@@ -863,7 +859,6 @@ namespace XQLite.AddIn
                         }
                         else
                         {
-                            // 성공 시 별칭 및 버전 정리
                             _tableAlias[oldTable] = newTable;
                             _maxRowVersionByTable.TryRemove(oldTable, out _);
                             PersistState();
@@ -898,7 +893,31 @@ namespace XQLite.AddIn
                 }
             }
 
-            // 5) SetCell 묶어서 전송
+            var setMap = new Dictionary<string, PendingItem>(StringComparer.Ordinal);
+            foreach (var kvPre in setRaw)
+            {
+                var p0 = kvPre.Value;
+                var aliasedTable = ApplyAlias(p0.Table);
+                if (!string.Equals(aliasedTable, p0.Table, StringComparison.Ordinal))
+                {
+                    p0 = new PendingItem
+                    {
+                        Kind = p0.Kind,
+                        Table = aliasedTable,
+                        RowKey = p0.RowKey,
+                        Column = p0.Column,
+                        Value = p0.Value,
+                        Project = p0.Project,
+                        NewTable = p0.NewTable,
+                        ClientRowKey = p0.ClientRowKey,
+                        Retry = p0.Retry,
+                        Utc = p0.Utc
+                    };
+                }
+                var kFinal = CompoundKey(p0);
+                setMap[kFinal] = p0;
+            }
+
             if (setMap.Count > 0)
             {
                 var toSend = new List<EditCell>(setMap.Count);
@@ -907,8 +926,8 @@ namespace XQLite.AddIn
                     var p = kv.Value;
                     var key = kv.Key;
                     var norm = XqlCommon.Canonicalize(p.Value);
-                    if (_inflightKeys.ContainsKey(key)) continue; // 현재 전송중이면 스킵(다음 라운드)
-                    if (_lastPushedLru.TryGetValue(key, out var ent) && ent.val == norm) continue; // 이미 같은 값 보냈음
+                    if (_inflightKeys.ContainsKey(key)) continue;
+                    if (_lastPushedLru.TryGetValue(key, out var ent) && ent.val == norm) continue;
 
                     toSend.Add(new EditCell(p.Table, p.RowKey!, p.Column!, p.Value));
                     _inflightKeys.TryAdd(key, 1);
@@ -942,7 +961,6 @@ namespace XQLite.AddIn
                     }
                     catch (OperationCanceledException)
                     {
-                        // 모두 재큐
                         foreach (var p in setMap.Values) _pendingQueue.Enqueue(p);
                     }
                     catch (Exception ex)
@@ -953,26 +971,23 @@ namespace XQLite.AddIn
                     }
                     finally
                     {
-                        // 인플라이트 해제
                         foreach (var kv2 in setMap)
                             _inflightKeys.TryRemove(kv2.Key, out _);
                     }
 
                     if (success)
                     {
-                        // 성공시 LRU 갱신 + totalDone 증가
                         foreach (var kv3 in setMap)
                         {
                             var p = kv3.Value;
                             SetLastSentValue(kv3.Key, XqlCommon.Canonicalize(p.Value));
-                            _lastPendingSetCell.TryRemove(kv3.Key, out _); // ★ 추가
+                            _lastPendingSetCell.TryRemove(kv3.Key, out _);
                             totalDone++;
                         }
                     }
                 }
             }
 
-            // 처리 후 잔여를 즉시 스냅샷(상단 FlushPendingsCore에서 PersistPendings 호출)
             return totalDone;
         }
 
@@ -994,7 +1009,6 @@ namespace XQLite.AddIn
                     if (cols.Count == 0) return null;
                 }
 
-                // 서버가 보고한 실제 PK명
                 string pk = cols.FirstOrDefault(c => c.pk)?.name ?? key;
                 var ordered = new List<string> { pk };
                 ordered.AddRange(cols.Where(c => !c.pk).Select(c => c.name));
@@ -1035,10 +1049,9 @@ namespace XQLite.AddIn
 
                 _sheet.EnsureColumns(forSheetName, ordered);
 
-                // ✅ 메타에도 서버 PK를 기록해서 이후 UI/잠금/검증이 일관되게 동작
                 var m = _sheet.GetOrCreateSheet(forSheetName);
                 m.TableName ??= serverTableName;
-                m.KeyColumn = string.IsNullOrWhiteSpace(m.KeyColumn) ? pk : m.KeyColumn; // 비어있으면 서버 PK로 설정
+                m.KeyColumn = string.IsNullOrWhiteSpace(m.KeyColumn) ? pk : m.KeyColumn;
 
                 XqlSheet.SaveMetaToActiveWorkbookIfAny();
                 return (ordered, serverTableName);
@@ -1059,7 +1072,6 @@ namespace XQLite.AddIn
 
         public async Task FlushUpsertsNow(bool force = false)
         {
-            // 호환 API — 통합 플러시로 위임
             await FlushAllPendingsNowAsync(processTableOpsFirst: false).ConfigureAwait(false);
         }
 
@@ -1091,19 +1103,16 @@ namespace XQLite.AddIn
                 int firstColAbs = hdr.Value.Column;
                 int lastColAbs = firstColAbs + colCount - 1;
 
-                // ── 인덱스 맵 및 실제 PK명 결정(헤더 첫 칼럼이 PK)
                 var idx = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < header.Count; i++) idx[header[i]] = i;
 
-                string keyName = header.Count > 0 ? header[0] : "id"; // ✅ 실제 PK명
+                string keyName = header.Count > 0 ? header[0] : "id";
                 if (!_sheet.TryGetSheet(targetSheet, out var sm) || string.IsNullOrWhiteSpace(sm.KeyColumn))
                 {
-                    // 시트 메타에 키가 없으면 헤더 기준으로 메타도 보정
                     var meta = _sheet.GetOrCreateSheet(targetSheet);
                     meta.KeyColumn = keyName;
                 }
 
-                // 1) 데이터 영역 클리어 — ✅ PK열은 절대 지우지 않음
                 Excel.Range? clearRange = null;
                 try
                 {
@@ -1168,13 +1177,11 @@ namespace XQLite.AddIn
                                 var br = (Excel.Range)wsW.Value.Cells[Math.Max(firstDataRow, clearRange.Row + clearRange.Rows.Count - 1), lastColAbs];
                                 try { wsW.Value.Range[tl, br].ClearContents(); } catch { try { wsW.Value.Range[tl, br].Value2 = null; } catch { } }
                             }
-                            // PK열은 유지
                         }
                     }
                     catch { try { clearRange.Value2 = null; } catch { } }
                 }
 
-                // 2) rows를 2D로 만들어 한 번에 기록
                 var writeRows = rows.Where(p => !p.Deleted).ToList();
                 if (writeRows.Count > 0)
                 {
@@ -1184,7 +1191,6 @@ namespace XQLite.AddIn
                     {
                         var p = writeRows[r];
 
-                        // ✅ PK 칼럼 채우기: RowKey 우선, 없으면 셀 딕셔너리에서 keyName 찾기
                         if (idx.TryGetValue(keyName, out int keyCol0))
                         {
                             data[r, keyCol0] = p.RowKey ?? (p.Cells.TryGetValue(keyName, out var kv) ? kv : null);
@@ -1206,7 +1212,6 @@ namespace XQLite.AddIn
                     try { _ = wsW.Value.UsedRange.Address[true, true, Excel.XlReferenceStyle.xlA1, false]; } catch { }
                 }
 
-                // 3) 메타/UI 정리
                 var smeta = _sheet.GetOrCreateSheet(wsW.Value.Name);
                 smeta.TableName ??= table;
                 if (string.IsNullOrWhiteSpace(smeta.KeyColumn)) smeta.KeyColumn = keyName;
@@ -1267,7 +1272,7 @@ namespace XQLite.AddIn
                 if (ev.MaxByTable is { Count: > 0 })
                 {
                     foreach (var kv in ev.MaxByTable)
-                        _maxRowVersionByTable.AddOrUpdate(ApplyAlias(kv.Key), kv.Value, (_, __) => Math.Max(__, kv.Value));
+                        _maxRowVersionByTable.AddOrUpdate(ApplyAlias(kv.Key), kv.Value, (_, oldv) => Math.Max(oldv, kv.Value));
 
                     var maxAmongTables = _maxRowVersionByTable.Count > 0 ? _maxRowVersionByTable.Values.Max() : 0;
                     if (maxAmongTables > 0)
@@ -1318,10 +1323,10 @@ namespace XQLite.AddIn
                     long cur;
                     do
                     {
-                        cur = System.Threading.Volatile.Read(ref globalMax);
+                        cur = Volatile.Read(ref globalMax);
                         if (best <= cur) break;
                     }
-                    while (System.Threading.Interlocked.CompareExchange(ref globalMax, best, cur) != cur);
+                    while (Interlocked.CompareExchange(ref globalMax, best, cur) != cur);
                 }
             }
             catch { }
@@ -1343,7 +1348,7 @@ namespace XQLite.AddIn
             IReadOnlyList<RowPatch>? patches,
             IReadOnlyDictionary<string, long>? incomingMaxByTable,
             ConcurrentDictionary<string, long> localMaxByTable,
-            Func<string, string>? alias = null) // ← 추가
+            Func<string, string>? alias = null)
         {
             if (patches == null || patches.Count == 0) return patches;
             if (incomingMaxByTable == null || incomingMaxByTable.Count == 0) return patches;
@@ -1359,7 +1364,6 @@ namespace XQLite.AddIn
             return keep;
         }
 
-
         private static void InterlockedMax(ref long target, long value)
         {
             long initial, computed;
@@ -1371,7 +1375,5 @@ namespace XQLite.AddIn
             }
             while (Interlocked.CompareExchange(ref target, computed, initial) != initial);
         }
-
-        // (프로젝트 인자 기반 백엔드 호출 제거됨 — 헤더 기반 단일 API 사용)
     }
 }

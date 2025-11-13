@@ -1,6 +1,6 @@
 ﻿// XqlGqlBackend.cs (async-first, per-table max_row_version 지원 + 하위호환)
 // - rows/events/upserts 에서 max_by_table(JSON map) 선택적으로 수신
-// - 스냅샷은 rowsSnapshotV2(table:String!) 사용: [{ id, row_version, deleted, cells{...} }]
+// - 스냅샷은 rowsSnapshot(table:String!) 사용: [{ id, row_version, deleted, cells{...} }]
 // - project는 헤더 x-project 로 전달하므로 질의 변수에 project 인자 불필요
 
 using GraphQL;
@@ -12,6 +12,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Reactive.Linq; // Subscribe(Action,Action,Action) 확장 사용
+using static XQLite.AddIn.XqlCommon;
 
 namespace XQLite.AddIn
 {
@@ -207,7 +209,6 @@ namespace XQLite.AddIn
 
         private const int HB_TTL_MS = 10_000;
 
-
         // ── 생성자 ───────────────────────────────────────────────────────────
         internal XqlGqlBackend(string httpEndpoint, string? apiKey, string? project = null, int heartbeatSec = 3)
         {
@@ -243,14 +244,14 @@ namespace XQLite.AddIn
                 _http.HttpClient.DefaultRequestHeaders.Add("x-api-key", apiKey);
                 _ws.HttpClient.DefaultRequestHeaders.Add("x-api-key", apiKey);
             }
-            
+
             const string H = "x-project";
             try
             {
-                if (_http.HttpClient.DefaultRequestHeaders.Contains(H)) 
+                if (_http.HttpClient.DefaultRequestHeaders.Contains(H))
                     _http.HttpClient.DefaultRequestHeaders.Remove(H);
 
-                if (_ws.HttpClient.DefaultRequestHeaders.Contains(H)) 
+                if (_ws.HttpClient.DefaultRequestHeaders.Contains(H))
                     _ws.HttpClient.DefaultRequestHeaders.Remove(H);
 
                 _http.HttpClient.DefaultRequestHeaders.Add(H, prj);
@@ -370,7 +371,7 @@ namespace XQLite.AddIn
         // ── Sync ─────────────────────────────────────────────────────────────
         public async Task<PullResult> PullRows(long since, CancellationToken ct = default)
         {
-            var since32 = (int)XqlCommon.Clamp(since, int.MinValue, int.MaxValue);
+            var since32 = (int)Clamp(since, int.MinValue, int.MaxValue);
             var req = new GraphQLRequest { Query = Q_PULL, Variables = new { since = since32 } };
             var resp = await SendQuerySafeAsync<JObject>(req, ct).ConfigureAwait(false);
             return ParsePull(resp.Data);
@@ -382,7 +383,7 @@ namespace XQLite.AddIn
 
             // 마지막 본 버전 기준으로 보정
             var start = Math.Max(since, Interlocked.Read(ref _lastSeenVersion));
-            var since32 = (int)XqlCommon.Clamp(start, int.MinValue, int.MaxValue);
+            var since32 = (int)Clamp(start, int.MinValue, int.MaxValue);
             var req = new GraphQLRequest { Query = SUB_ROWS, Variables = new { since = (int?)since32 } };
 
             var observable = _ws.CreateSubscriptionStream<JObject>(req);
@@ -435,7 +436,7 @@ namespace XQLite.AddIn
         {
             try
             {
-                var req = new GraphQLRequest { Query = MUT_PRESENCE, Variables = new { n = nickname, s = sheet, c = cell } };
+                var req = new GraphQLRequest { Query = MUT_PRESENCE, Variables = new { n = nickname, s = string.IsNullOrWhiteSpace(sheet) ? null : sheet!.Trim(), c = string.IsNullOrWhiteSpace(cell) ? null : cell!.Trim() } };
                 var resp = await SendMutationSafeAsync<PresenceTouchMutation>(req, ct).ConfigureAwait(false);
                 if (resp.Data?.presenceTouch?.ok != true)
                     throw new Exception("presenceTouch failed");
@@ -588,7 +589,7 @@ namespace XQLite.AddIn
             {
                 var obj = new Dictionary<string, object?>(StringComparer.Ordinal);
                 foreach (var kv in row)
-                    obj[kv.Key] = XqlCommon.ValueToString(kv.Value);
+                    obj[kv.Key] = ValueToString(kv.Value);
                 return (object)obj;
             }).ToList();
 
@@ -605,7 +606,7 @@ namespace XQLite.AddIn
                 var req = new GraphQLRequest { Query = Q_ROWS_SNAPSHOT, Variables = new { t = table } };
                 var resp = await SendQuerySafeAsync<JObject>(req, ct).ConfigureAwait(false);
 
-                var arr = resp.Data?["rowsSnapshotV2"] as JArray;
+                var arr = resp.Data?["rowsSnapshot"] as JArray;
                 var list = new List<RowPatch>();
                 if (arr == null || arr.Count == 0) return list;
 
@@ -641,13 +642,20 @@ namespace XQLite.AddIn
 
         public async Task<UpsertResult> UpsertCells(IEnumerable<EditCell> cells, CancellationToken ct = default)
         {
-            var payload = cells.Select(c => new
-            {
-                table = c.Table,
-                row_key = XqlCommon.ValueToString(c.RowKey) ?? "",
-                column = c.Column,
-                value = XqlCommon.ValueToString(c.Value)
-            }).ToArray();
+            // ⚠ 빈 테이블/컬럼은 상위(XqlSync)에서 걸러지지만, 여기서도 한 번 더 방어
+            var payload = cells
+                .Where(c => c != null && !string.IsNullOrWhiteSpace(c.Table) && !string.IsNullOrWhiteSpace(c.Column))
+                .Select(c => new
+                {
+                    table = c.Table.Trim(),
+                    row_key = (ValueToString(c.RowKey) ?? "").Trim(), // ""면 서버가 신규로 처리 가능
+                    column = c.Column.Trim(),
+                    value = ValueToString(c.Value) // 서버는 string|null 허용
+                })
+                .ToArray();
+
+            if (payload.Length == 0)
+                return new UpsertResult { MaxRowVersion = 0, Errors = null, Conflicts = null, Assigned = null, MaxByTable = null };
 
             var req = new GraphQLRequest { Query = MUT_UPSERT_CELLS, Variables = new { cells = payload } };
             var resp = await SendMutationSafeAsync<JObject>(req, ct).ConfigureAwait(false);

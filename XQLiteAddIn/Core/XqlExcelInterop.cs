@@ -56,9 +56,12 @@ namespace XQLite.AddIn
                 if (!string.IsNullOrEmpty(full))
                     _sync.InitPersistentState(full!, XqlConfig.Project);
             }
-            catch { /* ignore */ }
+            catch { }
 
             try { XqlAddIn.App!.EnableEvents = true; } catch { }
+
+            // 자동 푸시/풀 타이머 및 구독 활성화
+            try { _sync.Start(); } catch { }
 
             HookExcelEvents();
         }
@@ -113,9 +116,19 @@ namespace XQLite.AddIn
 
         private void UnhookExcelEvents()
         {
-            if (!_eventsHooked) { ClearDelegateRefs(); return; }
+            if (!_eventsHooked)
+            {
+                ClearDelegateRefs();
+                return;
+            }
+
             var app = XqlAddIn.App;
-            if (app == null) { ClearDelegateRefs(); _eventsHooked = false; return; }
+            if (app == null)
+            {
+                ClearDelegateRefs();
+                _eventsHooked = false;
+                return;
+            }
 
             try
             {
@@ -130,7 +143,7 @@ namespace XQLite.AddIn
                 if (_ehSheetBeforeDelete != null) app.SheetBeforeDelete -= _ehSheetBeforeDelete;
                 if (_ehWorkbookNewSheet != null) app.WorkbookNewSheet -= _ehWorkbookNewSheet;
             }
-            catch { /* ignore */ }
+            catch { }
             finally
             {
                 ClearDelegateRefs();
@@ -161,6 +174,7 @@ namespace XQLite.AddIn
             {
                 var renamePairs = new List<(string oldTable, string newTable, string sheetName)>();
 
+                // (A) 워크북 전체 시트에서 테이블명/시트명 차이 감지
                 await OnExcelThreadAsync(() =>
                 {
                     using var wbW = SmartCom<Excel.Workbook>.Wrap(XqlAddIn.App!.ActiveWorkbook);
@@ -187,13 +201,15 @@ namespace XQLite.AddIn
                             if (!string.Equals(sm.TableName, sheetNameNow, StringComparison.Ordinal))
                                 renamePairs.Add((sm.TableName, sheetNameNow, sheetNameNow));
                         }
-                        catch { /* continue */ }
+                        catch { }
                     }
                     return 0;
                 }).ConfigureAwait(false);
 
+                // (B) 스키마 정합성 확보
                 await EnsureActiveSheetSchema().ConfigureAwait(false);
 
+                // (C) 신규행 스냅샷 (id 비어있는 행만 UpsertRows로 처리)
                 var snapshot = await OnExcelThreadAsync(() =>
                 {
                     var ret = new
@@ -280,7 +296,7 @@ namespace XQLite.AddIn
                     };
                 }).ConfigureAwait(false);
 
-                // (D) 신규행 Upsert
+                // (D) 신규행 UpsertRows
                 if (!string.IsNullOrEmpty(snapshot.SheetName) && snapshot.Rows.Count > 0)
                 {
                     if (XqlAddIn.Backend is IXqlBackend beUpsert)
@@ -289,7 +305,7 @@ namespace XQLite.AddIn
                         if (resp?.Errors is { Count: > 0 })
                             XqlLog.Warn("Commit errors (upsertRows): " + string.Join("; ", resp.Errors));
 
-                        // Assigned → Excel에 반영 (이때 이벤트/SheetChange 무시 + id 컬럼만 써줌)
+                        // ID 배정 결과를 Excel에 반영(id 컬럼만)
                         if (resp?.Assigned is { Count: > 0 } && snapshot.TempRowToExcelRow.Count > 0)
                         {
                             await OnExcelThreadAsync(() =>
@@ -332,7 +348,7 @@ namespace XQLite.AddIn
                     }
                 }
 
-                // (E) 이제서야 Rename 시도
+                // (E) 테이블 이름 변경 처리
                 if (renamePairs.Count > 0 && XqlAddIn.Backend is IXqlBackend beRename)
                 {
                     string project = XqlConfig.Project ?? "default";
@@ -358,6 +374,7 @@ namespace XQLite.AddIn
                     }
                 }
 
+                // (F) 펜딩 셀 변경(기존 행 수정분) 즉시 플러시
                 await _sync.FlushAllPendingsNowAsync(processTableOpsFirst: true).ConfigureAwait(false);
 
 #pragma warning disable CS4014
@@ -466,6 +483,7 @@ namespace XQLite.AddIn
                 var (header, data, lo) = ResolveHeaderAndData(sh);
                 if (header == null || data == null) return;
 
+                // 1) 헤더 변경이면 스키마 변경 이벤트만 쏘고 종료
                 using (var hitHeader = SmartCom<Excel.Range>.Wrap(SafeIntersect(target, header)))
                 {
                     if (hitHeader?.Value != null)
@@ -477,48 +495,56 @@ namespace XQLite.AddIn
                     }
                 }
 
+                // 2) 데이터 영역과 교집합만 처리
                 using var intersect = SmartCom<Excel.Range>.Wrap(SafeIntersect(target, data));
                 if (intersect?.Value == null) return;
 
-                // 항상 헤더/메타 우선 해석
+                // 헤더/메타 기반으로 테이블/키컬럼 결정
                 var table = ResolveTableNameLocal(sh, sm);
                 var keyColName = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn!;
 
-                using var areas = SmartCom<Excel.Range>.Wrap(intersect.Value.Areas);
-                int areaCount = areas?.Value?.Count ?? 0;
-                for (int ai = 1; ai <= areaCount; ai++)
+                // 키 열 절대 인덱스(헤더 범위에서 찾기)
+                int keyAbsCol = XqlSheet.FindKeyColumnAbsolute(header, keyColName);
+                if (keyAbsCol <= 0) keyAbsCol = header.Column; // 실패 시 첫 열 폴백
+
+                // 변경된 모든 셀을 단순 루프 (Areas 신경쓰지 않고 Cells 열거)
+                foreach (Excel.Range rawCell in intersect.Value.Cells)
                 {
-                    using var area = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)areas!.Value![ai]);
-                    if (area?.Value == null) continue;
+                    using var cell = SmartCom<Excel.Range>.Wrap(rawCell);
+                    if (cell?.Value == null) continue;
 
-                    foreach (Excel.Range rawCell in area.Value.Cells)
-                    {
-                        using var cell = SmartCom<Excel.Range>.Wrap(rawCell);
-                        using var hdrCell = SmartCom<Excel.Range>.Acquire(() =>
-                        {
-                            int hdrIdx = cell!.Value!.Column - header!.Column + 1;
-                            if (hdrIdx < 1 || hdrIdx > header!.Columns.Count) return null;
-                            return (Excel.Range)header!.Cells[1, hdrIdx];
-                        });
+                    // 해당 셀에 대응하는 헤더 셀 찾기
+                    int hdrIdx = cell.Value.Column - header.Column + 1;
+                    if (hdrIdx < 1 || hdrIdx > header.Columns.Count) continue;
 
-                        if (hdrCell?.Value == null) continue;
+                    using var hdrCell = SmartCom<Excel.Range>.Acquire(() =>
+                        (Excel.Range)header.Cells[1, hdrIdx]);
 
-                        string? colName = (hdrCell.Value.Value2 as string)?.Trim();
-                        if (string.IsNullOrWhiteSpace(colName))
-                            colName = XqlCommon.ColumnIndexToLetter(hdrCell.Value.Column);
+                    if (hdrCell?.Value == null) continue;
 
-                        // 🔒 키 컬럼(id)은 절대 큐잉하지 않는다 (서버가 배정/관리)
-                        if (string.Equals(colName, keyColName, StringComparison.OrdinalIgnoreCase))
-                            continue;
+                    string? colName = (hdrCell.Value.Value2 as string)?.Trim();
+                    if (string.IsNullOrWhiteSpace(colName))
+                        colName = XqlCommon.ColumnIndexToLetter(hdrCell.Value.Column);
 
-                        int keyAbsCol = XqlSheet.FindKeyColumnAbsolute(header, sm.KeyColumn);
+                    if (string.IsNullOrWhiteSpace(colName))
+                        continue;
 
-                        using var keyCell = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)sh.Cells[cell!.Value!.Row, keyAbsCol]);
-                        string? rowKey = keyCell?.Value?.Value2?.ToString();
+                    // 🔒 키 컬럼(id)은 절대 큐잉하지 않는다 (서버가 배정/관리)
+                    if (string.Equals(colName, keyColName, StringComparison.OrdinalIgnoreCase))
+                        continue;
 
-                        object? value = cell?.Value?.Value2;
-                        _sync.EnqueueIfChanged(table, rowKey!, colName!, value);
-                    }
+                    using var keyCell = SmartCom<Excel.Range>.Acquire(
+                        () => (Excel.Range)sh.Cells[cell.Value.Row, keyAbsCol]);
+
+                    // 키 문자열화는 Canonicalize 사용(숫자/텍스트 혼용 안정화)
+                    string? rowKey = XqlCommon.Canonicalize(keyCell?.Value?.Value2);
+
+                    // 신규행(키 없음)은 큐잉하지 않는다 → Commit 경로에서 UpsertRows로 처리
+                    if (string.IsNullOrWhiteSpace(rowKey))
+                        continue;
+
+                    object? value = cell.Value.Value2;
+                    _sync.EnqueueIfChanged(table, rowKey!, colName!, value);
                 }
             }
             catch (Exception ex)
@@ -548,7 +574,10 @@ namespace XQLite.AddIn
         }
 
         private static Excel.Range? SafeIntersect(Excel.Range a, Excel.Range b)
-        { try { return XqlAddIn.App!.Intersect(a, b) as Excel.Range; } catch { return null; } }
+        {
+            try { return XqlAddIn.App!.Intersect(a, b) as Excel.Range; }
+            catch { return null; }
+        }
 
         private async Task EnsureActiveSheetSchema()
         {
@@ -626,18 +655,19 @@ namespace XQLite.AddIn
                         ct = new XqlSheet.ColumnType { Kind = XqlSheet.ColumnKind.Text, Nullable = true };
                         snap.Meta!.SetColumn(name, ct);
                     }
+                    var sqlType = ct.Kind switch
+                    {
+                        XqlSheet.ColumnKind.Int => "INTEGER",
+                        XqlSheet.ColumnKind.Real => "REAL",
+                        XqlSheet.ColumnKind.Bool => "INTEGER",
+                        XqlSheet.ColumnKind.Date => "TEXT",
+                        XqlSheet.ColumnKind.Json => "JSON",
+                        _ => "TEXT"
+                    };
                     return new ColumnDef
                     {
                         Name = name,
-                        Kind = ct.Kind switch
-                        {
-                            XqlSheet.ColumnKind.Int => "integer",
-                            XqlSheet.ColumnKind.Real => "real",
-                            XqlSheet.ColumnKind.Bool => "bool",
-                            XqlSheet.ColumnKind.Date => "integer",
-                            XqlSheet.ColumnKind.Json => "json",
-                            _ => "text"
-                        },
+                        Kind = sqlType,
                         NotNull = !ct.Nullable,
                         Check = null
                     };
@@ -774,17 +804,17 @@ namespace XQLite.AddIn
                     ct = new XqlSheet.ColumnType { Kind = XqlSheet.ColumnKind.Text, Nullable = true };
                     sm.SetColumn(n, ct);
                 }
-                string type = ct.Kind switch
+                string sqlType = ct.Kind switch
                 {
-                    XqlSheet.ColumnKind.Int => "integer",
-                    XqlSheet.ColumnKind.Real => "real",
-                    XqlSheet.ColumnKind.Bool => "bool",
-                    XqlSheet.ColumnKind.Date => "integer",
-                    XqlSheet.ColumnKind.Json => "json",
-                    _ => "text"
+                    XqlSheet.ColumnKind.Int => "INTEGER",
+                    XqlSheet.ColumnKind.Real => "REAL",
+                    XqlSheet.ColumnKind.Bool => "INTEGER",
+                    XqlSheet.ColumnKind.Date => "TEXT",
+                    XqlSheet.ColumnKind.Json => "JSON",
+                    _ => "TEXT"
                 };
                 bool notNull = !ct.Nullable;
-                result[n] = (type, notNull, null);
+                result[n] = (sqlType, notNull, null);
             }
             return result;
         }
@@ -799,7 +829,7 @@ namespace XQLite.AddIn
                 if (!desired.TryGetValue(sc.name, out var want)) continue;
 
                 var serverType = (sc.type ?? "").Trim();
-                var wantType = want.Type.Trim();
+                var wantType = (want.Type ?? "").Trim();
 
                 bool typeDiff = !serverType.Equals(wantType, StringComparison.OrdinalIgnoreCase);
                 bool nnDiff = sc.notnull != want.NotNull;

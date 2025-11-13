@@ -27,6 +27,7 @@ import Database from 'better-sqlite3';
 import { createServer } from 'http';
 import { createSchema, createYoga, createPubSub } from 'graphql-yoga';
 import { GraphQLJSON } from 'graphql-type-json';
+import 'dotenv/config';
 
 // ────────────────────────────────────────────────────────────
 // ENV
@@ -35,6 +36,10 @@ const PORT = process.env.PORT ? Number(process.env.PORT) : 4000;
 const DATA_DIR = process.env.XQLITE_DATA_DIR || path.resolve(process.cwd(), 'data');
 const PROJECT_FALLBACK = 'default';
 const READONLY = process.env.XQLITE_READONLY === '1';
+
+// 옵션: 패킷/에러 로깅
+const LOG_PACKETS = process.env.XQLITE_LOG_PACKETS === '1';
+const LOG_SQL = process.env.XQLITE_LOG_SQL === '1';
 
 const PRESENCE_TTL_MS = 10_000;
 const LOCK_TTL_MS = 10_000;
@@ -85,7 +90,31 @@ function sqlType(t?: string | null) {
   return head.toUpperCase();
 }
 
+// NEW: PK 값 안전 보정
+function coercePkValue(pkTypeRaw: string | null | undefined, raw: any): string | number {
+  const t = (pkTypeRaw ?? '').toUpperCase();
+  if (t === '' || t === 'INTEGER' || t === 'INT') {
+    const n = Number(raw);
+    return Number.isFinite(n) ? (n % 1 === 0 ? n : Math.trunc(n)) : raw;
+  }
+  return String(raw ?? '');
+}
+
 // ────────────────────────────────────────────────────────────
+// unified error logger
+// ────────────────────────────────────────────────────────────
+function logError(tag: string, err: unknown) {
+  try {
+    const anyErr = err as any;
+    const msg = anyErr?.message ?? String(anyErr);
+    const stack = anyErr?.stack;
+    if (stack) console.error(`[${tag}]`, msg, '\n', stack);
+    else console.error(`[${tag}]`, msg);
+  } catch {
+    console.error(`[${tag}]`, err);
+  }
+}
+
 type DBBundle = {
   project: string;
   db: Database.Database; // main connection (admin ATTACH)
@@ -123,7 +152,6 @@ type DBBundle = {
 };
 
 const dbCache = new Map<string, DBBundle>();
-
 const FORBIDDEN_IN_MAIN = new Set<string>(['_meta', '_events', '_presence', '_locks', '_audit_log', '_row_state']);
 
 // ────────────────────────────────────────────────────────────
@@ -199,6 +227,11 @@ function openBundle(projectRaw?: string | null): DBBundle {
 
   const db = new Database(dataPath(project), READONLY ? { readonly: true } : {});
   applyPragmasTo(db);
+
+  if (LOG_SQL) {
+    const _exec = db.exec.bind(db);
+    db.exec = (sql: string) => { console.log('[SQL/exec]', sql.split('\n').map(s => s.trim()).join(' ')); return _exec(sql); };
+  }
 
   const ap = adminPath(project).replace(/"/g, '""');
   db.exec(`ATTACH DATABASE "${ap}" AS admin;`);
@@ -404,25 +437,44 @@ function computeSchemaHash(bundle: DBBundle): string {
 // 🔔 테이블 연산 후 강제 버전 증가 + 브로드캐스트
 function bumpAndBroadcast(bundle: DBBundle) {
   const rv = nextRowVersion(bundle);
-  publishEvents(bundle, Math.max(0, rv - BROADCAST_BACKSCAN)).catch(() => { });
+  publishEvents(bundle, Math.max(0, rv - BROADCAST_BACKSCAN)).catch((e) => {
+    logError('broadcast/publish error', e);
+  });
 }
 
 // ────────────────────────────────────────────────────────────
-const RESERVED_MAIN = new Set(['id']); // id는 서버가 관리
+// 예약 컬럼(대소문자 무시)
+// ────────────────────────────────────────────────────────────
+const RESERVED_MAIN_LC = new Set(['id']); // 서버 관리 PK 등
 
+// (대소문자 무시) 필요한 컬럼 자동 추가
 function ensureColumns(bundle: DBBundle, table: string, columns: string[]) {
-  if (false) {
-    if (!columns.length) return;
-    const info = bundle.stmts.tableInfo(table);
-    const existing = new Set(info.map(c => c.name));
-    const toAdd = columns.filter(c => c && !existing.has(c) && !RESERVED_MAIN.has(c));
-    for (const name of toAdd) bundle.db.exec(`ALTER TABLE ${escapeIdent(table)} ADD COLUMN ${escapeIdent(name)} TEXT`);
-  }
-}
+  if (!columns.length) return;
 
-/** (더 이상 upsert 경로에서 호출하지 않음) */
-function ensureTable(_bundle: DBBundle, _table: string, _key: string) {
-  // 유지: createTable 변이가 명시적으로 생성 담당
+  const info = bundle.stmts.tableInfo(table);
+  const existingLc = new Set(info.map(c => (c.name ?? '').trim().toLowerCase()));
+
+  const toAdd = columns
+    .map(c => (c ?? '').trim())
+    .filter(c => c.length > 0)
+    .filter(c => {
+      const lc = c.toLowerCase();
+      if (RESERVED_MAIN_LC.has(lc)) return false;
+      if (existingLc.has(lc)) return false;
+      return true;
+    });
+
+  if (toAdd.length === 0) return;
+
+  const tx = bundle.db.transaction(() => {
+    for (const name of toAdd) {
+      bundle.db.exec(
+        `ALTER TABLE ${escapeIdent(table)} ADD COLUMN ${escapeIdent(name)} TEXT`
+      );
+      existingLc.add(name.toLowerCase());
+    }
+  });
+  tx();
 }
 
 // ────────────────────────────────────────────────────────────
@@ -503,7 +555,7 @@ const typeDefs = /* GraphQL */ `
     deleted: Int!
   }
 
-  # ── NEW: normalized snapshot for client (id + row_version + deleted + cells)
+  # ── normalized snapshot (id + row_version + deleted + cells)
   type RowSnapshot {
     id: String!
     row_version: Int!
@@ -582,21 +634,29 @@ type RowsResultT = { max_row_version: number; max_by_table: Record<string, numbe
 const pubsub = createPubSub<{ 'rows-events': [RowsResultT] }>();
 
 async function publishEvents(bundle: DBBundle, since: number) {
-  const rows = bundle.stmts.selectEventsSince.all({ since }) as Array<{
-    row_version: number; ts: number; table_name: string; row_key: string; deleted: number; cells: string;
-  }>;
-  const patches: PatchT[] = rows.map(r => ({
-    table: r.table_name,
-    row_key: r.row_key,
-    row_version: r.row_version,
-    updated_at: r.ts,
-    deleted: r.deleted | 0,
-    cells: JSON.parse(r.cells || '{}'),
-  }));
-  const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
-  const maxRow = (mv?.v ?? 0) | 0;
-  const maxByTable = computeMaxByTable(bundle);
-  await pubsub.publish('rows-events', { max_row_version: maxRow, max_by_table: maxByTable, patches });
+  try {
+    const rows = bundle.stmts.selectEventsSince.all({ since }) as Array<{
+      row_version: number; ts: number; table_name: string; row_key: string; deleted: number; cells: string;
+    }>;
+    const patches: PatchT[] = rows.map(r => ({
+      table: r.table_name,
+      row_key: r.row_key,
+      row_version: r.row_version,
+      updated_at: r.ts,
+      deleted: r.deleted | 0,
+      cells: JSON.parse(r.cells || '{}'),
+    }));
+    const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
+    const maxRow = (mv?.v ?? 0) | 0;
+    const maxByTable = computeMaxByTable(bundle);
+    if (LOG_PACKETS) {
+      console.log(`[PUB] rows-events -> max=${maxRow} patches=${patches.length} since=${since} project=${bundle.project}`);
+    }
+    await pubsub.publish('rows-events', { max_row_version: maxRow, max_by_table: maxByTable, patches });
+  } catch (e: any) {
+    logError('publishEvents error', e);
+    throw e;
+  }
 }
 
 // ────────────────────────────────────────────────────────────
@@ -621,6 +681,7 @@ const resolvers = {
       const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
       const max = (mv?.v ?? 0) | 0;
       const maxByTable = computeMaxByTable(bundle);
+      if (LOG_PACKETS) console.log(`[QUERY rows] project=${bundle.project} since=${since} table=${args.table ?? '*'} -> patches=${patches.length} max=${max}`);
       return { max_row_version: max, max_by_table: maxByTable, patches };
     },
 
@@ -639,11 +700,12 @@ const resolvers = {
         FROM ${escapeIdent(args.table)} m
         LEFT JOIN admin._row_state rs
           ON rs.table_name=@t AND rs.row_key = m.${escapeIdent(pk)}
+        WHERE 1=1
         ${whereDel}
         ORDER BY m.${escapeIdent(pk)}
       `;
       const rows = bundle.db.prepare(sql).all({ t: args.table }) as Array<Record<string, any>>;
-      return rows.map(r => {
+      const out = rows.map(r => {
         const id = String(r[pk]);
         const row_version = (r.row_version ?? 0) | 0;
         const deleted = (r.deleted ?? 0) | 0;
@@ -654,16 +716,20 @@ const resolvers = {
         }
         return { id, row_version, deleted, cells };
       });
+      if (LOG_PACKETS) console.log(`[QUERY rowsSnapshot] project=${bundle.project} table=${args.table} -> count=${out.length}`);
+      return out;
     },
 
     rowState: (_: unknown, args: { table: string; keys?: string[]; project?: string }, ctx: any) => {
       const bundle = bundleFrom(ctx, args.project);
       if (!args.keys || args.keys.length === 0) {
         const all = bundle.stmts.rowStateGetAll.all({ table: args.table }) as Array<{ row_key: string; row_version: number; ts: number; deleted: number }>;
+        if (LOG_PACKETS) console.log(`[QUERY rowState] project=${bundle.project} table=${args.table} keys=ALL -> ${all.length}`);
         return all.map(r => ({ row_key: r.row_key, row_version: r.row_version | 0, updated_at: r.ts, deleted: r.deleted | 0 }));
       } else {
         const stmt = bundle.stmts.rowStateGetKeys(args.keys.length);
         const list = stmt.all(args.table, ...args.keys) as Array<{ row_key: string; row_version: number; ts: number; deleted: number }>;
+        if (LOG_PACKETS) console.log(`[QUERY rowState] project=${bundle.project} table=${args.table} keys=${args.keys.length} -> ${list.length}`);
         return list.map(r => ({ row_key: r.row_key, row_version: r.row_version | 0, updated_at: r.ts, deleted: r.deleted | 0 }));
       }
     },
@@ -684,6 +750,7 @@ const resolvers = {
       });
       const max = (mv?.v ?? 0) | 0;
       const schema_hash = computeSchemaHash(bundle);
+      if (LOG_PACKETS) console.log(`[QUERY meta] project=${bundle.project} tables=${schema.length} max=${max}`);
       return { meta: { max_row_version: String(max), schema_hash }, schema };
     },
 
@@ -694,6 +761,7 @@ const resolvers = {
         ts: number; user: string; table_name: string; row_key: string; column: string | null;
         old_value: string | null; new_value: string | null; row_version: number;
       }>;
+      if (LOG_PACKETS) console.log(`[QUERY audit_log] project=${bundle.project} since=${since} -> ${rows.length}`);
       return rows.map(r => ({
         ts: r.ts, user: r.user, table: r.table_name, row_key: r.row_key,
         column: r.column, old_value: r.old_value, new_value: r.new_value,
@@ -707,18 +775,21 @@ const resolvers = {
       const rows = bundle.stmts.presenceListLive.all({ since }) as Array<{
         nickname: string; sheet: string | null; cell: string | null; updated_at: number;
       }>;
+      if (LOG_PACKETS) console.log(`[QUERY presence] project=${bundle.project} -> ${rows.length}`);
       return rows.map(r => ({ nickname: r.nickname, sheet: r.sheet, cell: r.cell, updated_at: r.updated_at }));
     },
 
     tableColumns: (_: unknown, args: { table: string; project?: string }, ctx: any) => {
       const bundle = bundleFrom(ctx, args.project);
       const info = bundle.stmts.tableInfo(args.table);
+      if (LOG_PACKETS) console.log(`[QUERY tableColumns] project=${bundle.project} table=${args.table} -> ${info.length}`);
       return info.map(c => ({ name: c.name, type: c.type ?? '', notnull: !!(c.notnull | 0), pk: !!(c.pk | 0) }));
     },
 
     exportDatabase: (_: unknown, args: { project?: string }, ctx: any) => {
       const bundle = bundleFrom(ctx, args.project);
       const buf = fs.readFileSync(dataPath(bundle.project));
+      if (LOG_PACKETS) console.log(`[QUERY exportDatabase] project=${bundle.project} size=${buf.byteLength}B`);
       return buf.toString('base64');
     },
 
@@ -732,6 +803,7 @@ const resolvers = {
       bundle.stmts.presenceUpsert.run({
         nickname: args.nickname, sheet: args.sheet ?? null, cell: args.cell ?? null, updated_at: nowMs(),
       });
+      if (LOG_PACKETS) console.log(`[MUT presenceTouch] ${args.nickname} @ ${args.sheet ?? ''} ${args.cell ?? ''} project=${bundle.project}`);
       return { ok: true };
     },
 
@@ -739,6 +811,7 @@ const resolvers = {
       if (READONLY) return { ok: true };
       const bundle = bundleFrom(ctx, args.project);
       bundle.stmts.lockAcquire.run({ cell: args.cell, by: args.by, updated_at: nowMs() });
+      if (LOG_PACKETS) console.log(`[MUT acquireLock] ${args.cell} by=${args.by} project=${bundle.project}`);
       return { ok: true };
     },
 
@@ -746,6 +819,7 @@ const resolvers = {
       if (READONLY) return { ok: true };
       const bundle = bundleFrom(ctx, args.project);
       bundle.stmts.lockReleaseBy.run({ by: args.by });
+      if (LOG_PACKETS) console.log(`[MUT releaseLocksBy] by=${args.by} project=${bundle.project}`);
       return { ok: true };
     },
 
@@ -764,33 +838,40 @@ const resolvers = {
           )`);
       }
       bumpAndBroadcast(bundle);
+      if (LOG_PACKETS) console.log(`[DDL createTable] ${args.table} key=${args.key} project=${bundle.project}`);
       return { ok: true };
     },
 
+    // (대소문자 무시) addColumns
     addColumns: (_: unknown, args: { table: string; columns: Array<{ name: string; type?: string; notNull?: boolean; check?: string }>; project?: string }, ctx: any) => {
       if (READONLY) return { ok: true };
       const bundle = bundleFrom(ctx, args.project);
       const cols = args.columns.map(c => ({
-        name: c.name,
+        name: (c.name ?? '').trim(),
         type: sqlType(c.type),
         check: (c.check ?? '').trim(),
         notNull: !!c.notNull,
       }));
-      const exists = bundle.stmts.tableInfo(args.table).map(x => x.name);
-      const existSet = new Set(exists);
+      const exists = bundle.stmts.tableInfo(args.table).map(x => x.name ?? '');
+      const existLc = new Set(exists.map(s => s.trim().toLowerCase()));
 
       const tx = bundle.db.transaction(() => {
         for (const c of cols) {
-          if (!c.name || RESERVED_MAIN.has(c.name) || existSet.has(c.name)) continue;
+          const nameLc = c.name.toLowerCase();
+          if (!c.name) continue;
+          if (RESERVED_MAIN_LC.has(nameLc)) continue;
+          if (existLc.has(nameLc)) continue;
+
           let ddl = `ALTER TABLE ${escapeIdent(args.table)} ADD COLUMN ${escapeIdent(c.name)} ${c.type}`;
           if (c.check) ddl += ` CHECK(${c.check})`;
           if (c.notNull) ddl += ` NOT NULL DEFAULT ${defaultLiteralFor(c.type)}`;
           bundle.db.exec(ddl);
-          existSet.add(c.name);
+          existLc.add(nameLc);
         }
       });
       tx();
       bumpAndBroadcast(bundle);
+      if (LOG_PACKETS) console.log(`[DDL addColumns] ${args.table} +${cols.length} project=${bundle.project}`);
       return { ok: true };
     },
 
@@ -800,7 +881,9 @@ const resolvers = {
       const info = bundle.stmts.tableInfo(args.table);
       if (!info.length) return { ok: true };
       const pk = info.find(c => (c.pk | 0) > 0)?.name ?? 'id';
-      const targets = (args.names ?? []).filter(n => n && n !== pk && !RESERVED_MAIN.has(n));
+      const targets = (args.names ?? [])
+        .map(n => (n ?? '').trim())
+        .filter(n => n && n.toLowerCase() !== pk.toLowerCase() && !RESERVED_MAIN_LC.has(n.toLowerCase()));
       if (!targets.length) return { ok: true };
 
       let allOk = true;
@@ -808,10 +891,10 @@ const resolvers = {
         try { bundle.db.exec(`ALTER TABLE ${escapeIdent(args.table)} DROP COLUMN ${escapeIdent(n)}`); }
         catch { allOk = false; break; }
       }
-      if (allOk) { bumpAndBroadcast(bundle); return { ok: true }; }
+      if (allOk) { bumpAndBroadcast(bundle); if (LOG_PACKETS) console.log(`[DDL dropColumns] ${args.table} -${targets.length} project=${bundle.project}`); return { ok: true }; }
 
       const cols = bundle.stmts.tableInfo(args.table);
-      const kept = cols.filter(c => !targets.includes(c.name));
+      const kept = cols.filter(c => !targets.some(t => t.toLowerCase() === (c.name ?? '').toLowerCase()));
       const def = kept.map(c => {
         const typ = c.type ? ` ${c.type}` : '';
         const nn = (c.notnull | 0) ? ' NOT NULL' : '';
@@ -829,9 +912,11 @@ const resolvers = {
       });
       tx();
       bumpAndBroadcast(bundle);
+      if (LOG_PACKETS) console.log(`[DDL dropColumns/rebuild] ${args.table} -${targets.length} project=${bundle.project}`);
       return { ok: true };
     },
 
+    // (대소문자 무시) renameColumns 안전장치 추가
     renameColumns: (_: unknown, args: { table: string; renames: Array<{ from: string; to: string }>; project?: string }, ctx: any) => {
       if (READONLY) return { ok: true };
       const bundle = bundleFrom(ctx, args.project);
@@ -841,26 +926,37 @@ const resolvers = {
       const reserved = new Set(['row_version', 'updated_at', 'deleted']);
       const pk = info.find(c => (c.pk | 0) > 0)?.name;
       const exists = new Set(info.map(c => c.name));
+      const existLc = new Set(info.map(c => (c.name ?? '').toLowerCase()));
 
       const tx = bundle.db.transaction(() => {
         for (const r of args.renames) {
           const from = (r?.from ?? '').trim();
           const to = (r?.to ?? '').trim();
           if (!from || !to) continue;
-          if (from === to) continue;
-          if (pk && from === pk) continue;
+          const fromLc = from.toLowerCase();
+          const toLc = to.toLowerCase();
+
+          // 대소문자만 다른 리네임 방지
+          if (fromLc === toLc) continue;
+
+          if (pk && fromLc === pk.toLowerCase()) continue;
           if (reserved.has(from)) continue;
-          if (exists.has(to)) continue;
-          if (RESERVED_MAIN.has(to)) continue;
+
+          // 대상 이름 충돌(대소문자 무시) 차단
+          if (existLc.has(toLc)) continue;
+          if (RESERVED_MAIN_LC.has(toLc)) continue;
 
           const sql = `ALTER TABLE ${escapeIdent(args.table)} RENAME COLUMN ${escapeIdent(from)} TO ${escapeIdent(to)}`;
           bundle.db.exec(sql);
           exists.delete(from);
+          existLc.delete(fromLc);
           exists.add(to);
+          existLc.add(toLc);
         }
       });
       tx();
       bumpAndBroadcast(bundle);
+      if (LOG_PACKETS) console.log(`[DDL renameColumns] ${args.table} renames=${args.renames.length} project=${bundle.project}`);
       return { ok: true };
     },
 
@@ -879,6 +975,7 @@ const resolvers = {
 
       rebuildTableWithAlters(bundle, args.table, info as any, wants);
       bumpAndBroadcast(bundle);
+      if (LOG_PACKETS) console.log(`[DDL alterColumns/rebuild] ${args.table} alters=${wants.size} project=${bundle.project}`);
       return { ok: true };
     },
 
@@ -911,11 +1008,14 @@ const resolvers = {
       const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
       const maxRow = (mv?.v ?? 0) | 0;
       const maxByTable = computeMaxByTable(bundle);
-      publishEvents(bundle, Math.max(0, maxRow - BROADCAST_BACKSCAN)).catch(() => { });
+      publishEvents(bundle, Math.max(0, maxRow - BROADCAST_BACKSCAN)).catch((e) => {
+        logError('[deleteRows publish error]', e);
+      });
+      if (LOG_PACKETS) console.log(`[MUT deleteRows] project=${bundle.project} table=${args.table} n=${args.keys.length}`);
       return { ok: true };
     },
 
-    // === drop/rename table (project 인자 추가) ===
+    // drop/rename table
     dropTable: (_: unknown, args: { name: string; project?: string }, ctx: any) => {
       if (READONLY) return { ok: true };
       const bundle = bundleFrom(ctx, args.project);
@@ -923,16 +1023,16 @@ const resolvers = {
       try {
         bundle.db.exec('BEGIN IMMEDIATE;');
         bundle.db.exec(`DROP TABLE ${escapeIdent(args.name)}`);
-        // 행정 테이블 정리(고아 데이터 방지)
         bundle.db.prepare(`DELETE FROM admin._row_state   WHERE table_name=@t`).run({ t: args.name });
         bundle.db.prepare(`DELETE FROM admin._events     WHERE table_name=@t`).run({ t: args.name });
         bundle.db.prepare(`DELETE FROM admin._audit_log  WHERE table_name=@t`).run({ t: args.name });
         bundle.db.exec('COMMIT;');
         bumpAndBroadcast(bundle);
+        if (LOG_PACKETS) console.log(`[DDL dropTable] ${args.name} project=${bundle.project}`);
         return { ok: true };
       } catch (e: any) {
         try { bundle.db.exec('ROLLBACK;'); } catch { }
-        console.error('dropTable failed:', e);
+        logError('dropTable failed', e);
         return { ok: false, error: String(e?.message ?? e) };
       }
     },
@@ -947,7 +1047,6 @@ const resolvers = {
       if (src === dst) return { ok: true };
       if (!tableExists(bundle, src)) return { ok: false, error: `source_not_found:${src}` };
 
-      // dst 처리: 존재하면 (1) 비어 있고 (2) 스키마 호환일 때만 삭제 후 진행
       if (tableExists(bundle, dst)) {
         const dstCount = tableRowCount(bundle, dst);
         if (dstCount > 0) return { ok: false, error: `dest_exists_nonempty:${dst}` };
@@ -964,15 +1063,16 @@ const resolvers = {
         bundle.db.exec('COMMIT;');
 
         bumpAndBroadcast(bundle);
+        if (LOG_PACKETS) console.log(`[DDL renameTable] ${src} -> ${dst} project=${bundle.project}`);
         return { ok: true };
       } catch (e: any) {
         try { bundle.db.exec('ROLLBACK;'); } catch { }
-        console.error('renameTable failed:', e);
+        logError('renameTable failed', e);
         return { ok: false, error: String(e?.message ?? e) };
       }
     },
 
-    // === upsertCells (자동 생성 금지) ===
+    // upsertCells — 테이블 없으면 즉시 생성 + 계속 진행
     upsertCells: (_: unknown, args: { cells: Array<{ table: string; row_key: string; column: string; value?: string | null }>; project?: string }, ctx: any) => {
       const bundle = bundleFrom(ctx, args.project);
       if (READONLY) {
@@ -980,15 +1080,28 @@ const resolvers = {
         return { max_row_version: (mv?.v ?? 0) | 0, max_by_table: computeMaxByTable(bundle), errors: ['READONLY'], conflicts: [], assigned: [] };
       }
 
+      if (LOG_PACKETS) console.log(`[MUT upsertCells] project=${bundle.project} edits=${args.cells?.length ?? 0}`);
+
       const errors: string[] = [];
       const tables = new Set(args.cells.map(e => e.table));
       const existing = new Set<string>();
+      // 🔧 자동 테이블 생성
       for (const t of tables) {
         const info = bundle.stmts.tableInfo(t);
-        if (info.length === 0) { errors.push(`table_not_found:${t}`); continue; }
+        if (info.length === 0) {
+          try {
+            bundle.db.exec(`CREATE TABLE IF NOT EXISTS ${escapeIdent(t)} ( id INTEGER PRIMARY KEY )`);
+            if (LOG_PACKETS) console.log(`[DDL createTable/auto] ${t} key=id project=${bundle.project}`);
+          } catch (e) {
+            errors.push(`create_table_failed:${t}`);
+            logError('upsertCells/autoCreate', e);
+            continue;
+          }
+        }
         existing.add(t);
       }
 
+      // 필요한 컬럼 자동 추가(대소문자 무시 ensureColumns 사용)
       const perTable = new Map<string, Set<string>>();
       for (const e of args.cells) {
         if (!existing.has(e.table)) continue;
@@ -1023,14 +1136,23 @@ const resolvers = {
       const tx = bundle.db.transaction(() => {
         for (const [, g] of groups) {
           const info = bundle.stmts.tableInfo(g.table);
-          if (info.length === 0) { errors.push(`table ${g.table} not found`); continue; }
+          if (info.length === 0) { errors.push(`table ${g.table} not found`); continue; } // autoCreate 실패 케이스
           const pk = info.find(c => (c.pk | 0) > 0)?.name ?? 'id';
           const pkType = (info.find(c => (c.pk | 0) > 0)?.type || '').toUpperCase();
 
-          const colSet = new Set(info.map(x => x.name));
-          const cols = Array.from(new Set(g.edits.map(e => e.column))).filter(c => c && colSet.has(c) && c !== pk);
+          const nameMap = new Map<string, string>();
+          for (const c of info) nameMap.set(c.name.trim().toLowerCase(), c.name);
+
+          const rawCols = Array.from(new Set(g.edits.map(e => e.column)));
+          const cols = rawCols
+            .map(c => nameMap.get(String(c).trim().toLowerCase()))
+            .filter(real => real && real !== pk) as string[];
+
           const kv: Record<string, any> = {};
-          for (const e of g.edits) if (cols.includes(e.column)) kv[e.column] = e.value;
+          for (const e of g.edits) {
+            const real = nameMap.get(String(e.column).trim().toLowerCase());
+            if (real && real !== pk) kv[real] = e.value ?? null;
+          }
 
           const hasRealEdit = cols.some(c => { const v = kv[c]; return v != null && String(v).length > 0; });
 
@@ -1063,17 +1185,19 @@ const resolvers = {
             assigned.push({ table: g.table, temp_row_key: g.tempKey ?? null, new_id: String(newId) });
             if (!hasRealEdit) continue;
           } else {
-            const before = bundle.stmts.selectRowByPk(g.table, pk, g.row_key) ?? null;
+            const rowKeyCoerced = coercePkValue(pkType, g.row_key);
+
+            const before = bundle.stmts.selectRowByPk(g.table, pk, rowKeyCoerced) ?? null;
             if (before) {
               if (cols.length > 0) {
                 const sets = cols.map(c => `${escapeIdent(c)}=@${c}`).join(', ');
-                const param = { ...kv, id: g.row_key };
-                bundle.db.prepare(`UPDATE ${escapeIdent(g.table)} SET ${sets} WHERE ${escapeIdent(pk)}=@id`).run(param);
+                const param = { ...kv, pk: rowKeyCoerced };
+                bundle.db.prepare(`UPDATE ${escapeIdent(g.table)} SET ${sets} WHERE ${escapeIdent(pk)}=@pk`).run(param);
               }
             } else {
               const allCols = [pk, ...cols];
               const placeholders = allCols.map(c => `@${c}`).join(', ');
-              const p: any = { [pk]: g.row_key };
+              const p: any = { [pk]: rowKeyCoerced };
               for (const c of cols) p[c] = kv[c];
               bundle.db.prepare(`INSERT INTO ${escapeIdent(g.table)}(${allCols.map(escapeIdent).join(', ')}) VALUES(${placeholders})`).run(p);
             }
@@ -1081,30 +1205,40 @@ const resolvers = {
               const oldVal = before ? (before[c] != null ? String(before[c]) : null) : null;
               const newVal = kv[c] != null ? String(kv[c]) : null;
               bundle.stmts.auditInsert.run({
-                ts, user: 'excel', table_name: g.table, row_key: String(g.row_key),
+                ts, user: 'excel', table_name: g.table, row_key: String(rowKeyCoerced),
                 column: c, old_value: oldVal, new_value: newVal, row_version: rv,
               });
             }
             bundle.stmts.insertEvent.run({
-              row_version: rv, ts, table_name: g.table, row_key: String(g.row_key), deleted: 0, cells: JSON.stringify(kv),
+              row_version: rv, ts, table_name: g.table, row_key: String(rowKeyCoerced), deleted: 0, cells: JSON.stringify(kv),
             });
             bundle.stmts.rowStateUpsert.run({
-              table_name: g.table, row_key: String(g.row_key), row_version: rv, ts, deleted: 0,
+              table_name: g.table, row_key: String(rowKeyCoerced), row_version: rv, ts, deleted: 0,
             });
           }
         }
       });
 
-      try { tx(); } catch (e: any) { errors.push(String(e?.message ?? e)); }
+      try { tx(); } catch (e: any) { errors.push(String(e?.message ?? e)); logError('upsertCells/tx error', e); }
 
       const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
       const maxRow = (mv?.v ?? 0) | 0;
       const maxByTable = computeMaxByTable(bundle);
-      publishEvents(bundle, Math.max(0, maxRow - BROADCAST_BACKSCAN)).catch(() => { });
+
+      // (선택) 디버깅 보조 로그: 테이블/키/셋 수 요약
+      if (LOG_PACKETS) {
+        const byTable = new Map<string, number>();
+        for (const e of args.cells) byTable.set(e.table, (byTable.get(e.table) ?? 0) + 1);
+        console.log(`[MUT upsertCells] project=${bundle.project} tables=${[...byTable.entries()].map(([t, n]) => t + ':' + n).join(', ')} max=${maxRow}`);
+      }
+
+      publishEvents(bundle, Math.max(0, maxRow - BROADCAST_BACKSCAN)).catch((e) => {
+        logError('upsertCells publish error', e);
+      });
       return { max_row_version: maxRow, max_by_table: maxByTable, errors: errors.length ? errors : null, conflicts: [], assigned };
     },
 
-    // === upsertRows (자동 생성 금지) ===
+    // upsertRows — 테이블 없으면 자동 생성 + 컬럼 자동 추가 포함
     upsertRows: (_: unknown, args: { table: string; rows: Array<Record<string, any>>; project?: string }, ctx: any) => {
       const bundle = bundleFrom(ctx, args.project);
       if (READONLY) {
@@ -1112,32 +1246,68 @@ const resolvers = {
         return { max_row_version: (mv?.v ?? 0) | 0, max_by_table: computeMaxByTable(bundle), errors: ['READONLY'], conflicts: [], assigned: [] };
       }
 
-      const info0 = bundle.stmts.tableInfo(args.table);
+      // 🔧 자동 테이블 생성
+      let info0 = bundle.stmts.tableInfo(args.table);
       if (info0.length === 0) {
-        const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
-        return { max_row_version: (mv?.v ?? 0) | 0, max_by_table: computeMaxByTable(bundle), errors: [`table_not_found:${args.table}`], conflicts: [], assigned: [] };
+        try {
+          bundle.db.exec(`CREATE TABLE IF NOT EXISTS ${escapeIdent(args.table)} ( id INTEGER PRIMARY KEY )`);
+          if (LOG_PACKETS) console.log(`[DDL createTable/auto] ${args.table} key=id project=${bundle.project}`);
+          info0 = bundle.stmts.tableInfo(args.table);
+        } catch (e) {
+          const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
+          logError('upsertRows/autoCreate', e);
+          return { max_row_version: (mv?.v ?? 0) | 0, max_by_table: computeMaxByTable(bundle), errors: [`create_table_failed:${args.table}`], conflicts: [], assigned: [] };
+        }
       }
 
-      const keys = new Set<string>();
-      for (const r of args.rows) for (const k of Object.keys(r)) if (k) keys.add(k);
-      const pk = info0.find(c => (c.pk | 0) > 0)?.name ?? 'id';
-      keys.delete(pk);
-      keys.delete('__row');
+      const pk0 = info0.find(c => (c.pk | 0) > 0)?.name ?? 'id';
+      if (LOG_PACKETS) console.log(`[MUT upsertRows] project=${bundle.project} table=${args.table} rows=${args.rows?.length ?? 0}`);
 
       const errors: string[] = [];
       const assigned: Array<{ table: string; temp_row_key: string | null; new_id: string }> = [];
 
+      // 1) 들어온 사용자 컬럼 자동 추가 (대소문자 무시)
+      try {
+        const proposedSet = new Set<string>();
+        for (const row of (args.rows ?? [])) {
+          for (const k of Object.keys(row)) {
+            if (k === '__row') continue;
+            if (k.toLowerCase() === pk0.toLowerCase()) continue;
+            const clean = String(k).trim();
+            if (clean) proposedSet.add(clean);
+          }
+        }
+        if (proposedSet.size > 0) ensureColumns(bundle, args.table, Array.from(proposedSet));
+      } catch (e: any) {
+        errors.push(`ensure_columns_failed:${e?.message ?? e}`);
+        if (LOG_PACKETS) console.error('[upsertRows ensureColumns] error:', e?.message ?? e);
+      }
+
+      // 2) 최신 스키마 기준 실행
       const tx2 = bundle.db.transaction(() => {
         const info2 = bundle.stmts.tableInfo(args.table);
-        const colSet = new Set(info2.map(x => x.name));
+        const pk = info2.find(c => (c.pk | 0) > 0)?.name ?? 'id';
         const pkType = (info2.find(c => (c.pk | 0) > 0)?.type || '').toUpperCase();
 
-        for (const row of args.rows) {
+        const nameMap = new Map<string, string>();
+        for (const c of info2) nameMap.set(c.name.trim().toLowerCase(), c.name);
+
+        for (const row of args.rows ?? []) {
           const clientRow: number | null = Number.isFinite(+row['__row']) ? (+row['__row'] | 0) : null;
-          const hasPk = row.hasOwnProperty(pk) && String(row[pk] ?? '').trim() !== '';
-          const cols = Object.keys(row).filter(c => c !== pk && c !== '__row' && colSet.has(c));
+          const hasPk = Object.prototype.hasOwnProperty.call(row, pk) && String(row[pk] ?? '').trim() !== '';
+
+          const rawKeys = Object.keys(row).filter(c => c !== '__row');
+          const mappedPairs: Array<{ real: string; orig: string }> = [];
+          for (const k of rawKeys) {
+            const keyTrim = String(k).trim();
+            if (!keyTrim || keyTrim.toLowerCase() === pk.toLowerCase()) continue;
+            const real = nameMap.get(keyTrim.toLowerCase()) ?? keyTrim;
+            mappedPairs.push({ real, orig: k });
+          }
+
+          const cols = Array.from(new Set(mappedPairs.map(p => p.real)));
           const kv: Record<string, any> = {};
-          for (const c of cols) kv[c] = row[c];
+          for (const p of mappedPairs) kv[p.real] = row[p.orig];
 
           const hasAnyUserValue = cols.some(c => { const v = kv[c]; return v != null && String(v).length > 0; });
 
@@ -1151,11 +1321,13 @@ const resolvers = {
             }
             const infoIns = bundle.db.prepare(`INSERT INTO ${escapeIdent(args.table)} DEFAULT VALUES`).run();
             const newId = Number(infoIns.lastInsertRowid);
+
             if (hasAnyUserValue && cols.length > 0) {
               const sets = cols.map(c => `${escapeIdent(c)}=@${c}`).join(', ');
               const param = { ...kv, id: newId };
               bundle.db.prepare(`UPDATE ${escapeIdent(args.table)} SET ${sets} WHERE id=@id`).run(param);
             }
+
             bundle.stmts.auditInsert.run({
               ts, user: 'excel', table_name: args.table, row_key: String(newId),
               column: hasAnyUserValue ? '(new)' : '(alloc)', old_value: null, new_value: null, row_version: rv,
@@ -1169,13 +1341,14 @@ const resolvers = {
             });
             assigned.push({ table: args.table, temp_row_key: clientRow != null ? String(clientRow) : null, new_id: String(newId) });
           } else {
-            const row_key = row[pk];
+            const row_key = coercePkValue(pkType, row[pk]);
             const before = bundle.stmts.selectRowByPk(args.table, pk, row_key) ?? null;
 
             if (before) {
               if (cols.length > 0) {
-                const sets = cols.map(c => `${escapeIdent(c)}=@${c}`);
-                bundle.db.prepare(`UPDATE ${escapeIdent(args.table)} SET ${sets.join(', ')} WHERE ${escapeIdent(pk)}=@id`).run({ ...kv, id: row_key });
+                const sets = cols.map(c => `${escapeIdent(c)}=@${c}`).join(', ');
+                const param = { ...kv, pk: row_key };
+                bundle.db.prepare(`UPDATE ${escapeIdent(args.table)} SET ${sets} WHERE ${escapeIdent(pk)}=@pk`).run(param);
               }
             } else {
               const allCols = [pk, ...cols];
@@ -1204,12 +1377,14 @@ const resolvers = {
         }
       });
 
-      try { tx2(); } catch (e: any) { errors.push(String(e?.message ?? e)); }
+      try { tx2(); } catch (e: any) { errors.push(String(e?.message ?? e)); console.error('[upsertRows/tx error]', e); }
 
       const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
       const maxRow = (mv?.v ?? 0) | 0;
       const maxByTable = computeMaxByTable(bundle);
-      publishEvents(bundle, Math.max(0, maxRow - BROADCAST_BACKSCAN)).catch(() => { });
+      publishEvents(bundle, Math.max(0, maxRow - BROADCAST_BACKSCAN)).catch((e) => {
+        console.error('[upsertRows publish error]', e?.message ?? e);
+      });
       return { max_row_version: maxRow, max_by_table: maxByTable, errors: errors.length ? errors : null, conflicts: [], assigned };
     },
 
@@ -1249,6 +1424,7 @@ const resolvers = {
       });
       tx();
       bumpAndBroadcast(bundle);
+      if (LOG_PACKETS) console.log(`[MUT rebuildRowState] project=${bundle.project} table=${args.table ?? '*'}`);
       return { ok: true };
     },
   },
@@ -1258,6 +1434,7 @@ const resolvers = {
       subscribe: async function* (_: unknown, args: { since_version?: number; project?: string }, ctx: any) {
         const bundle = bundleFrom(ctx, args.project);
         const since = capInt32(Number(args.since_version ?? 0));
+        if (LOG_PACKETS) console.log(`[SUB events/open] project=${bundle.project} since=${since}`);
 
         const list = bundle.stmts.selectEventsSince.all({ since }) as Array<{
           row_version: number; ts: number; table_name: string; row_key: string; deleted: number; cells: string;
@@ -1291,7 +1468,7 @@ const resolvers = {
 function defaultLiteralFor(type: string): string {
   const t = type.toUpperCase();
   if (t === 'INTEGER' || t === 'REAL' || t === 'NUMERIC') return '0';
-  return "''"; // TEXT/JSON/DATE 등은 빈 문자열
+  return "''";
 }
 
 function tableExists(bundle: DBBundle, name: string): boolean {
@@ -1321,10 +1498,73 @@ function schemaCompatible(bundle: DBBundle, a: string, b: string): boolean {
 }
 
 // ────────────────────────────────────────────────────────────
-// Server
+// Yoga + logging plugin
 // ────────────────────────────────────────────────────────────
 const schema = createSchema({ typeDefs, resolvers });
-const yoga = createYoga({ schema, logging: true, maskedErrors: false });
+
+// (요약) 패킷 로그는 선택, 에러는 항상 logError로 출력
+const logPlugin: any = LOG_PACKETS ? {
+  onExecute({ args }: any) {
+    const op = args?.document?.definitions?.find((d: any) => d.kind === 'OperationDefinition');
+    const opType = op?.operation ?? 'unknown';
+    const opName = op?.name?.value ?? args?.operationName ?? 'anonymous';
+    const proj = projectFromCtx(args?.contextValue) ?? PROJECT_FALLBACK;
+    console.log(`[GQL ${opType}] ${opName} project=${proj}`);
+    return {
+      onExecuteDone({ result }: any) {
+        if (Array.isArray((result as any).errors) && (result as any).errors.length) {
+          for (const e of (result as any).errors) logError('GQL execute', e);
+        }
+      }
+    };
+  },
+  onSubscribe({ args }: any) {
+    const proj = projectFromCtx(args?.contextValue) ?? PROJECT_FALLBACK;
+    console.log(`[GQL subscribe] project=${proj}`);
+  }
+} : {};
+
+// 상세 에러 로깅 플러그인 (파싱/검증/실행/구독 단계)
+const gqlErrorPlugin: any = {
+  onParse() {
+    return ({ result }: any) => {
+      if (result instanceof Error) logError('GQL parse', result);
+    };
+  },
+  onValidate() {
+    return ({ result }: any) => {
+      if (Array.isArray(result) && result.length) {
+        for (const e of result) logError('GQL validate', e);
+      }
+    };
+  },
+  onExecute() {
+    return {
+      onExecuteDone({ result }: any) {
+        const errs = (result as any)?.errors;
+        if (Array.isArray(errs) && errs.length) {
+          for (const e of errs) logError('GQL execute', e);
+        }
+      }
+    };
+  },
+  onSubscribe() {
+    return {
+      onSubscribeError({ error }: any) {
+        logError('GQL subscribe', error);
+      }
+    };
+  }
+};
+
+const yoga = createYoga({
+  schema,
+  // Yoga 내부 기본 로그는 비활성화하고, 에러는 우리가 직접 찍는다.
+  logging: false,
+  maskedErrors: false,
+  plugins: LOG_PACKETS ? [logPlugin, gqlErrorPlugin] : [gqlErrorPlugin],
+});
+
 const httpServer = createServer(yoga);
 
 // cleaners
@@ -1336,7 +1576,7 @@ function startCleaners() {
         const now = nowMs();
         b.stmts.presenceCleanup.run({ cutoff: now - PRESENCE_TTL_MS });
         b.stmts.lockCleanup.run({ cutoff: now - LOCK_TTL_MS });
-      } catch { /* ignore */ }
+      } catch (e: any) { if (LOG_PACKETS) logError('cleaners error', e); }
     }
   }, CLEAN_INTERVAL_MS);
   cleaners.add(t);
@@ -1345,8 +1585,12 @@ function stopCleaners() { for (const t of cleaners) clearInterval(t); cleaners.c
 
 httpServer.listen(PORT, () => {
   startCleaners();
-  console.log(`${new Date().toISOString()} XQLite server ready on :${PORT} (data dir: ${DATA_DIR}) RO=${READONLY ? '1' : '0'}`);
+  console.log(`${new Date().toISOString()} XQLite server ready on :${PORT} (data dir: ${DATA_DIR}) RO=${READONLY ? '1' : '0'} LOG=${LOG_PACKETS ? '1' : '0'}`);
 });
+
+// HTTP 레벨 에러 로깅
+httpServer.on('error', (e) => logError('httpServer', e));
+httpServer.on('clientError', (e) => logError('httpClient', e));
 
 // graceful shutdown
 function shutdown(code = 0) {
@@ -1357,10 +1601,12 @@ function shutdown(code = 0) {
 }
 process.on('SIGINT', () => { console.log('SIGINT'); shutdown(0); });
 process.on('SIGTERM', () => { console.log('SIGTERM'); shutdown(0); });
-process.on('uncaughtException', (err) => { console.error('[uncaughtException]', err?.stack || err); });
-process.on('unhandledRejection', (reason) => { console.error('[unhandledRejection]', reason); });
+process.on('uncaughtException', (err) => { logError('uncaughtException', err); });
+process.on('unhandledRejection', (reason) => { logError('unhandledRejection', reason); });
 
-// 프로덕션용 폴백: 스키마/인덱스/트리거/FK/DEFAULT까지 최대 보존
+// ────────────────────────────────────────────────────────────
+// rebuildTableWithAlters
+// ────────────────────────────────────────────────────────────
 function rebuildTableWithAlters(
   bundle: DBBundle,
   table: string,
@@ -1464,7 +1710,7 @@ function rebuildTableWithAlters(
 
     const patchedColsDef = newColsDef.replace(
       /\bid\b\s+INTEGER\s+PRIMARY\s+KEY\b/i,
-      (m) => /\bAUTOINCREMENT\b/i.test(tblSql) ? `${m} AUTOINCREMENT` : m
+      (m) => hasAutoInc ? `${m} AUTOINCREMENT` : m
     );
 
     db.exec(`CREATE TABLE ${escapeIdent(tmp)} (${patchedColsDef}${tableSuffix ? ', ' + tableSuffix.replace(/^,\s*/, '') : ''});`);
