@@ -67,7 +67,8 @@ namespace XQLite.AddIn
         internal static void ShowSingleton()
         {
             if (_inst == null || _inst.IsDisposed) _inst = new XqlSchemaForm();
-            _inst.Show(); _inst.BringToFront();
+            _inst.Show();
+            _inst.BringToFront();
         }
 
         private readonly ListView lvTables = new() { View = View.Details, Dock = DockStyle.Left, Width = 260, FullRowSelect = true };
@@ -102,8 +103,28 @@ namespace XQLite.AddIn
 
             lvTables.SelectedIndexChanged += async (_, __) => await LoadColumns();
             Load += async (_, __) => await LoadTables();
-            auto.Tick += async (_, __) => await LoadTables();
+
+            auto.Tick += Auto_Tick;
             auto.Start();
+        }
+
+        private async void Auto_Tick(object? sender, EventArgs e)
+        {
+            await LoadTables();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            try
+            {
+                auto.Stop();
+                auto.Tick -= Auto_Tick;
+                auto.Dispose();
+            }
+            catch { }
+
+            _inst = null;
+            base.OnFormClosed(e);
         }
 
         private async Task LoadTables()
@@ -112,7 +133,6 @@ namespace XQLite.AddIn
             {
                 if (XqlAddIn.Backend == null) return;
 
-                // 1) 서버 메타 조회
                 var meta = await XqlAddIn.Backend.TryFetchServerMeta().ConfigureAwait(true);
                 if (meta is not JObject m) return;
 
@@ -160,7 +180,6 @@ namespace XQLite.AddIn
 
                 _tables = tables.ToArray();
 
-                // 2) row count 보강 (PullRows(0) 스냅샷으로 라이브 행수 계산)
                 await EnrichRowCounts(_tables).ConfigureAwait(true);
 
                 BindTables(_tables);
@@ -178,7 +197,7 @@ namespace XQLite.AddIn
                 if (XqlAddIn.Backend == null || tables.Length == 0) return;
 
                 var pr = await XqlAddIn.Backend.PullRows(0).ConfigureAwait(true);
-                // 테이블별 (row_key -> 마지막 deleted 플래그) 판단
+
                 var byTable = new Dictionary<string, Dictionary<object, bool>>(StringComparer.Ordinal);
                 foreach (var p in pr.Patches ?? new List<RowPatch>())
                 {
@@ -187,7 +206,6 @@ namespace XQLite.AddIn
                         map = new Dictionary<object, bool>();
                         byTable[p.Table] = map;
                     }
-                    // 마지막 상태만 남긴다 (덮어쓰기)
                     map[p.RowKey] = p.Deleted;
                 }
 
@@ -201,13 +219,11 @@ namespace XQLite.AddIn
             }
             catch
             {
-                // 실패 시 카운트는 그대로 둔다
             }
         }
 
         private void BindTables(TableItem[] tables)
         {
-            // #FIXME 크로쓰 쓰레드 이슈 발생
             lvTables.BeginUpdate();
             lvTables.Items.Clear();
             foreach (var t in tables)

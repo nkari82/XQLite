@@ -21,10 +21,6 @@ namespace XQLite.AddIn
         private long _blockCheckedMs;           // 마지막 점검 시각(ms) - Interlocked로 접근
         private readonly object _blockSync = new();
 
-        // ── Excel.Application 이벤트 강참조(연결점 끊김 방지)
-        private Excel.AppEvents_SheetActivateEventHandler? _ehSheetActivate;
-        private Excel.AppEvents_WorkbookNewSheetEventHandler? _ehWorkbookNewSheet;
-
         // ───────────────────────── Ribbon XML ─────────────────────────
         public override string GetCustomUI(string ribbonId) => @"
 <customUI xmlns='http://schemas.microsoft.com/office/2009/07/customui' onLoad='OnRibbonLoad'>
@@ -147,10 +143,8 @@ namespace XQLite.AddIn
             {
                 if (XqlAddIn.App != null)
                 {
-                    _ehSheetActivate = new Excel.AppEvents_SheetActivateEventHandler(App_SheetActivate);
-                    _ehWorkbookNewSheet = new Excel.AppEvents_WorkbookNewSheetEventHandler(App_WorkbookNewSheet);
-                    XqlAddIn.App.SheetActivate += _ehSheetActivate;
-                    XqlAddIn.App.WorkbookNewSheet += _ehWorkbookNewSheet;
+                    XqlAddIn.App.SheetActivate += App_SheetActivate;
+                    XqlAddIn.App.WorkbookNewSheet += App_WorkbookNewSheet;
                 }
             }
             catch { /* ignore */ }
@@ -188,25 +182,6 @@ namespace XQLite.AddIn
                 try { _ribbon?.InvalidateControl("btnCommit"); } catch { }
                 _ = RefreshCommitEnabled();
             };
-        }
-
-        // Excel-DNA에는 기본 언로드 훅이 별도 없으므로, AddIn 쪽 Dispose/Stop에서 호출해도 됨.
-        internal void DetachApplicationEvents()
-        {
-            try
-            {
-                if (XqlAddIn.App != null)
-                {
-                    if (_ehSheetActivate != null) XqlAddIn.App.SheetActivate -= _ehSheetActivate;
-                    if (_ehWorkbookNewSheet != null) XqlAddIn.App.WorkbookNewSheet -= _ehWorkbookNewSheet;
-                }
-            }
-            catch { /* ignore */ }
-            finally
-            {
-                _ehSheetActivate = null;
-                _ehWorkbookNewSheet = null;
-            }
         }
 
         private void App_WorkbookNewSheet(Excel.Workbook wb, object sh)

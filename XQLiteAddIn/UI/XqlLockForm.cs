@@ -65,6 +65,7 @@ namespace XQLite.AddIn
             lv.ItemActivate += async (_, __) => await JumpToSelected();
 
             Load += (_, __) => RefreshList();
+            FormClosed += (_, __) => _inst = null;
         }
 
         // ─────────────────────────────────────────────────────────────────────

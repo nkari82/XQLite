@@ -76,6 +76,7 @@ namespace XQLite.AddIn
 
             Controls.Add(root);
             Load += (_, __) => LoadConfigToUi();
+            FormClosed += (_, __) => _instance = null;
         }
 
         // ─────────────────────────────────────────────────────────────

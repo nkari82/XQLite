@@ -1,4 +1,5 @@
-﻿using ExcelDna.Integration;
+﻿// 교체본: XqlRecoverForm.cs
+using ExcelDna.Integration;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -48,6 +49,14 @@ namespace XQLite.AddIn
 
             btnRun.Click += async (_, __) => await Run();
             btnCancel.Click += (_, __) => _cts?.Cancel();
+
+            FormClosed += OnFormClosed;
+        }
+
+        private void OnFormClosed(object? sender, FormClosedEventArgs e)
+        {
+            try { _cts?.Cancel(); } catch { }
+            _inst = null;
         }
 
         internal static int PickBatchSize(int rowCount, int min = 200, int max = 2000)
@@ -80,7 +89,6 @@ namespace XQLite.AddIn
                         string tableName = XqlTableNameMap.Map(t.ListObjectName, t.WorksheetName);
                         var headers = ReadHeader(t);
 
-                        // 키 컬럼 인덱스(id 기본)
                         int keyColIdx1 = Math.Max(1, Array.FindIndex(headers, h => string.Equals(h, "id", StringComparison.OrdinalIgnoreCase)) + 1);
 
                         int adaptive = PickBatchSize(t.BodyRows, (int)numBatch.Minimum, (int)numBatch.Maximum);
@@ -97,7 +105,6 @@ namespace XQLite.AddIn
 
                                 var chunk = ReadBodyChunkWithRowIndex(t, headers, idx, take).ToList();
 
-                                // 두 갈래로 분류
                                 var rowsForUpsert = new List<Dictionary<string, object?>>(chunk.Count);
                                 var cellsForInsert = new List<EditCell>(chunk.Count * Math.Max(1, headers.Length - 1));
                                 var tempKeyToExcelRow = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -105,12 +112,9 @@ namespace XQLite.AddIn
                                 foreach (var item in chunk)
                                 {
                                     var row = item.Data;
-                                    // id 유무 판단
-                                    object? idVal;
-                                    row.TryGetValue(headers[keyColIdx1 - 1], out idVal);
+                                    row.TryGetValue(headers[keyColIdx1 - 1], out var idVal);
                                     var idStr = XqlCommon.Canonicalize(idVal) ?? "";
 
-                                    // 완전 빈 행 스킵 (id도 비고 나머지 비어있음)
                                     bool anyData = row.Any(kv => !string.Equals(kv.Key, headers[keyColIdx1 - 1], StringComparison.OrdinalIgnoreCase)
                                                               && kv.Value != null
                                                               && !string.IsNullOrWhiteSpace(Convert.ToString(kv.Value)));
@@ -118,12 +122,10 @@ namespace XQLite.AddIn
 
                                     if (!string.IsNullOrWhiteSpace(idStr))
                                     {
-                                        // 기존행 → upsertRows
                                         rowsForUpsert.Add(row);
                                     }
                                     else
                                     {
-                                        // 신규행 → upsertCells (임시키 = "-<엑셀실제행번호>")
                                         string tempKey = "-" + (t.BodyTop + item.RowOffset0).ToString();
                                         tempKeyToExcelRow[tempKey] = t.BodyTop + item.RowOffset0;
                                         foreach (var (k, v) in row)
@@ -134,14 +136,12 @@ namespace XQLite.AddIn
                                     }
                                 }
 
-                                // 대강의 바이트 추정(키/값 문자열 길이 합)
                                 long approxBytes =
                                     rowsForUpsert.Sum(r => r.Sum(kv => (kv.Key.Length + (kv.Value?.ToString()?.Length ?? 0))))
                                     + cellsForInsert.Count * 12;
 
                                 try
                                 {
-                                    // 1) 기존행 반영
                                     if (rowsForUpsert.Count > 0)
                                     {
                                         var res = await be.UpsertRows(tableName, rowsForUpsert, _cts.Token).ConfigureAwait(false);
@@ -152,7 +152,6 @@ namespace XQLite.AddIn
                                         }
                                     }
 
-                                    // 2) 신규행 반영 + 배정된 id를 시트에 기록
                                     if (cellsForInsert.Count > 0)
                                     {
                                         var res2 = await be.UpsertCells(cellsForInsert, _cts.Token).ConfigureAwait(false);
@@ -162,7 +161,6 @@ namespace XQLite.AddIn
                                             XqlLog.Warn($"Recover[{tableName}] upsertCells errors: " + string.Join("; ", res2.Errors));
                                         }
 
-                                        // assigned 반영 (신형/구형 모두 지원)
                                         if (res2?.Assigned != null && res2.Assigned.Count > 0)
                                         {
                                             Excel.Worksheet? ws = null;
@@ -178,11 +176,9 @@ namespace XQLite.AddIn
                                                     {
                                                         if (a == null) continue;
 
-                                                        // 신형: table/temp_row_key/new_id
                                                         var tempKey = GetProp(a, "temp_row_key");
                                                         var newId = GetProp(a, "new_id");
 
-                                                        // 구형 폴백: client_row/row_key (client_row는 없음이므로 생략)
                                                         if (string.IsNullOrWhiteSpace(tempKey))
                                                             tempKey = GetProp(a, "client_temp") ?? GetProp(a, "client_row") ?? "";
                                                         if (string.IsNullOrWhiteSpace(newId))
@@ -210,7 +206,6 @@ namespace XQLite.AddIn
                                             finally
                                             {
                                                 XqlCommon.ReleaseCom(ws);
-                                                // ExcelDnaUtil.Application은 전역 어플리케이션 객체이므로 보통 Release하지 않습니다.
                                             }
                                         }
                                     }
@@ -266,9 +261,7 @@ namespace XQLite.AddIn
             }));
         }
 
-        // ─────────────────────────────────────────────────────────
-        // Excel helpers
-        // ─────────────────────────────────────────────────────────
+        // Excel helpers (이하 동일)
         internal static List<Slice> Collect()
         {
             var list = new List<Slice>();
@@ -309,7 +302,7 @@ namespace XQLite.AddIn
         internal sealed class RowRead
         {
             public Dictionary<string, object?> Data { get; set; } = default!;
-            public int RowOffset0 { get; set; } // body 내 0-based offset
+            public int RowOffset0 { get; set; }
         }
 
         internal static IEnumerable<RowRead> ReadBodyChunkWithRowIndex(Slice s, string[] headers, int startRow1, int take)
@@ -334,7 +327,7 @@ namespace XQLite.AddIn
                         ss = ss.Trim();
                         v = string.IsNullOrEmpty(ss) ? null : ss;
                     }
-                    d[headers[c - 1]] = v; // 숫자/날짜 등은 Value2 원본 유지
+                    d[headers[c - 1]] = v;
                 }
                 yield return new RowRead { Data = d, RowOffset0 = (startRow1 - 1) + (r - 1) };
             }

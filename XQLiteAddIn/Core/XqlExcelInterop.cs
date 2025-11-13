@@ -19,17 +19,6 @@ namespace XQLite.AddIn
         private bool _started;
         private bool _eventsHooked;
 
-        // ===== 강한 참조용 이벤트 델리게이트 필드들 (COM 연결점 보존)
-        private Excel.AppEvents_SheetChangeEventHandler? _ehSheetChange;
-        private Excel.AppEvents_SheetTableUpdateEventHandler? _ehSheetTableUpdate;
-        private Excel.AppEvents_SheetSelectionChangeEventHandler? _ehSheetSelectionChange;
-
-        private Excel.AppEvents_WorkbookOpenEventHandler? _ehWorkbookOpen;
-        private Excel.AppEvents_WorkbookBeforeCloseEventHandler? _ehWorkbookBeforeClose;
-        private Excel.AppEvents_WorkbookBeforeSaveEventHandler? _ehWorkbookBeforeSave;
-        private Excel.AppEvents_SheetBeforeDeleteEventHandler? _ehSheetBeforeDelete;
-        private Excel.AppEvents_WorkbookNewSheetEventHandler? _ehWorkbookNewSheet;
-
         // 프로그램적 갱신 시 SheetChange 무시 플래그
         private bool _squelchSheetChange;
 
@@ -84,27 +73,16 @@ namespace XQLite.AddIn
 
             try
             {
-                _ehSheetChange = new Excel.AppEvents_SheetChangeEventHandler(App_SheetChange);
-                _ehSheetTableUpdate = new Excel.AppEvents_SheetTableUpdateEventHandler(App_SheetTableUpdate);
-                _ehSheetSelectionChange = new Excel.AppEvents_SheetSelectionChangeEventHandler(App_SheetSelectionChange);
+                app.SheetChange += App_SheetChange;
+                app.SheetTableUpdate += App_SheetTableUpdate;
+                app.SheetSelectionChange += App_SheetSelectionChange;
 
-                _ehWorkbookOpen = new Excel.AppEvents_WorkbookOpenEventHandler(App_WorkbookOpen);
-                _ehWorkbookBeforeClose = new Excel.AppEvents_WorkbookBeforeCloseEventHandler(App_WorkbookBeforeClose);
-                _ehWorkbookBeforeSave = new Excel.AppEvents_WorkbookBeforeSaveEventHandler(App_WorkbookBeforeSave);
+                app.WorkbookOpen += App_WorkbookOpen;
+                app.WorkbookBeforeClose += App_WorkbookBeforeClose;
+                app.WorkbookBeforeSave += App_WorkbookBeforeSave;
 
-                _ehSheetBeforeDelete = new Excel.AppEvents_SheetBeforeDeleteEventHandler(App_SheetBeforeDelete);
-                _ehWorkbookNewSheet = new Excel.AppEvents_WorkbookNewSheetEventHandler(App_WorkbookNewSheet);
-
-                app.SheetChange += _ehSheetChange;
-                app.SheetTableUpdate += _ehSheetTableUpdate;
-                app.SheetSelectionChange += _ehSheetSelectionChange;
-
-                app.WorkbookOpen += _ehWorkbookOpen;
-                app.WorkbookBeforeClose += _ehWorkbookBeforeClose;
-                app.WorkbookBeforeSave += _ehWorkbookBeforeSave;
-
-                app.SheetBeforeDelete += _ehSheetBeforeDelete;
-                app.WorkbookNewSheet += _ehWorkbookNewSheet;
+                app.SheetBeforeDelete += App_SheetBeforeDelete;
+                app.WorkbookNewSheet += App_WorkbookNewSheet;
 
                 _eventsHooked = true;
             }
@@ -118,50 +96,33 @@ namespace XQLite.AddIn
         {
             if (!_eventsHooked)
             {
-                ClearDelegateRefs();
                 return;
             }
 
             var app = XqlAddIn.App;
             if (app == null)
             {
-                ClearDelegateRefs();
                 _eventsHooked = false;
                 return;
             }
 
             try
             {
-                if (_ehSheetChange != null) app.SheetChange -= _ehSheetChange;
-                if (_ehSheetTableUpdate != null) app.SheetTableUpdate -= _ehSheetTableUpdate;
-                if (_ehSheetSelectionChange != null) app.SheetSelectionChange -= _ehSheetSelectionChange;
+                app.SheetChange -= App_SheetChange;
+                app.SheetTableUpdate -= App_SheetTableUpdate;
+                app.SheetSelectionChange -= App_SheetSelectionChange;
 
-                if (_ehWorkbookOpen != null) app.WorkbookOpen -= _ehWorkbookOpen;
-                if (_ehWorkbookBeforeClose != null) app.WorkbookBeforeClose -= _ehWorkbookBeforeClose;
-                if (_ehWorkbookBeforeSave != null) app.WorkbookBeforeSave -= _ehWorkbookBeforeSave;
+                app.WorkbookOpen -= App_WorkbookOpen;
+                app.WorkbookBeforeClose -= App_WorkbookBeforeClose;
+                app.WorkbookBeforeSave -= App_WorkbookBeforeSave;
 
-                if (_ehSheetBeforeDelete != null) app.SheetBeforeDelete -= _ehSheetBeforeDelete;
-                if (_ehWorkbookNewSheet != null) app.WorkbookNewSheet -= _ehWorkbookNewSheet;
+                app.SheetBeforeDelete -= App_SheetBeforeDelete;
+                app.WorkbookNewSheet -= App_WorkbookNewSheet;
             }
             catch { }
             finally
             {
-                ClearDelegateRefs();
                 _eventsHooked = false;
-            }
-
-            void ClearDelegateRefs()
-            {
-                _ehSheetChange = null;
-                _ehSheetTableUpdate = null;
-                _ehSheetSelectionChange = null;
-
-                _ehWorkbookOpen = null;
-                _ehWorkbookBeforeClose = null;
-                _ehWorkbookBeforeSave = null;
-
-                _ehSheetBeforeDelete = null;
-                _ehWorkbookNewSheet = null;
             }
         }
 
@@ -416,7 +377,7 @@ namespace XQLite.AddIn
 
         private void App_WorkbookBeforeClose(Excel.Workbook wb, ref bool Cancel)
         {
-            var _ = _collab.ReleaseByMe();
+            //var _ = _collab.ReleaseByMe();
             try { _sync.FlushAllPendingsNowAsync(processTableOpsFirst: true).GetAwaiter().GetResult(); } catch { }
             try { _sync.Stop(); } catch { }
             try { XqlSheet.SaveMetaToActiveWorkbookIfAny(); } catch { }

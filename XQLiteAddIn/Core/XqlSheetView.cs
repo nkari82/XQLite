@@ -1172,7 +1172,7 @@ namespace XQLite.AddIn
                     catch { }
                 }
 
-                if (!cells.TryGetValue(colName, out var val)) continue;
+                if (!cells!.TryGetValue(colName, out var val)) continue;
 
                 using var rg = SmartCom<Range>.Wrap((Excel.Range)ws.Cells[row, header.Column + c]);
                 if (rg.Value == null) continue;

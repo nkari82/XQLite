@@ -1193,14 +1193,14 @@ namespace XQLite.AddIn
 
                         if (idx.TryGetValue(keyName, out int keyCol0))
                         {
-                            data[r, keyCol0] = p.RowKey ?? (p.Cells.TryGetValue(keyName, out var kv) ? kv : null);
+                            data[r, keyCol0] = p.RowKey! ?? (p.Cells!.TryGetValue(keyName!, out var kv) ? kv! : null!);
                         }
 
                         foreach (var kv in p.Cells)
                         {
                             if (kv.Key.Equals(keyName, StringComparison.OrdinalIgnoreCase)) continue;
                             if (!idx.TryGetValue(kv.Key, out int ci)) continue;
-                            data[r, ci] = kv.Value;
+                            data[r, ci] = kv.Value!;
                         }
                     }
 

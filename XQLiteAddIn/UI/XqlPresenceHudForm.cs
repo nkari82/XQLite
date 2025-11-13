@@ -1,4 +1,4 @@
-﻿// XqlPresenceHudForm.cs
+﻿// 교체본: XqlPresenceHudForm.cs
 using System;
 using System.Threading;
 using System.Threading.Tasks;
@@ -38,9 +38,39 @@ namespace XQLite.AddIn
             Controls.Add(_lv);
 
             Load += async (_, __) => await RefreshList().ConfigureAwait(false);
-            FormClosed += (_, __) => { try { _cts?.Cancel(); } catch { } };
-            _auto.Tick += async (_, __) => await RefreshList().ConfigureAwait(false);
+
+            _auto.Tick += Auto_Tick;
             _auto.Start();
+        }
+
+        private async void Auto_Tick(object? sender, EventArgs e)
+        {
+            await RefreshList();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            try
+            {
+                _auto.Stop();
+                _auto.Tick -= Auto_Tick;
+                _auto.Dispose();
+            }
+            catch { }
+
+            try
+            {
+                _cts?.Cancel();
+                _cts?.Dispose();
+            }
+            catch { }
+            finally
+            {
+                _cts = null;
+            }
+
+            _inst = null;
+            base.OnFormClosed(e);
         }
 
         private async Task RefreshList()
@@ -57,7 +87,6 @@ namespace XQLite.AddIn
 
                 var list = await be.FetchPresence(newCts.Token).ConfigureAwait(false);
 
-                // UI 갱신
                 if (IsHandleCreated && !IsDisposed && list != null)
                 {
                     BeginInvoke(new Action(() =>
@@ -71,7 +100,6 @@ namespace XQLite.AddIn
                             {
                                 if (p == null) continue;
 
-                                // when 문자열 만들기 (ms → 현지시간)
                                 string when = "";
                                 if (p.updated_at.HasValue && p.updated_at.Value > 0)
                                 {
@@ -83,7 +111,6 @@ namespace XQLite.AddIn
                                     catch (Exception ex) { XqlLog.Warn("Presence when parse failed: " + ex.Message); }
                                 }
 
-                                // where: "sheet/cell" 또는 빈 문자열
                                 string where =
                                     (string.IsNullOrWhiteSpace(p.sheet) && string.IsNullOrWhiteSpace(p.cell))
                                     ? ""
@@ -98,7 +125,6 @@ namespace XQLite.AddIn
             }
             catch (OperationCanceledException)
             {
-                // 타임아웃/취소는 무시
             }
             catch (Exception ex)
             {
