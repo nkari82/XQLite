@@ -202,6 +202,8 @@ namespace XQLite.AddIn
         private readonly Timer _heartbeat;
         private Timer? _resubTimer;
 
+        private volatile bool _disposed;
+
         public IXqlBackend.ConnState State { get; private set; } = IXqlBackend.ConnState.Connecting;
         public string? StateDetail { get; private set; }
         public DateTime LastOkUtc { get; private set; } = DateTime.MinValue;
@@ -266,6 +268,10 @@ namespace XQLite.AddIn
 
         public void Dispose()
         {
+            if (_disposed) return;
+            _disposed = true;
+
+            // 1) 더 이상 구독/재구독/heartbeat가 돌지 않도록 즉시 차단
             try { StopSubscription(); } catch { }
             try { _resubTimer?.Dispose(); _resubTimer = null; } catch { }
             try { _http.Dispose(); } catch { }
@@ -379,9 +385,11 @@ namespace XQLite.AddIn
 
         public void StartSubscription(Action<ServerEvent> onEvent, long since)
         {
+            if (_disposed) return;
+
             StopSubscription();
 
-            // 마지막 본 버전 기준으로 보정
+            // 마지막 본 버전 기준 보정
             var start = Math.Max(since, Interlocked.Read(ref _lastSeenVersion));
             var since32 = (int)Clamp(start, int.MinValue, int.MaxValue);
             var req = new GraphQLRequest { Query = SUB_ROWS, Variables = new { since = (int?)since32 } };
@@ -390,11 +398,12 @@ namespace XQLite.AddIn
             var sub = observable.Subscribe(
                 p =>
                 {
+                    if (_disposed) return;
+
                     _subRetry = 0;
                     try
                     {
                         var ev = ParseSub(p.Data);
-                        // 최신 버전 기억
                         if (ev.MaxRowVersion > 0)
                             Interlocked.Exchange(ref _lastSeenVersion, ev.MaxRowVersion);
 
@@ -406,22 +415,49 @@ namespace XQLite.AddIn
                         SetState(IXqlBackend.ConnState.Degraded, "sub parse: " + ex.GetType().Name);
                     }
                 },
-                _ => Resubscribe(onEvent, since),
-                () => Resubscribe(onEvent, since)
-            );
+                _ =>
+                {
+                    if (_disposed) return;
+                    Resubscribe(onEvent, since);
+                },
+                () =>
+                {
+                    if (_disposed) return;
+                    Resubscribe(onEvent, since);
+                });
+
             Interlocked.Exchange(ref _subscription, sub)?.Dispose();
         }
 
         private void Resubscribe(Action<ServerEvent> onEvent, long since)
         {
+            if (_disposed) return;
+
             StopSubscription();
+
             var delayMs = (int)Math.Min(30_000, 500 * Math.Pow(2, Math.Min(_subRetry++, 10)));
-            _resubTimer?.Dispose();
+
+            var old = Interlocked.Exchange(ref _resubTimer, null);
+            try { old?.Dispose(); } catch { }
+
             _resubTimer = new Timer(_ =>
             {
-                try { StartSubscription(onEvent, since); }
-                finally { _resubTimer?.Dispose(); _resubTimer = null; }
+                try
+                {
+                    if (_disposed) return;
+                    StartSubscription(onEvent, since);
+                }
+                finally
+                {
+                    try
+                    {
+                        var t = Interlocked.Exchange(ref _resubTimer, null);
+                        t?.Dispose();
+                    }
+                    catch { }
+                }
             }, null, delayMs, Timeout.Infinite);
+
             SetState(IXqlBackend.ConnState.Connecting, $"resub in {delayMs}ms");
         }
 

@@ -17,7 +17,6 @@ namespace XQLite.AddIn
         private readonly XqlBackup _backup;
 
         private bool _started;
-        private bool _eventsHooked;
 
         // 프로그램적 갱신 시 SheetChange 무시 플래그
         private bool _squelchSheetChange;
@@ -52,79 +51,39 @@ namespace XQLite.AddIn
             // 자동 푸시/풀 타이머 및 구독 활성화
             try { _sync.Start(); } catch { }
 
-            HookExcelEvents();
+            XqlAddIn.App!.SheetChange += App_SheetChange;
+            XqlAddIn.App!.SheetTableUpdate += App_SheetTableUpdate;
+            XqlAddIn.App!.SheetSelectionChange += App_SheetSelectionChange;
+            
+            XqlAddIn.App!.WorkbookOpen += App_WorkbookOpen;
+            XqlAddIn.App!.WorkbookBeforeClose += App_WorkbookBeforeClose;
+            XqlAddIn.App!.WorkbookBeforeSave += App_WorkbookBeforeSave;
+            
+            XqlAddIn.App!.SheetBeforeDelete += App_SheetBeforeDelete;
+            XqlAddIn.App!.WorkbookNewSheet += App_WorkbookNewSheet;
         }
 
         public void Stop()
         {
             if (!_started) return;
             _started = false;
-            try { UnhookExcelEvents(); } catch { }
+            try 
+            {
+                XqlAddIn.App!.SheetChange -= App_SheetChange;
+                XqlAddIn.App!.SheetTableUpdate -= App_SheetTableUpdate;
+                XqlAddIn.App!.SheetSelectionChange -= App_SheetSelectionChange;
+                
+                XqlAddIn.App!.WorkbookOpen -= App_WorkbookOpen;
+                XqlAddIn.App!.WorkbookBeforeClose -= App_WorkbookBeforeClose;
+                XqlAddIn.App!.WorkbookBeforeSave -= App_WorkbookBeforeSave;
+                
+                XqlAddIn.App!.SheetBeforeDelete -= App_SheetBeforeDelete;
+                XqlAddIn.App!.WorkbookNewSheet -= App_WorkbookNewSheet;
+            } catch { }
         }
 
         public void Dispose() => Stop();
 
-        // ===== 이벤트 구독/해제 (강참조 유지 + 이중구독 방지)
-        private void HookExcelEvents()
-        {
-            if (_eventsHooked) return;
-            var app = XqlAddIn.App;
-            if (app == null) return;
-
-            try
-            {
-                app.SheetChange += App_SheetChange;
-                app.SheetTableUpdate += App_SheetTableUpdate;
-                app.SheetSelectionChange += App_SheetSelectionChange;
-
-                app.WorkbookOpen += App_WorkbookOpen;
-                app.WorkbookBeforeClose += App_WorkbookBeforeClose;
-                app.WorkbookBeforeSave += App_WorkbookBeforeSave;
-
-                app.SheetBeforeDelete += App_SheetBeforeDelete;
-                app.WorkbookNewSheet += App_WorkbookNewSheet;
-
-                _eventsHooked = true;
-            }
-            catch
-            {
-                try { UnhookExcelEvents(); } catch { }
-            }
-        }
-
-        private void UnhookExcelEvents()
-        {
-            if (!_eventsHooked)
-            {
-                return;
-            }
-
-            var app = XqlAddIn.App;
-            if (app == null)
-            {
-                _eventsHooked = false;
-                return;
-            }
-
-            try
-            {
-                app.SheetChange -= App_SheetChange;
-                app.SheetTableUpdate -= App_SheetTableUpdate;
-                app.SheetSelectionChange -= App_SheetSelectionChange;
-
-                app.WorkbookOpen -= App_WorkbookOpen;
-                app.WorkbookBeforeClose -= App_WorkbookBeforeClose;
-                app.WorkbookBeforeSave -= App_WorkbookBeforeSave;
-
-                app.SheetBeforeDelete -= App_SheetBeforeDelete;
-                app.WorkbookNewSheet -= App_WorkbookNewSheet;
-            }
-            catch { }
-            finally
-            {
-                _eventsHooked = false;
-            }
-        }
 
         // ===== Commit: Task 래핑 (async void 지양)
         public void Cmd_CommitSync() => _ = Cmd_CommitSyncAsync();
@@ -377,7 +336,7 @@ namespace XQLite.AddIn
 
         private void App_WorkbookBeforeClose(Excel.Workbook wb, ref bool Cancel)
         {
-            //var _ = _collab.ReleaseByMe();
+            Debug.WriteLine(string.Format("App_WorkbookBeforeClose: {0}", Cancel));
             try { _sync.FlushAllPendingsNowAsync(processTableOpsFirst: true).GetAwaiter().GetResult(); } catch { }
             try { _sync.Stop(); } catch { }
             try { XqlSheet.SaveMetaToActiveWorkbookIfAny(); } catch { }

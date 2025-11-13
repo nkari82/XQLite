@@ -66,6 +66,7 @@ namespace XQLite.AddIn
             _pushTimer.Change(_pushIntervalMs, _pushIntervalMs);
             _pullTimer.Change(_pullIntervalMs, _pullIntervalMs);
 
+#if false
             _ = Task.Run(async () =>
             {
                 try
@@ -75,6 +76,7 @@ namespace XQLite.AddIn
                 }
                 catch { }
             });
+#endif
         }
 
         public void Stop()

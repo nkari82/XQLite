@@ -17,6 +17,7 @@ namespace XQLite.AddIn
         internal static XqlBackup? Backup => _backup;
         internal static XqlExcelInterop? ExcelInterop => _interop;
 
+        // #FIXME 엑셀 커스텀 프로퍼티 전역에 숨기자
         private static readonly string AppDir =
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "XQLite");
         private static readonly string CfgPath = Path.Combine(AppDir, "config.json");
