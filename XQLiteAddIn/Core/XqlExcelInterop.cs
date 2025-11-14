@@ -1,5 +1,4 @@
-﻿using Microsoft.Office.Interop.Excel;
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -337,9 +336,14 @@ namespace XQLite.AddIn
         private void App_WorkbookBeforeClose(Excel.Workbook wb, ref bool Cancel)
         {
             Debug.WriteLine(string.Format("App_WorkbookBeforeClose: {0}", Cancel));
+
+#if false
             try { _sync.FlushAllPendingsNowAsync(processTableOpsFirst: true).GetAwaiter().GetResult(); } catch { }
+#endif
             try { _sync.Stop(); } catch { }
             try { XqlSheet.SaveMetaToActiveWorkbookIfAny(); } catch { }
+
+            XqlAddIn.StopRuntime();
         }
 
         private void App_WorkbookNewSheet(Excel.Workbook Wb, object Sh)
@@ -473,7 +477,7 @@ namespace XQLite.AddIn
             }
         }
 
-        private void App_SheetTableUpdate(object Sh, TableObject Target)
+        private void App_SheetTableUpdate(object Sh, Excel.TableObject Target)
         {
             Debug.WriteLine("TableUpdate");
         }

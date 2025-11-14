@@ -38,10 +38,15 @@ namespace XQLite.AddIn
 
         private long _lastGapPullSince = 0;
 
+
         private readonly Dictionary<string, string?> _lastCommittedCellValue = new(StringComparer.Ordinal);
 
         private const int PENDING_JSON_MAX_BYTES = 2 * 1024 * 1024;
 
+        // Stop/Dispose 이후에는 모든 타이머/구독 콜백이 바로 빠져나가도록 하는 게이트
+        private bool IsActive => _started && !_disposed && !_cts.IsCancellationRequested;
+
+        // 생성자
         public XqlSync(IXqlBackend backend, XqlSheet sheet, int pushIntervalMs = 2000, int pullIntervalMs = 10000)
         {
             _sheet = sheet ?? throw new ArgumentNullException(nameof(sheet));
@@ -50,9 +55,10 @@ namespace XQLite.AddIn
             _pushIntervalMs = Math.Max(250, pushIntervalMs);
             _pullIntervalMs = Math.Max(1000, pullIntervalMs);
 
-            _pushTimer = new Timer(_ => FlushPendings(), null, Timeout.Infinite, Timeout.Infinite);
-            _pullTimer = new Timer(_ => Pull(), null, Timeout.Infinite, Timeout.Infinite);
+            _pushTimer = new Timer(OnPushTimer, null, Timeout.Infinite, Timeout.Infinite);
+            _pullTimer = new Timer(OnPullTimer, null, Timeout.Infinite, Timeout.Infinite);
         }
+
 
         public void Start()
         {
@@ -63,8 +69,8 @@ namespace XQLite.AddIn
 
             _backend.StartSubscription(OnServerEvent, MaxRowVersion);
 
-            _pushTimer.Change(_pushIntervalMs, _pushIntervalMs);
-            _pullTimer.Change(_pullIntervalMs, _pullIntervalMs);
+            _pushTimer?.Change(_pushIntervalMs, _pushIntervalMs);
+            _pullTimer?.Change(_pullIntervalMs, _pullIntervalMs);
 
 #if false
             _ = Task.Run(async () =>
@@ -86,8 +92,8 @@ namespace XQLite.AddIn
 
             try { _cts.Cancel(); } catch { }
 
-            try { _pushTimer.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
-            try { _pullTimer.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+            try { _pushTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+            try { _pullTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
 
             try { _backend.StopSubscription(); } catch { }
         }
@@ -97,8 +103,8 @@ namespace XQLite.AddIn
             if (_disposed) return;
             _disposed = true;
             try { Stop(); } catch { }
-            try { _pushTimer.Dispose(); } catch { }
-            try { _pullTimer.Dispose(); } catch { }
+            try { _pushTimer?.Dispose(); } catch { }
+            try { _pullTimer?.Dispose(); } catch { }
             try { _cts.Dispose(); } catch { }
         }
 
@@ -240,6 +246,7 @@ namespace XQLite.AddIn
         /// <summary>Pull(증분/부트스트랩 공유 경로). 새 시트면 헤더/데이터 손대지 않음.</summary>
         public async Task PullSince(long? sinceOverride = null)
         {
+            if (!IsActive) return;
             if (XqlCommon.NowMs() < _pullBackoffUntilMs) return;
             if (Interlocked.Exchange(ref _pulling, 1) == 1) return;
 
@@ -422,8 +429,8 @@ namespace XQLite.AddIn
         private long _maxRowVersionGlobal;
         private readonly ConcurrentDictionary<string, long> _maxRowVersionByTable = new(StringComparer.Ordinal);
 
-        private readonly Timer _pushTimer;
-        private readonly Timer _pullTimer;
+        private readonly System.Threading.Timer? _pushTimer = null;
+        private readonly System.Threading.Timer? _pullTimer = null;
 
         private volatile bool _started;
         private volatile bool _disposed;
@@ -716,19 +723,27 @@ namespace XQLite.AddIn
 
         // ========= 플러시 루프 =========
 
-        private void FlushPendings()
+        // Timer 콜백: Push 쪽
+        private async void OnPushTimer(object? state)
         {
-            if (!_started || _disposed) return;
+            if (!IsActive) return;
 
             try
             {
                 if (!_pushSem.Wait(0)) return;
-                _ = Task.Run(async () =>
+
+                try
                 {
-                    try { await FlushPendingsCore(processTableOpsFirst: true); }
-                    catch (Exception ex) { PushConflict(Conflict.System("pending.core", ex.Message)); }
-                    finally { _pushSem.Release(); }
-                });
+                    await FlushPendingsCore(processTableOpsFirst: true).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    PushConflict(Conflict.System("pending.core", ex.Message));
+                }
+                finally
+                {
+                    _pushSem.Release();
+                }
             }
             catch (Exception ex)
             {
@@ -736,13 +751,28 @@ namespace XQLite.AddIn
             }
         }
 
+
+        // Timer 콜백: Pull 쪽
+        private async void OnPullTimer(object? state)
+        {
+            if (!IsActive) return;
+
+            try
+            {
+                await PullSince(null).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                PushConflict(Conflict.System("pull", ex.Message));
+            }
+        }
+
+
         private void PushConflict(Conflict c)
         {
             _conflicts.Enqueue(c);
             while (_conflicts.Count > CONFLICT_MAX) _conflicts.TryDequeue(out _);
         }
-
-        private void Pull() { _ = PullCore(); }
 
         private async Task<PullResult?> PullCore(long? sinceOverride = null)
         {
@@ -1232,8 +1262,10 @@ namespace XQLite.AddIn
         }
 
         // ========= 구독 이벤트 =========
-        private void OnServerEvent(ServerEvent ev)
+        private async void OnServerEvent(ServerEvent ev)
         {
+            if (!IsActive) return;
+
             try
             {
                 var before = MaxRowVersion;
@@ -1241,31 +1273,30 @@ namespace XQLite.AddIn
                 bool advanced = HasAnyTableAdvanced(ev.MaxByTable) || (ev.MaxRowVersion > before);
                 if (advanced)
                 {
-                    _ = Task.Run(async () =>
-                    {
-                        try
-                        {
-                            bool needs = await OnExcelThreadAsync(() =>
-                            {
-                                using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlAddIn.App!.ActiveSheet);
-                                return wsW?.Value != null && XqlSheet.NeedsBootstrap(wsW.Value);
-                            }).ConfigureAwait(false);
 
-                            if (needs)
+                    try
+                    {
+                        bool needs = await OnExcelThreadAsync(() =>
+                        {
+                            using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlAddIn.App!.ActiveSheet);
+                            return wsW?.Value != null && XqlSheet.NeedsBootstrap(wsW.Value);
+                        }).ConfigureAwait(false);
+
+                        if (needs)
+                        {
+                            await PullSince(0).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            var filtered = FilterPatchesByTableVersion(ev.Patches, ev.MaxByTable, _maxRowVersionByTable, ApplyAlias);
+                            if (filtered is { Count: > 0 })
                             {
-                                await PullSince(0).ConfigureAwait(false);
-                            }
-                            else
-                            {
-                                var filtered = FilterPatchesByTableVersion(ev.Patches, ev.MaxByTable, _maxRowVersionByTable, ApplyAlias);
-                                if (filtered is { Count: > 0 })
-                                {
-                                    XqlSheetView.ApplyPlanAndPatches(null, filtered);
-                                }
+                                XqlSheetView.ApplyPlanAndPatches(null, filtered);
                             }
                         }
-                        catch (Exception ex) { PushConflict(Conflict.System("subscription", ex.Message)); }
-                    });
+                    }
+                    catch (Exception ex) { PushConflict(Conflict.System("subscription", ex.Message)); }
+
                 }
 
                 if (ev.MaxRowVersion > 0)

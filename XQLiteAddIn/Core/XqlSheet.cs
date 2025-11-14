@@ -1,5 +1,4 @@
 ﻿// XqlSheet.cs
-using Microsoft.Office.Interop.Excel;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using System;
@@ -481,7 +480,7 @@ namespace XQLite.AddIn
                 catch (COMException) { return false; }
 
                 // 1) UsedRange
-                using (var used = SmartCom<Range>.Wrap(ws.UsedRange))
+                using (var used = SmartCom<Excel.Range>.Wrap(ws.UsedRange))
                 {
                     if (used.Value != null)
                     {
@@ -495,7 +494,7 @@ namespace XQLite.AddIn
                 }
 
                 // 2) SpecialCells(xlCellTypeLastCell)
-                using (var lastCell = SmartCom<Range>.Wrap(ws.Cells.SpecialCells(Excel.XlCellType.xlCellTypeLastCell) as Excel.Range))
+                using (var lastCell = SmartCom<Excel.Range>.Wrap(ws.Cells.SpecialCells(Excel.XlCellType.xlCellTypeLastCell) as Excel.Range))
                 {
                     if (lastCell.Value != null)
                     {
@@ -507,8 +506,8 @@ namespace XQLite.AddIn
                 }
 
                 // 3) Find("*", xlPrevious)
-                using (var after = SmartCom<Range>.Wrap(ws.Cells[1, 1] as Excel.Range))
-                using (var finder = SmartCom<Range>.Wrap(ws.Cells.Find(What: "*",
+                using (var after = SmartCom<Excel.Range>.Wrap(ws.Cells[1, 1] as Excel.Range))
+                using (var finder = SmartCom<Excel.Range>.Wrap(ws.Cells.Find(What: "*",
                         After: after.Value,
                         LookIn: Excel.XlFindLookIn.xlValues,
                         LookAt: Excel.XlLookAt.xlPart,
@@ -538,9 +537,9 @@ namespace XQLite.AddIn
             int firstCol = Math.Max(1, fc);
             int lastCol = Math.Max(firstCol, lc);
 
-            using var s = SmartCom<Range>.Wrap(ws.Cells[1, firstCol] as Excel.Range);
-            using var e = SmartCom<Range>.Wrap(ws.Cells[1, lastCol] as Excel.Range);
-            using var header = SmartCom<Range>.Wrap(ws.Range[s.Value, e.Value]);
+            using var s = SmartCom<Excel.Range>.Wrap(ws.Cells[1, firstCol] as Excel.Range);
+            using var e = SmartCom<Excel.Range>.Wrap(ws.Cells[1, lastCol] as Excel.Range);
+            using var header = SmartCom<Excel.Range>.Wrap(ws.Range[s.Value, e.Value]);
             var detached = header.Detach()!;
             var names = ComputeHeaderNames(detached);
             return (detached, names);
@@ -555,14 +554,14 @@ namespace XQLite.AddIn
 
             for (int c = lastCol; c >= 1; --c)
             {
-                using var cell = SmartCom<Range>.Wrap(sh.Cells[hr, c] as Excel.Range);
+                using var cell = SmartCom<Excel.Range>.Wrap(sh.Cells[hr, c] as Excel.Range);
                 string txt = (Convert.ToString(cell.Value?.Value2, CultureInfo.InvariantCulture) ?? "").Trim();
                 if (!string.IsNullOrEmpty(txt)) { last = c; break; }
             }
 
-            using var s = SmartCom<Range>.Wrap(sh.Cells[hr, 1] as Excel.Range);
-            using var e = SmartCom<Range>.Wrap(sh.Cells[hr, last] as Excel.Range);
-            return SmartCom<Range>.Wrap(sh.Range[s.Value, e.Value]).Detach()!;
+            using var s = SmartCom<Excel.Range>.Wrap(sh.Cells[hr, 1] as Excel.Range);
+            using var e = SmartCom<Excel.Range>.Wrap(sh.Cells[hr, last] as Excel.Range);
+            return SmartCom<Excel.Range>.Wrap(sh.Range[s.Value, e.Value]).Detach()!;
         }
 
         internal static List<string> ComputeHeaderNames(Excel.Range header)
@@ -582,8 +581,8 @@ namespace XQLite.AddIn
                     var raw = (Convert.ToString(v[Math.Min(1, rows), c], CultureInfo.InvariantCulture) ?? string.Empty).Trim();
                     if (string.IsNullOrEmpty(raw))
                     {
-                        using var hc = SmartCom<Range>.Wrap(header.Cells[1, c] as Excel.Range);
-                        raw = XqlCommon.ColumnIndexToLetter((hc.Value as Range)!.Column);
+                        using var hc = SmartCom<Excel.Range>.Wrap(header.Cells[1, c] as Excel.Range);
+                        raw = XqlCommon.ColumnIndexToLetter(hc.Value!.Column);
                     }
                     names.Add(raw);
                 }
@@ -593,8 +592,8 @@ namespace XQLite.AddIn
             // 단일 셀 혹은 1차원
             for (int i = 1; i <= header.Columns.Count; i++)
             {
-                using var hc = SmartCom<Range>.Wrap(header.Cells[1, i] as Excel.Range);
-                var raw = (Convert.ToString((hc.Value as Range)!.Value2, CultureInfo.InvariantCulture) ?? string.Empty).Trim();
+                using var hc = SmartCom<Excel.Range>.Wrap(header.Cells[1, i] as Excel.Range);
+                var raw = (Convert.ToString(hc.Value!.Value2, CultureInfo.InvariantCulture) ?? string.Empty).Trim();
                 names.Add(string.IsNullOrEmpty(raw) ? XqlCommon.ColumnIndexToLetter(hc.Value.Column) : raw!);
             }
             return names;
@@ -605,8 +604,8 @@ namespace XQLite.AddIn
             if (header == null || header.Columns.Count == 0) return true;
             for (int i = 1; i <= header.Columns.Count; i++)
             {
-                using var hc = SmartCom<Range>.Wrap(header.Cells[1, i] as Excel.Range);
-                var name = (Convert.ToString((hc.Value as Range)!.Value2, CultureInfo.InvariantCulture) ?? "").Trim();
+                using var hc = SmartCom<Excel.Range>.Wrap(header.Cells[1, i] as Excel.Range);
+                var name = (Convert.ToString(hc.Value!.Value2, CultureInfo.InvariantCulture) ?? "").Trim();
                 var expect = XqlCommon.ColumnIndexToLetter(header.Column + i - 1);
                 if (!string.Equals(name, expect, StringComparison.Ordinal))
                     return false;
@@ -671,18 +670,18 @@ namespace XQLite.AddIn
 
             foreach (Excel.ListObject lo in ws.ListObjects)
             {
-                using var header = SmartCom<Range>.Wrap(lo.HeaderRowRange);
-                using var body = SmartCom<Range>.Wrap(lo.DataBodyRange);
+                using var header = SmartCom<Excel.Range>.Wrap(lo.HeaderRowRange);
+                using var body = SmartCom<Excel.Range>.Wrap(lo.DataBodyRange);
 
                 bool hit = false;
                 if (header.Value != null)
                 {
-                    using var inter1 = SmartCom<Range>.Wrap(XqlCommon.Intersect(ws, rng, header.Value));
+                    using var inter1 = SmartCom<Excel.Range>.Wrap(XqlCommon.Intersect(ws, rng, header.Value));
                     hit |= inter1.Value != null;
                 }
                 if (!hit && body.Value != null)
                 {
-                    using var inter2 = SmartCom<Range>.Wrap(XqlCommon.Intersect(ws, rng, body.Value));
+                    using var inter2 = SmartCom<Excel.Range>.Wrap(XqlCommon.Intersect(ws, rng, body.Value));
                     hit |= inter2.Value != null;
                 }
                 if (hit) return lo;
@@ -759,7 +758,7 @@ namespace XQLite.AddIn
             foreach (Excel.ListObject? lo in ws.ListObjects)
             {
                 if (lo is null) continue;
-                using var header = SmartCom<Range>.Wrap(lo.HeaderRowRange);
+                using var header = SmartCom<Excel.Range>.Wrap(lo.HeaderRowRange);
                 if (header.Value == null) continue;
 
                 var v = header.Value.Value2 as object[,];
@@ -920,11 +919,11 @@ namespace XQLite.AddIn
         {
             try
             {
-                using var c1 = SmartCom<Range>.Wrap(ws.Cells[firstDataRow, keyAbsCol]);
-                using var c2 = SmartCom<Range>.Wrap(ws.Cells[ws.Rows.Count, keyAbsCol]);
-                using var col = SmartCom<Range>.Wrap(ws.Range[c1.Value, c2.Value]);
+                using var c1 = SmartCom<Excel.Range>.Wrap(ws.Cells[firstDataRow, keyAbsCol]);
+                using var c2 = SmartCom<Excel.Range>.Wrap(ws.Cells[ws.Rows.Count, keyAbsCol]);
+                using var col = SmartCom<Excel.Range>.Wrap(ws.Range[c1.Value, c2.Value]);
 
-                using var hit = SmartCom<Range>.Wrap((col.Value as Range)!.Find(
+                using var hit = SmartCom<Excel.Range>.Wrap((col.Value as Excel.Range)!.Find(
                     What: rowKey,
                     LookIn: Excel.XlFindLookIn.xlValues,
                     LookAt: Excel.XlLookAt.xlWhole,
@@ -1023,8 +1022,8 @@ namespace XQLite.AddIn
                 {
                     var defSheet = (wb.ActiveSheet as Excel.Worksheet)?.Name ?? "";
                     if (string.IsNullOrWhiteSpace(defSheet)) return false;
-                    using var ws = SmartCom<Worksheet>.Wrap((Excel.Worksheet)wb.Worksheets[defSheet]);
-                    using var r = SmartCom<Range>.Wrap(ws.Value!.Range[s]);
+                    using var ws = SmartCom<Excel.Worksheet>.Wrap((Excel.Worksheet)wb.Worksheets[defSheet]);
+                    using var r = SmartCom<Excel.Range>.Wrap(ws.Value!.Range[s]);
                     if (r.Value == null) return false;
                     range = r.Detach();
                     return true;
@@ -1040,7 +1039,7 @@ namespace XQLite.AddIn
                 try { ws2 = (Excel.Worksheet)wb.Worksheets[sheetName]; }
                 catch { return false; }
 
-                using var rg = SmartCom<Range>.Wrap(ws2.Range[addr]);
+                using var rg = SmartCom<Excel.Range>.Wrap(ws2.Range[addr]);
                 if (rg.Value == null) return false;
                 range = rg.Detach();
                 return true;
@@ -1055,12 +1054,12 @@ namespace XQLite.AddIn
             {
                 var key = HeaderNameOf(ws.Name);
 
-                using var wb = SmartCom<Workbook>.Wrap((Excel.Workbook)ws.Parent);
-                using var wbn = SmartCom<Names>.Wrap(wb.Value!.Names);
-                using var wsn = SmartCom<Names>.Wrap(ws.Names);
+                using var wb = SmartCom<Excel.Workbook>.Wrap((Excel.Workbook)ws.Parent);
+                using var wbn = SmartCom<Excel.Names>.Wrap(wb.Value!.Names);
+                using var wsn = SmartCom<Excel.Names>.Wrap(ws.Names);
 
-                using var nmWB = SmartCom<Name>.Wrap(TryFindName(wbn.Value!, key));
-                using var nmWS = SmartCom<Name>.Wrap(nmWB.Value == null ? TryFindName(wsn.Value!, key) : null);
+                using var nmWB = SmartCom<Excel.Name>.Wrap(TryFindName(wbn.Value!, key));
+                using var nmWS = SmartCom<Excel.Name>.Wrap(nmWB.Value == null ? TryFindName(wsn.Value!, key) : null);
 
                 string? refers = null;
                 if (nmWB.Value != null) { try { refers = (string?)nmWB.Value.RefersTo; } catch { refers = null; } }
@@ -1070,7 +1069,7 @@ namespace XQLite.AddIn
 
                 if (!TryResolveRefersTo(wb.Value!, refers!, out var rg) || rg == null) return false;
 
-                headerRange = SmartCom<Range>.Wrap(rg).Detach()!;
+                headerRange = SmartCom<Excel.Range>.Wrap(rg).Detach()!;
                 return true;
             }
             catch { return false; }
@@ -1080,9 +1079,9 @@ namespace XQLite.AddIn
         {
             var key = HeaderNameOf(ws.Name);
 
-            using var wb = SmartCom<Workbook>.Wrap((Excel.Workbook)ws.Parent);
-            using var wbn = SmartCom<Names>.Wrap(wb.Value!.Names);
-            using var wsn = SmartCom<Names>.Wrap(ws.Names);
+            using var wb = SmartCom<Excel.Workbook>.Wrap((Excel.Workbook)ws.Parent);
+            using var wbn = SmartCom<Excel.Names>.Wrap(wb.Value!.Names);
+            using var wsn = SmartCom<Excel.Names>.Wrap(ws.Names);
 
             TryDeleteName(wsn.Value!, key);
             TryDeleteName(wbn.Value!, key);
@@ -1091,7 +1090,7 @@ namespace XQLite.AddIn
             var addr = header.Address[true, true, Excel.XlReferenceStyle.xlA1, false];
             var refersTo = $"='{sheetName}'!{addr}";
 
-            using var nm = SmartCom<Name>.Wrap(wbn.Value!.Add(Name: key, RefersTo: refersTo));
+            using var nm = SmartCom<Excel.Name>.Wrap(wbn.Value!.Add(Name: key, RefersTo: refersTo));
             try { nm.Value!.Visible = false; } catch { }
         }
 
@@ -1100,9 +1099,9 @@ namespace XQLite.AddIn
             try
             {
                 var key = HeaderNameOf(ws.Name);
-                using var wb = SmartCom<Workbook>.Wrap((Excel.Workbook)ws.Parent);
-                using var wbn = SmartCom<Names>.Wrap(wb.Value!.Names);
-                using var wsn = SmartCom<Names>.Wrap(ws.Names);
+                using var wb = SmartCom<Excel.Workbook>.Wrap((Excel.Workbook)ws.Parent);
+                using var wbn = SmartCom<Excel.Names>.Wrap(wb.Value!.Names);
+                using var wsn = SmartCom<Excel.Names>.Wrap(ws.Names);
 
                 TryDeleteName(wsn.Value!, key);
                 TryDeleteName(wbn.Value!, key);
@@ -1116,8 +1115,8 @@ namespace XQLite.AddIn
             headerRange = null!;
             try
             {
-                using var wbn = SmartCom<Names>.Wrap(wb.Names);
-                using var nmWB = SmartCom<Name>.Wrap(TryFindName(wbn.Value!, headerKey));
+                using var wbn = SmartCom<Excel.Names>.Wrap(wb.Names);
+                using var nmWB = SmartCom<Excel.Name>.Wrap(TryFindName(wbn.Value!, headerKey));
                 if (nmWB.Value == null) return false;
 
                 string refers = null!;
@@ -1125,7 +1124,7 @@ namespace XQLite.AddIn
 
                 if (!TryResolveRefersTo(wb, refers, out var rg) || rg == null) return false;
 
-                headerRange = SmartCom<Range>.Wrap(rg).Detach()!;
+                headerRange = SmartCom<Excel.Range>.Wrap(rg).Detach()!;
                 return true;
             }
             catch { return false; }
@@ -1135,7 +1134,7 @@ namespace XQLite.AddIn
         {
             try
             {
-                using var wbn = SmartCom<Names>.Wrap(wb.Names);
+                using var wbn = SmartCom<Excel.Names>.Wrap(wb.Names);
                 TryDeleteName(wbn.Value!, headerKey);
             }
             catch { }
@@ -1198,7 +1197,7 @@ namespace XQLite.AddIn
             {
                 for (int i = 1; i <= hdr.Columns.Count; i++)
                 {
-                    using var c = SmartCom<Range>.Wrap(hdr.Cells[1, i]);
+                    using var c = SmartCom<Excel.Range>.Wrap(hdr.Cells[1, i]);
                     var n = (Convert.ToString(c.Value!.Value2, CultureInfo.InvariantCulture) ?? "").Trim();
                     if (!string.IsNullOrEmpty(n) &&
                         string.Equals(n, name, StringComparison.OrdinalIgnoreCase))
@@ -1295,13 +1294,13 @@ namespace XQLite.AddIn
         {
             try
             {
-                if (TryGetHeaderMarker(ws, out var hdr)) { using var _ = SmartCom<Range>.Wrap(hdr); return false; }
+                if (TryGetHeaderMarker(ws, out var hdr)) { using var _ = SmartCom<Excel.Range>.Wrap(hdr); return false; }
 
                 if (!TryGetUsedBounds(ws, out var fr, out var fc, out var lr, out var lc)) return false;
                 if (fr == lr && fc == lc) return true; // 사실상 비어있음(1셀)
 
-                using var header = SmartCom<Range>.Wrap(GetHeaderRange(ws));
-                return IsFallbackLetterHeader((header.Value as Range)!);
+                using var header = SmartCom<Excel.Range>.Wrap(GetHeaderRange(ws));
+                return IsFallbackLetterHeader((header.Value as Excel.Range)!);
             }
             catch { return false; }
         }

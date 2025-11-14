@@ -1,9 +1,7 @@
 ﻿// XqlLog.cs
 using ExcelDna.Integration;
-using Microsoft.Office.Interop.Excel;
 using System;
 using System.Globalization;
-using XQLite.AddIn;
 using Excel = Microsoft.Office.Interop.Excel;
 
 namespace XQLite.AddIn

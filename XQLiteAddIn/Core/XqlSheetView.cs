@@ -1,6 +1,4 @@
-﻿using ExcelDna.Integration;
-using Microsoft.Office.Interop.Excel;
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
@@ -41,7 +39,7 @@ namespace XQLite.AddIn
 
         private static bool RunHeaderPipeline(HeaderOp op)
         {
-            using var wsW = SmartCom<Worksheet>.Wrap((Excel.Worksheet)XqlAddIn.App!.ActiveSheet);
+            using var wsW = SmartCom<Excel.Worksheet>.Wrap((Excel.Worksheet)XqlAddIn.App!.ActiveSheet);
             if (wsW.Value == null) return false;
 
             try
@@ -72,7 +70,7 @@ namespace XQLite.AddIn
                 // 마커가 있으면 그것, 없으면 선택/폴백으로 해석
                 if (!XqlSheet.TryGetHeaderMarker(ws, out hdr))
                 {
-                    using var selW = SmartCom<Range>.Wrap(GetSelection(ws));
+                    using var selW = SmartCom<Excel.Range>.Wrap(GetSelection(ws));
                     hdr = ResolveHeader(ws, selW.Value, XqlAddIn.Sheet!) ?? XqlSheet.GetHeaderRange(ws);
                 }
 
@@ -92,7 +90,7 @@ namespace XQLite.AddIn
             // Install 시 이미 설치된 헤더가 있으면 중단
             if (op == HeaderOp.Install && XqlSheet.TryGetHeaderMarker(ws, out var any))
             {
-                using var _any = SmartCom<Range>.Wrap(any);
+                using var _any = SmartCom<Excel.Range>.Wrap(any);
                 try
                 {
                     MessageBox.Show("이미 이 시트에는 헤더가 설치되어 있습니다.\r\n헤더를 제거한 뒤 다시 시도하세요.",
@@ -119,9 +117,9 @@ namespace XQLite.AddIn
                             int cols = sel0.Columns.Count;
                             if (top == 1 && rows == 1 && cols >= 1)
                             {
-                                using var s = SmartCom<Range>.Wrap((Excel.Range)ws.Cells[1, sel0.Column]);
-                                using var e = SmartCom<Range>.Wrap((Excel.Range)ws.Cells[1, sel0.Column + cols - 1]);
-                                hdrCandidate = SmartCom<Range>.Wrap(ws.Range[s.Value, e.Value]).Detach();
+                                using var s = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[1, sel0.Column]);
+                                using var e = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[1, sel0.Column + cols - 1]);
+                                hdrCandidate = SmartCom<Excel.Range>.Wrap(ws.Range[s.Value, e.Value]).Detach();
                             }
                             else hdrCandidate = XqlSheet.GetHeaderRange(ws);
                         }
@@ -135,7 +133,7 @@ namespace XQLite.AddIn
                 hdrCandidate = GetHeaderOrFallback(ws);
             }
 
-            using var hdrW = SmartCom<Range>.Wrap(hdrCandidate);
+            using var hdrW = SmartCom<Excel.Range>.Wrap(hdrCandidate);
             if (hdrW.Value == null)
             {
                 try { MessageBox.Show("헤더를 찾을 수 없습니다.", Caption, MessageBoxButtons.OK, MessageBoxIcon.Warning); } catch { }
@@ -200,7 +198,7 @@ namespace XQLite.AddIn
             try { cols = header.Columns.Count; } catch { cols = 0; }
             for (int i = 1; i <= cols; i++)
             {
-                using var h = SmartCom<Range>.Wrap((Excel.Range)header.Cells[1, i]);
+                using var h = SmartCom<Excel.Range>.Wrap((Excel.Range)header.Cells[1, i]);
                 string? colName = null;
                 try { colName = (h.Value?.Value2 as string)?.Trim(); } catch { colName = null; }
                 if (string.IsNullOrEmpty(colName))
@@ -214,10 +212,10 @@ namespace XQLite.AddIn
 
         internal static void ShowHeaderInfo()
         {
-            using var wsW = SmartCom<Worksheet>.Wrap((Excel.Worksheet)XqlAddIn.App!.ActiveSheet);
+            using var wsW = SmartCom<Excel.Worksheet>.Wrap((Excel.Worksheet)XqlAddIn.App!.ActiveSheet);
             if (wsW.Value == null) return;
 
-            using var headerW = SmartCom<Range>.Wrap(GetHeaderOrFallback(wsW.Value));
+            using var headerW = SmartCom<Excel.Range>.Wrap(GetHeaderOrFallback(wsW.Value));
             if (headerW.Value == null) { try { MessageBox.Show("헤더를 찾을 수 없습니다.", "XQLite"); } catch { } return; }
 
             try
@@ -238,7 +236,7 @@ namespace XQLite.AddIn
 
                 for (int i = 1; i <= cols; i++)
                 {
-                    using var h = SmartCom<Range>.Wrap((Excel.Range)headerW.Value.Cells[1, i]);
+                    using var h = SmartCom<Excel.Range>.Wrap((Excel.Range)headerW.Value.Cells[1, i]);
                     var name = (h.Value?.Value2 as string)?.Trim();
                     if (string.IsNullOrEmpty(name)) name = XqlCommon.ColumnIndexToLetter(h.Value!.Column);
 
@@ -264,9 +262,9 @@ namespace XQLite.AddIn
                 if (loSel?.HeaderRowRange != null) return loSel.HeaderRowRange;
 
                 int r = sel.Row; int c1 = sel.Column; int c2 = c1 + sel.Columns.Count - 1;
-                using var s = SmartCom<Range>.Wrap(ws.Cells[r, c1] as Excel.Range);
-                using var e = SmartCom<Range>.Wrap(ws.Cells[r, c2] as Excel.Range);
-                return SmartCom<Range>.Wrap(ws.Range[s.Value, e.Value]).Detach();
+                using var s = SmartCom<Excel.Range>.Wrap(ws.Cells[r, c1] as Excel.Range);
+                using var e = SmartCom<Excel.Range>.Wrap(ws.Cells[r, c2] as Excel.Range);
+                return SmartCom<Excel.Range>.Wrap(ws.Range[s.Value, e.Value]).Detach();
             }
             return null;
         }
@@ -352,7 +350,7 @@ namespace XQLite.AddIn
 
             for (int i = 1; i <= cols; i++)
             {
-                using var cell = SmartCom<Range>.Wrap((Excel.Range)header.Cells[1, i]);
+                using var cell = SmartCom<Excel.Range>.Wrap((Excel.Range)header.Cells[1, i]);
                 Excel.Comment? cmt = null;
                 try
                 {
@@ -401,7 +399,7 @@ namespace XQLite.AddIn
             {
                 if (XqlSheet.TryGetHeaderMarker(ws, out marker))
                 {
-                    using var inter = SmartCom<Range>.Wrap(ws.Application.Intersect(marker, target));
+                    using var inter = SmartCom<Excel.Range>.Wrap(ws.Application.Intersect(marker, target));
                     isHeaderEdit = inter.Value != null;
                 }
 
@@ -411,7 +409,7 @@ namespace XQLite.AddIn
                     var hdr = lo?.HeaderRowRange;
                     if (hdr != null)
                     {
-                        using var hit = SmartCom<Range>.Wrap(XqlCommon.Intersect(ws, hdr, target));
+                        using var hit = SmartCom<Excel.Range>.Wrap(XqlCommon.Intersect(ws, hdr, target));
                         isHeaderEdit = hit.Value != null;
                     }
                 }
@@ -420,10 +418,10 @@ namespace XQLite.AddIn
 
                 _ = XqlCommon.OnExcelThreadAsync(() =>
                 {
-                    using var ws2 = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheet(sheetName));
+                    using var ws2 = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheet(sheetName));
                     if (ws2.Value == null) return (object?)null;
 
-                    using var header2 = SmartCom<Range>.Wrap(XqlSheet.TryGetHeaderMarker(ws2.Value, out var h) ? h : XqlSheet.GetHeaderRange(ws2.Value));
+                    using var header2 = SmartCom<Excel.Range>.Wrap(XqlSheet.TryGetHeaderMarker(ws2.Value, out var h) ? h : XqlSheet.GetHeaderRange(ws2.Value));
                     var sm = sheetSvc.GetOrCreateSheet(sheetName);
                     if (header2.Value != null)
                         ApplyHeaderUi(ws2.Value, header2.Value!, sm, withValidation: true);
@@ -453,7 +451,7 @@ namespace XQLite.AddIn
 
             for (int i = 1; i <= colCount; i++)
             {
-                using var h = SmartCom<Range>.Wrap((Excel.Range)header.Cells[1, i]);
+                using var h = SmartCom<Excel.Range>.Wrap((Excel.Range)header.Cells[1, i]);
 
                 string? name = null;
                 try { name = (h.Value?.Value2 as string)?.Trim(); } catch { name = null; }
@@ -563,10 +561,10 @@ namespace XQLite.AddIn
         {
             _ = XqlCommon.OnExcelThreadAsync(() =>
             {
-                using var wbW = SmartCom<Workbook>.Wrap(XqlAddIn.App!.ActiveWorkbook);
+                using var wbW = SmartCom<Excel.Workbook>.Wrap(XqlAddIn.App!.ActiveWorkbook);
                 if (wbW.Value == null) return (object?)null;
 
-                using var wsW = SmartCom<Worksheet>.Wrap(FindOrCreateSheet(wbW.Value, "_XQL_Summary"));
+                using var wsW = SmartCom<Excel.Worksheet>.Wrap(FindOrCreateSheet(wbW.Value, "_XQL_Summary"));
                 if (wsW.Value == null) return (object?)null;
 
                 try
@@ -585,7 +583,7 @@ namespace XQLite.AddIn
                     Put(wsW.Value, 7, 1, "Errors"); Put(wsW.Value, 7, 2, _sumErrors.ToString());
                     Put(wsW.Value, 8, 1, "Elapsed (ms)"); Put(wsW.Value, 8, 2, elapsedMs.ToString("0"));
 
-                    using var box = SmartCom<Range>.Wrap(wsW.Value.Range[wsW.Value.Cells[1, 1], wsW.Value.Cells[9, 3]]);
+                    using var box = SmartCom<Excel.Range>.Wrap(wsW.Value.Range[wsW.Value.Cells[1, 1], wsW.Value.Cells[9, 3]]);
                     try
                     {
                         var interior = box.Value!.Interior;
@@ -603,7 +601,7 @@ namespace XQLite.AddIn
 
                 static void Put(Excel.Worksheet w, int r0, int c0, string text, bool bold = false, int? size = null)
                 {
-                    using var cell = SmartCom<Range>.Wrap((Excel.Range)w.Cells[r0, c0]);
+                    using var cell = SmartCom<Excel.Range>.Wrap((Excel.Range)w.Cells[r0, c0]);
                     if (cell.Value == null) return;
                     cell.Value.Value2 = text;
                     if (bold) cell.Value.Font.Bold = true;
@@ -626,10 +624,10 @@ namespace XQLite.AddIn
 
             _ = XqlCommon.OnExcelThreadAsync(() =>
             {
-                using var wbW = SmartCom<Workbook>.Wrap(XqlAddIn.App!.ActiveWorkbook);
+                using var wbW = SmartCom<Excel.Workbook>.Wrap(XqlAddIn.App!.ActiveWorkbook);
                 if (wbW.Value == null) return (object?)null;
 
-                using var wsW = SmartCom<Worksheet>.Wrap(FindOrCreateSheet(wbW.Value, "_XQL_Conflicts"));
+                using var wsW = SmartCom<Excel.Worksheet>.Wrap(FindOrCreateSheet(wbW.Value, "_XQL_Conflicts"));
                 if (wsW.Value == null) return (object?)null;
 
                 try
@@ -651,7 +649,7 @@ namespace XQLite.AddIn
                         for (int i = 0; i < headers.Length; i++)
                             ((Excel.Range)wsW.Value.Cells[1, i + 1]).Value2 = headers[i];
 
-                        using var hdr = SmartCom<Range>.Wrap(wsW.Value.Range[wsW.Value.Cells[1, 1], wsW.Value.Cells[1, headers.Length]]);
+                        using var hdr = SmartCom<Excel.Range>.Wrap(wsW.Value.Range[wsW.Value.Cells[1, 1], wsW.Value.Cells[1, headers.Length]]);
                         try
                         {
                             lo = wsW.Value.ListObjects.Add(Excel.XlListObjectSourceType.xlSrcRange, hdr.Value, Type.Missing, Excel.XlYesNoGuess.xlYes);
@@ -688,7 +686,7 @@ namespace XQLite.AddIn
                             rowRange = wsW.Value.Range[wsW.Value.Cells[next, 1], wsW.Value.Cells[next, 10]];
                         }
 
-                        using var row = SmartCom<Range>.Wrap(rowRange);
+                        using var row = SmartCom<Excel.Range>.Wrap(rowRange);
 
                         string ts = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
                         string tbl = Prop(cf, "Table");
@@ -796,14 +794,14 @@ namespace XQLite.AddIn
                         if (targetSheet == null) targetSheet = XqlSheet.FindWorksheet(table)?.Name;
                         if (targetSheet == null)
                         {
-                            using var wsByTable = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(table, out _));
+                            using var wsByTable = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(table, out _));
                             targetSheet = wsByTable.Value?.Name;
                         }
 
                         if (string.IsNullOrWhiteSpace(targetSheet))
                             continue; // ❌ 존재하지 않으면 건드리지 않음
 
-                        using (var wsW2 = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheet(targetSheet!)))
+                        using (var wsW2 = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheet(targetSheet!)))
                         {
                             if (wsW2.Value != null)
                             {
@@ -820,7 +818,7 @@ namespace XQLite.AddIn
                 {
                     try
                     {
-                        using var wsW = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(tbl, out var smeta));
+                        using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(tbl, out var smeta));
                         if (wsW.Value == null || smeta == null) continue;
 
                         if (serverColsByTable.TryGetValue(tbl, out var infos) && infos != null)
@@ -829,7 +827,7 @@ namespace XQLite.AddIn
                             smeta.KeyColumn = "id";
 
                         var lo = XqlSheet.FindListObjectByTable(wsW.Value, tbl);
-                        using var headerW = SmartCom<Range>.Wrap(lo?.HeaderRowRange ?? XqlSheet.GetHeaderRange(wsW.Value));
+                        using var headerW = SmartCom<Excel.Range>.Wrap(lo?.HeaderRowRange ?? XqlSheet.GetHeaderRange(wsW.Value));
                         if (headerW.Value != null)
                         {
                             ApplyHeaderUi(wsW.Value, headerW.Value, smeta, withValidation: true);
@@ -963,11 +961,11 @@ namespace XQLite.AddIn
         {
             foreach (var grp in patches.GroupBy(p => p.Table, StringComparer.Ordinal))
             {
-                using var wsW = SmartCom<Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(grp.Key, out var smeta));
+                using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(grp.Key, out var smeta));
                 if (wsW.Value == null || smeta == null) continue;
 
                 var lo = XqlSheet.FindListObjectByTable(wsW.Value, grp.Key);
-                using var headerW = SmartCom<Range>.Wrap(lo?.HeaderRowRange ?? XqlSheet.GetHeaderRange(wsW.Value));
+                using var headerW = SmartCom<Excel.Range>.Wrap(lo?.HeaderRowRange ?? XqlSheet.GetHeaderRange(wsW.Value));
                 if (headerW.Value == null) continue;
 
                 var headers = XqlSheet.ComputeHeaderNames(headerW.Value);
@@ -1174,7 +1172,7 @@ namespace XQLite.AddIn
 
                 if (!cells!.TryGetValue(colName, out var val)) continue;
 
-                using var rg = SmartCom<Range>.Wrap((Excel.Range)ws.Cells[row, header.Column + c]);
+                using var rg = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row, header.Column + c]);
                 if (rg.Value == null) continue;
 
                 try
@@ -1420,7 +1418,7 @@ namespace XQLite.AddIn
 
         private static void ClearHeaderUi(Excel.Worksheet ws, Excel.Range? header, bool removeMarker = false)
         {
-            using var hdrW = SmartCom<Range>.Wrap(header ?? XqlSheet.GetHeaderRange(ws));
+            using var hdrW = SmartCom<Excel.Range>.Wrap(header ?? XqlSheet.GetHeaderRange(ws));
             if (hdrW.Value == null) return;
 
             bool needReprotect = false;
@@ -1463,9 +1461,9 @@ namespace XQLite.AddIn
             {
                 foreach (Excel.Range h in hdrW.Value.Cells)
                 {
-                    using var first = SmartCom<Range>.Wrap((Excel.Range)h.Offset[1, 0]);
-                    using var last = SmartCom<Range>.Wrap((Excel.Range)ws.Cells[ws.Rows.Count, h.Column]);
-                    using var col = SmartCom<Range>.Wrap(ws.Range[first.Value, last.Value]);
+                    using var first = SmartCom<Excel.Range>.Wrap((Excel.Range)h.Offset[1, 0]);
+                    using var last = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[ws.Rows.Count, h.Column]);
+                    using var col = SmartCom<Excel.Range>.Wrap(ws.Range[first.Value, last.Value]);
                     try { col.Value?.Validation.Delete(); } catch { }
 
                     if (col.Value != null)
@@ -1490,9 +1488,9 @@ namespace XQLite.AddIn
 
         private static Excel.Range ColBelowToEnd(Excel.Worksheet ws, Excel.Range h)
         {
-            using var first = SmartCom<Range>.Wrap((Excel.Range)h.Offset[1, 0]);
-            using var last = SmartCom<Range>.Wrap((Excel.Range)ws.Cells[ws.Rows.Count, h.Column]);
-            return SmartCom<Range>.Wrap(ws.Range[first.Value, last.Value]).Detach()!;
+            using var first = SmartCom<Excel.Range>.Wrap((Excel.Range)h.Offset[1, 0]);
+            using var last = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[ws.Rows.Count, h.Column]);
+            return SmartCom<Excel.Range>.Wrap(ws.Range[first.Value, last.Value]).Detach()!;
         }
 
         private static void ApplyValidationForKind(Excel.Range rng, XqlSheet.ColumnKind kind)
@@ -1514,7 +1512,7 @@ namespace XQLite.AddIn
             }
             catch { /* ignore */ }
 
-            using var wsW = SmartCom<Worksheet>.Wrap(rng.Worksheet);
+            using var wsW = SmartCom<Excel.Worksheet>.Wrap(rng.Worksheet);
             var ws = wsW.Value;
             bool needReprotect = false;
             try
@@ -1616,7 +1614,7 @@ namespace XQLite.AddIn
                 if (needReprotect && ws != null)
                     try
                     {
-                        using var headerW = SmartCom<Range>.Wrap(GetHeaderOrFallback(ws));
+                        using var headerW = SmartCom<Excel.Range>.Wrap(GetHeaderOrFallback(ws));
                         var sm = XqlAddIn.Sheet?.GetOrCreateSheet(ws.Name);
                         if (headerW.Value != null && sm != null)
                             ApplyProtectionForHeaderAndIdOnly(ws, headerW.Value, sm);
@@ -1630,7 +1628,7 @@ namespace XQLite.AddIn
         internal static Excel.Range? GetHeaderOrFallback(Excel.Worksheet ws)
         {
             if (XqlSheet.TryGetHeaderMarker(ws, out var hdr)) return hdr;
-            using var selW = SmartCom<Range>.Wrap(GetSelection(ws));
+            using var selW = SmartCom<Excel.Range>.Wrap(GetSelection(ws));
             return ResolveHeader(ws, selW.Value, XqlAddIn.Sheet!) ?? XqlSheet.GetHeaderRange(ws);
         }
 
@@ -1638,7 +1636,7 @@ namespace XQLite.AddIn
         {
             if (XqlSheet.TryGetHeaderMarker(ws, out var old))
             {
-                using var _ = SmartCom<Range>.Wrap(old);
+                using var _ = SmartCom<Excel.Range>.Wrap(old);
                 if (!XqlSheet.IsSameRange(old, candidate)) XqlSheet.SetHeaderMarker(ws, candidate);
             }
             else
@@ -1728,7 +1726,7 @@ namespace XQLite.AddIn
 
             for (int i = 1; i <= colCount; i++)
             {
-                using var h = SmartCom<Range>.Wrap((Excel.Range)header.Cells[1, i]);
+                using var h = SmartCom<Excel.Range>.Wrap((Excel.Range)header.Cells[1, i]);
                 string? name = null;
                 try { name = (h.Value?.Value2 as string)?.Trim(); } catch { }
 
@@ -1737,7 +1735,7 @@ namespace XQLite.AddIn
 
                 try { if (h.Value != null) h.Value.Locked = isIdCol; } catch { }
 
-                using var body = SmartCom<Range>.Wrap(ColBelowToEnd(ws, h.Value!));
+                using var body = SmartCom<Excel.Range>.Wrap(ColBelowToEnd(ws, h.Value!));
                 if (body.Value == null) continue;
 
                 try { body.Value.Locked = isIdCol; } catch { }
