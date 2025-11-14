@@ -16,10 +16,8 @@ namespace XQLite.AddIn
     {
         private IRibbonUI? _ribbon;
 
-        // Commit 가드 상태 (서버에 동일 테이블 존재 && 이 워크북이 '처음'이면 Commit 잠금)
-        private volatile bool _blockCommit;     // true면 Commit 비활성화
-        private long _blockCheckedMs;           // 마지막 점검 시각(ms) - Interlocked로 접근
-        private readonly object _blockSync = new();
+        // ✅ 프로그레스 폼 표시 중 여부 (표시 시 Sync 버튼 비활성화)
+        private volatile bool _syncInProgress;
 
         // ───────────────────────── Ribbon XML ─────────────────────────
         public override string GetCustomUI(string ribbonId) => @"
@@ -38,16 +36,11 @@ namespace XQLite.AddIn
 
         <!-- 동기화 -->
         <group id='grpSync' label='동기화'>
-          <button id='btnPull' label='풀'
-                  onAction='OnPull' imageMso='Refresh'
-                  getEnabled='Pull_GetEnabled'
-                  screentip='풀'
-                  supertip='서버의 최신 증분만 내려받아 반영합니다.'/>
-          <button id='btnCommit' label='커밋'
-                  onAction='OnCommit' imageMso='SaveAll'
-                  getEnabled='Commit_GetEnabled'
-                  screentip='커밋'
-                  supertip='필요하면 테이블/컬럼을 생성하고, 변경된 셀만 효율적으로 업서트합니다.'/>
+          <button id='btnSync' label='Sync' size='large'
+                  onAction='OnSync' imageMso='RefreshAll'
+                  getEnabled='Sync_GetEnabled'
+                  screentip='Sync'
+                  supertip='변경된 셀과 신규 행을 서버에 업서트하고, 최신 데이터를 다시 내려받아 동기화합니다.'/>
         </group>
 
         <!-- 연결 상태 -->
@@ -138,13 +131,13 @@ namespace XQLite.AddIn
         {
             _ribbon = ribbon;
 
-            // ⬇️ Pull 진행 상태 변경 시 버튼 갱신
+            // ⬇️ Pull 진행 상태 변경 시 버튼 갱신 (이제 Sync 버튼만 사용)
             try
             {
                 XqlAddIn.Sync?.PullStateChanged += _ =>
                     ExcelAsyncUtil.QueueAsMacro(() =>
                     {
-                        try { _ribbon?.InvalidateControl("btnPull"); } catch { }
+                        try { _ribbon?.InvalidateControl("btnSync"); } catch { }
                     });
             }
             catch { /* ignore */ }
@@ -155,159 +148,54 @@ namespace XQLite.AddIn
                 be.StateChanged += (_, __) =>
                     ExcelAsyncUtil.QueueAsMacro(() =>
                     {
-                        RefreshUi(statusButton: true, commitButton: true, commitEval: true, statusBar: true);
+                        RefreshUi(statusButton: true, commitButton: true, commitEval: false, statusBar: true);
                     });
             }
 
-            // ✅ 이벤트 허브 구독: 스키마/커밋 재평가 신호
-            XqlExcelInterop.SchemaChanged += () =>
+            // ✅ Sync Progress 폼 상태 변경 훅 연결
+            try
             {
-                SetBlock(false);
-                try { _ribbon?.InvalidateControl("btnCommit"); } catch { }
-            };
-
-            XqlExcelInterop.RequestReevalCommit += () =>
+                XqlSyncProgressForm.SyncStateHook = active =>
+                {
+                    _syncInProgress = active;
+                    ExcelAsyncUtil.QueueAsMacro(() =>
+                    {
+                        try { _ribbon?.InvalidateControl("btnSync"); } catch { }
+                    });
+                };
+            }
+            catch
             {
-                ExcelAsyncUtil.QueueAsMacro(SafeReevalCommit);
-            };
+                // 폼 타입이 아직 로드 안됐거나 하면 그냥 무시
+            }
         }
 
-        private void SafeReevalCommit()
+        private void SafeReevalSync()
         {
-            try { _ribbon?.InvalidateControl("btnCommit"); } catch { }
-#pragma warning disable CS4014
-            RefreshCommitEnabled(); // 반환값 무시
-#pragma warning restore CS4014
+            try { _ribbon?.InvalidateControl("btnSync"); } catch { }
         }
 
-        // 1초에 한 번만 재평가(스레드 안전)
-        private bool ShouldRecheck()
+        // Sync 버튼 활성/비활성 동적 제어
+        public bool Sync_GetEnabled(IRibbonControl _)
         {
-            var now = XqlCommon.NowMs();
-            var last = Interlocked.Read(ref _blockCheckedMs);
-            if (now - last <= 1000) return false;
-            Interlocked.Exchange(ref _blockCheckedMs, now);
+            // Pull 중일 땐 Sync 버튼 비활성
+            if (XqlAddIn.Sync?.IsPulling == true) return false;
+
+            // ✅ 프로그레스 폼 떠 있을 땐 Sync 버튼 비활성
+            if (_syncInProgress) return false;
+
+            // 그 외에는 항상 활성
             return true;
         }
 
-        // Commit 활성/비활성 동적 제어
-        public bool Commit_GetEnabled(IRibbonControl _)
-        {
-            // Pull 중일 땐 커밋 버튼 비활성
-            if (XqlAddIn.Sync?.IsPulling == true) return false;
+        // (레거시) Commit 버튼 콜백 시그니처 유지용 — 현재는 Sync 논리만 사용
+        public bool Commit_GetEnabled(IRibbonControl control) => Sync_GetEnabled(control);
 
-            if (ShouldRecheck())
-#pragma warning disable CS4014
-                RefreshCommitEnabled(); // 비동기 재평가
-#pragma warning restore CS4014
-            return !_blockCommit;
-        }
-
-        // Pull 버튼 활성/비활성
+        // (레거시) Pull_GetEnabled는 더 이상 리본에서 사용되지 않지만 유지
         public bool Pull_GetEnabled(IRibbonControl _)
         {
             var pulling = XqlAddIn.Sync?.IsPulling ?? false;
             return !pulling;
-        }
-
-        // 보조 DTO
-        private struct CommitSnapshot
-        {
-            public bool WorkbookPresent;
-            public string? TableName;
-            public bool HasLocal;
-            public bool HasUsableHeader;
-        }
-
-        private async Task RefreshCommitEnabled()
-        {
-            try
-            {
-                var be = XqlAddIn.Backend as XqlGqlBackend;
-                var sheet = XqlAddIn.Sheet;
-                if (be == null || sheet == null) { SetBlock(false); return; }
-
-                // 1) UI 스냅샷: Excel/COM 접근은 전부 여기에서만 (RCW 절대 보존/캐싱 금지)
-                var snap = await XqlCommon.OnExcelThreadAsync(() =>
-                {
-                    using var ws = SmartCom<Excel.Worksheet>.Wrap(XqlAddIn.App!.ActiveSheet);
-                    if (ws?.Value == null) return new CommitSnapshot();
-
-                    using var wb = SmartCom<Excel.Workbook>.Wrap(ws.Value.Parent);
-                    if (wb?.Value == null) return new CommitSnapshot();
-
-                    // 🔁 로컬 상태: 커스텀 문서 프로퍼티(PROP_STATE) JSON 유무로 판단
-                    bool hasLocal = false;
-                    try
-                    {
-                        var kv = XqlSheet.StateReadAll(wb.Value);
-                        hasLocal = kv.Count > 0;
-                    }
-                    catch { hasLocal = false; }
-
-                    // 헤더/사용 가능 헤더 판단 — Header Range도 즉시 해제
-                    bool hasUsableHeader = false;
-                    try
-                    {
-                        using var header = SmartCom<Excel.Range>.Wrap(
-                            XqlSheet.TryGetHeaderMarker(ws.Value, out var mk) ? mk : XqlSheet.GetHeaderRange(ws.Value));
-                        if (header?.Value != null)
-                        {
-                            var names = XqlSheet.ComputeHeaderNames(header.Value);
-                            bool allFallback = XqlSheet.IsFallbackLetterHeader(header.Value);
-                            hasUsableHeader = !allFallback && names.Any(n => !string.IsNullOrWhiteSpace(n));
-                        }
-                    }
-                    catch { hasUsableHeader = false; }
-
-                    // 테이블명 추출(메타) — 문자열만 복사
-                    var sm = XqlAddIn.Sheet!.GetOrCreateSheet(ws.Value.Name);
-                    var table = string.IsNullOrWhiteSpace(sm.TableName) ? ws.Value.Name : sm.TableName!;
-
-                    return new CommitSnapshot
-                    {
-                        WorkbookPresent = true,
-                        TableName = table,
-                        HasLocal = hasLocal,
-                        HasUsableHeader = hasUsableHeader
-                    };
-                });
-
-                if (!snap.WorkbookPresent) { SetBlock(false); return; }
-
-                // 2) 백엔드 콜만 비동기 처리 (COM 접근 없음!)
-                bool hasServer = false;
-                try
-                {
-                    var cols = await be.GetTableColumns(snap.TableName!).ConfigureAwait(false);
-                    hasServer = cols != null && cols.Count > 0;
-                }
-                catch { hasServer = false; }
-
-                // 서버에 동일 테이블이 있고 로컬이 '처음'이며, 헤더도 쓸만하지 않으면 => 블록
-                SetBlock(hasServer && !snap.HasLocal && !snap.HasUsableHeader);
-            }
-            catch
-            {
-                SetBlock(false);
-            }
-        }
-
-        private void SetBlock(bool block)
-        {
-            bool changed;
-            lock (_blockSync)
-            {
-                changed = (_blockCommit != block);
-                _blockCommit = block;
-            }
-            if (changed)
-            {
-                ExcelAsyncUtil.QueueAsMacro(() =>
-                {
-                    try { _ribbon?.InvalidateControl("btnCommit"); } catch { }
-                });
-            }
         }
 
         // ───────────────────────── 동작(Commands) ─────────────────────────
@@ -317,23 +205,12 @@ namespace XQLite.AddIn
             catch (Exception ex) { MessageBox.Show(ex.Message, "XQLite", MessageBoxButtons.OK, MessageBoxIcon.Error); }
         }
 
-        public void OnPull(IRibbonControl _)
-        {
-            try { XqlAddIn.ExcelInterop?.Cmd_PullOnly(); }
-            catch (Exception ex) { MessageBox.Show("Pull 실패: " + ex.Message, "XQLite"); }
-            finally
-            {
-                SafeReevalCommit();
-                try { _ribbon?.InvalidateControl("btnPull"); } catch { }
-            }
-        }
-
-        // 커밋은 “스키마 보강 → 업서트 → 필요 시 Pull”
-        public void OnCommit(IRibbonControl _)
+        // ▼ 새로운 Sync 버튼 동작: 기존 Cmd_CommitSync (Commit+Pull) 호출
+        public void OnSync(IRibbonControl _)
         {
             try { XqlAddIn.ExcelInterop?.Cmd_CommitSync(); }
-            catch (Exception ex) { MessageBox.Show("Commit 실패: " + ex.Message, "XQLite"); }
-            finally { SafeReevalCommit(); }
+            catch (Exception ex) { MessageBox.Show("Sync 실패: " + ex.Message, "XQLite"); }
+            finally { SafeReevalSync(); }
         }
 
         // ───────────────────────── 상태 표시(라벨/아이콘/툴팁) ─────────────────────────
@@ -528,7 +405,7 @@ namespace XQLite.AddIn
         }
 
         // XqlRibbon 내부 어딘가(Helpers 섹션) 추가
-        private void RefreshUi(bool statusButton = true, bool commitButton = true, bool commitEval = true, bool statusBar = true)
+        private void RefreshUi(bool statusButton = true, bool commitButton = true, bool commitEval = false, bool statusBar = true)
         {
             try
             {
@@ -538,16 +415,11 @@ namespace XQLite.AddIn
 
             try
             {
-                if (commitButton) _ribbon?.InvalidateControl("btnCommit");
+                if (commitButton) _ribbon?.InvalidateControl("btnSync");
             }
             catch { /* ignore */ }
 
-            if (commitEval)
-            {
-#pragma warning disable CS4014
-                RefreshCommitEnabled(); // fire-and-forget
-#pragma warning restore CS4014
-            }
+            // commitEval 플래그는 더 이상 사용하지 않음 (커밋 가드 로직 제거)
 
             if (!statusBar) return;
 

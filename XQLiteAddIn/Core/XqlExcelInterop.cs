@@ -21,7 +21,7 @@ namespace XQLite.AddIn
         private bool _squelchSheetChange;
 
         public static event System.Action? SchemaChanged;
-        public static event System.Action? RequestReevalCommit;
+        public static event System.Action? RequestReevalSync;
 
         public XqlExcelInterop(XqlSync sync, XqlCollab collab, XqlSheet sheet, XqlBackup backup)
         {
@@ -91,6 +91,13 @@ namespace XQLite.AddIn
 
         public async Task Cmd_CommitSyncAsync()
         {
+            // 0) 먼저 프로그레시브 링 띄우기 (Excel UI 스레드에서)
+            await OnExcelThreadAsync(() =>
+            {
+                XqlSyncProgressForm.ShowSingleton();
+                return 0;
+            }).ConfigureAwait(false);
+
             try
             {
                 var renamePairs = new List<(string oldTable, string newTable, string sheetName)>();
@@ -298,15 +305,32 @@ namespace XQLite.AddIn
                 // (F) 펜딩 셀 변경(기존 행 수정분) 즉시 플러시
                 await _sync.FlushAllPendingsNowAsync(processTableOpsFirst: true).ConfigureAwait(false);
 
-#pragma warning disable CS4014
-                _sync.PullSince(null);
-#pragma warning restore CS4014
+
+                {
+                    var _ = _sync.PullSince(null);
+                }
 
                 await EnsureActiveSheetSchema().ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 XqlLog.Warn("CommitSmart failed: " + ex.Message);
+            }
+            finally
+            {
+                // UI에서 링 내려주기
+                try
+                {
+                    await OnExcelThreadAsync(() =>
+                    {
+                        XqlSyncProgressForm.HideSingleton();
+                        return 0;
+                    }).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 무시
+                }
             }
         }
 
@@ -376,14 +400,14 @@ namespace XQLite.AddIn
             }
             catch { }
 
-            // 리본에 커밋 버튼 재평가를 요청합니다.
-            try { RequestReevalCommit?.Invoke(); } catch { }
+            // 리본에 씽크 버튼 재평가를 요청합니다.
+            try { RequestReevalSync?.Invoke(); } catch { }
         }
 
         private void App_WorkbookNewSheet(Excel.Workbook Wb, object Sh)
         {
-            // 리본에 커밋 버튼 재평가를 요청합니다.
-            try { RequestReevalCommit?.Invoke(); } catch { }
+            // 리본에 씽크 버튼 재평가를 요청합니다.
+            try { RequestReevalSync?.Invoke(); } catch { }
 
             try
             {
@@ -414,9 +438,7 @@ namespace XQLite.AddIn
 
                 EnqueuePendingDropProjectAware(XqlConfig.Project ?? "default", table);
 
-#pragma warning disable CS4014
-                _sync.FlushAllPendingsNowAsync(processTableOpsFirst: true);
-#pragma warning restore CS4014
+                var _ = _sync.FlushAllPendingsNowAsync(processTableOpsFirst: true);
             }
             catch { }
         }
@@ -425,7 +447,7 @@ namespace XQLite.AddIn
         {
             try
             {
-                var ws = Sh as Excel.Worksheet; if (ws == null) return;
+                Excel.Worksheet? ws = Sh as Excel.Worksheet; if (ws == null) return;
                 string sheet = ws.Name;
                 string cell = Target?.Address[false, false] ?? "";
                 XqlAddIn.Collab?.SelectionChanged(sheet, cell);
@@ -452,7 +474,7 @@ namespace XQLite.AddIn
                     {
                         XqlSheetView.InvalidateHeaderCache(sh.Name);
                         try { SchemaChanged?.Invoke(); } catch { }
-                        try { RequestReevalCommit?.Invoke(); } catch { }
+                        try { RequestReevalSync?.Invoke(); } catch { }
                         return;
                     }
                 }
