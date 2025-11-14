@@ -369,6 +369,13 @@ namespace XQLite.AddIn
 
         private void App_SheetActivate(object Sh)
         {
+            try
+            {
+                var ws = Sh as Excel.Worksheet; if (ws == null) return;
+                Debug.WriteLine(string.Format("App_SheetActivate: {0}", ws.Name));
+            }
+            catch { }
+
             // 리본에 커밋 버튼 재평가를 요청합니다.
             try { RequestReevalCommit?.Invoke(); } catch { }
         }
@@ -381,6 +388,7 @@ namespace XQLite.AddIn
             try
             {
                 var ws = Sh as Excel.Worksheet; if (ws == null) return;
+                Debug.WriteLine(string.Format("App_WorkbookNewSheet: {0}", ws.Name));
             }
             catch { }
         }
