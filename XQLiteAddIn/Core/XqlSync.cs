@@ -512,16 +512,13 @@ namespace XQLite.AddIn
             Dictionary<string, string> loaded;
             try
             {
-                loaded = OnExcelThreadAsync(() =>
+                Dictionary<string, string> kv = new(StringComparer.Ordinal);
+                _ = XqlCommon.WithWorkbook(workbookFullName, wb =>
                 {
-                    Dictionary<string, string> kv = new(StringComparer.Ordinal);
-                    _ = XqlCommon.WithWorkbook(workbookFullName, wb =>
-                    {
-                        kv = XqlSheet.StateReadAll(wb);
-                        return 0;
-                    });
-                    return kv;
-                }).GetAwaiter().GetResult();
+                    kv = XqlSheet.StateReadAll(wb);
+                    return 0;
+                });
+                loaded = kv;
             }
             catch
             {

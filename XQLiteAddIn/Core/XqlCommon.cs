@@ -84,9 +84,6 @@ namespace XQLite.AddIn
             return tcs.Task;
         }
 
-        internal static Task OnExcelThreadAsync(Action work, int? timeoutMs = null, CancellationToken ct = default)
-            => OnExcelThreadAsync<object?>(() => { work(); return null; }, timeoutMs, ct);
-
         /// <summary>
         /// UI → BG → UI 세 단계 파이프라인을 안전하게 수행합니다.
         /// - captureOnUi : Excel UI 스레드에서 스냅샷(TSnap) 캡처 (COM RCW 보관 금지)

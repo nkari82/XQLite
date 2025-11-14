@@ -325,6 +325,27 @@ namespace XQLite.AddIn
                 if (wb != null)
                 {
                     _sync.InitPersistentState(wb.FullName, XqlConfig.Project);
+
+                    // 🔹 XQLite 시트들에 대해 UserInterfaceOnly 보호 재적용
+                    foreach (Excel.Worksheet ws in wb.Worksheets)
+                    {
+                        try
+                        {
+                            if (!XqlSheet.TryGetHeaderMarker(ws, out var hdr) || hdr == null)
+                                continue; // XQLite 헤더 없는 시트 → 건들지 않음
+
+                            var sm = XqlAddIn.Sheet?.GetOrCreateSheet(ws.Name);
+                            if (sm == null) continue;
+
+                            // 이 함수 안에서 Unprotect 후,
+                            // 헤더/ID 잠금 + Protect(UserInterfaceOnly: true)를 다시 건다.
+                            XqlSheetView.ApplyProtectionForHeaderAndIdOnly(ws, hdr, sm);
+                        }
+                        catch
+                        {
+                            // 한 시트에서 터져도 다른 시트 처리 계속
+                        }
+                    }
                 }
             }
             catch { }
