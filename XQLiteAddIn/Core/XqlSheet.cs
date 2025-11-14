@@ -1,4 +1,5 @@
 ﻿// XqlSheet.cs
+using ExcelDna.Integration;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using System;
@@ -191,13 +192,16 @@ namespace XQLite.AddIn
         /// <summary>활성 워크북이 있으면 메타 저장(실패 무시). BeforeSave/BeforeClose에서 한 줄로 호출용.</summary>
         internal static void SaveMetaToActiveWorkbookIfAny()
         {
-            try
+            ExcelAsyncUtil.QueueAsMacro(() =>
             {
-                using var wbW = SmartCom<Excel.Workbook>.Wrap(XqlAddIn.App!.ActiveWorkbook);
-                if (wbW?.Value == null) return;
-                XqlAddIn.Sheet?.SaveMetaToWorkbook(wbW.Value);
-            }
-            catch { }
+                try
+                {
+                    using var wbW = SmartCom<Excel.Workbook>.Wrap(XqlAddIn.App!.ActiveWorkbook);
+                    if (wbW?.Value == null) return;
+                    XqlAddIn.Sheet?.SaveMetaToWorkbook(wbW.Value);
+                }
+                catch { }
+            });
         }
 
         private void LazyLoadMetaFromActiveWorkbook()

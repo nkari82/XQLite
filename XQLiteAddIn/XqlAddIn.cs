@@ -9,7 +9,7 @@ namespace XQLite.AddIn
 {
     internal sealed class XqlAddIn : IExcelAddIn
     {
-        internal static Excel.Application? App => _app;
+        internal static Excel.Application? App => ExcelDnaUtil.Application as Excel.Application;
         internal static IXqlBackend? Backend => _backend;
         internal static XqlSheet? Sheet => _sheet;
         internal static XqlSync? Sync => _sync;
@@ -29,13 +29,11 @@ namespace XQLite.AddIn
         private static XqlCollab? _collab;
         private static XqlBackup? _backup;
         private static XqlExcelInterop? _interop;
-        private static Excel.Application? _app;
 
         public void AutoOpen()
         {
             try
             {
-                _app = (Excel.Application)ExcelDnaUtil.Application;
                 Directory.CreateDirectory(AppDir);
                 LoadConfigWithOverrides();
                 StartRuntime();
@@ -74,7 +72,7 @@ namespace XQLite.AddIn
                 _sync = new XqlSync(_backend, _sheet,
                     pushIntervalMs: Math.Max(250, XqlConfig.DebounceMs),
                     pullIntervalMs: Math.Max(1000, XqlConfig.PullSec * 1000)); // Start/Stop 지원
-                _sync.Start(); // 구독 시작 포함
+                //_sync.Start(); // 구독 시작 포함
 
                 //    - XqlCollab: TTL/Heartbeat 간격 (초→ms)
                 _collab = new XqlCollab(_backend, XqlConfig.Nickname, XqlConfig.HeartbeatSec); // 내부 타이머 운용

@@ -51,6 +51,7 @@ namespace XQLite.AddIn
             try { _sync.Start(); } catch { }
 
             XqlAddIn.App!.SheetChange += App_SheetChange;
+            XqlAddIn.App!.SheetActivate += App_SheetActivate;
             XqlAddIn.App!.SheetTableUpdate += App_SheetTableUpdate;
             XqlAddIn.App!.SheetSelectionChange += App_SheetSelectionChange;
             
@@ -69,6 +70,7 @@ namespace XQLite.AddIn
             try 
             {
                 XqlAddIn.App!.SheetChange -= App_SheetChange;
+                XqlAddIn.App!.SheetActivate -= App_SheetActivate;
                 XqlAddIn.App!.SheetTableUpdate -= App_SheetTableUpdate;
                 XqlAddIn.App!.SheetSelectionChange -= App_SheetSelectionChange;
                 
@@ -342,12 +344,19 @@ namespace XQLite.AddIn
 #endif
             try { _sync.Stop(); } catch { }
             try { XqlSheet.SaveMetaToActiveWorkbookIfAny(); } catch { }
+        }
 
-            XqlAddIn.StopRuntime();
+        private void App_SheetActivate(object Sh)
+        {
+            // 리본에 커밋 버튼 재평가를 요청합니다.
+            try { RequestReevalCommit?.Invoke(); } catch { }
         }
 
         private void App_WorkbookNewSheet(Excel.Workbook Wb, object Sh)
         {
+            // 리본에 커밋 버튼 재평가를 요청합니다.
+            try { RequestReevalCommit?.Invoke(); } catch { }
+
             try
             {
                 var ws = Sh as Excel.Worksheet; if (ws == null) return;

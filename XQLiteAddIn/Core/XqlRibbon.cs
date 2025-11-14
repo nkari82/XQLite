@@ -138,17 +138,6 @@ namespace XQLite.AddIn
         {
             _ribbon = ribbon;
 
-            // Excel Application 이벤트 구독: 새 시트 생성 / 시트 전환 시 즉시 재평가 (강참조 유지)
-            try
-            {
-                if (XqlAddIn.App != null)
-                {
-                    XqlAddIn.App.SheetActivate += App_SheetActivate;
-                    XqlAddIn.App.WorkbookNewSheet += App_WorkbookNewSheet;
-                }
-            }
-            catch { /* ignore */ }
-
             // ⬇️ Pull 진행 상태 변경 시 버튼 갱신
             try
             {
@@ -179,19 +168,10 @@ namespace XQLite.AddIn
 
             XqlExcelInterop.RequestReevalCommit += () =>
             {
-                try { _ribbon?.InvalidateControl("btnCommit"); } catch { }
-                _ = RefreshCommitEnabled();
+                ExcelAsyncUtil.QueueAsMacro(SafeReevalCommit);
             };
         }
 
-        private void App_WorkbookNewSheet(Excel.Workbook wb, object sh)
-        {
-            ExcelAsyncUtil.QueueAsMacro(SafeReevalCommit);
-        }
-        private void App_SheetActivate(object Sh)
-        {
-            ExcelAsyncUtil.QueueAsMacro(SafeReevalCommit);
-        }
         private void SafeReevalCommit()
         {
             try { _ribbon?.InvalidateControl("btnCommit"); } catch { }
