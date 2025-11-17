@@ -37,6 +37,26 @@ namespace XQLite.AddIn
         private static readonly Dictionary<string, HashSet<string>> _seenHeaderColumnsByTable =
             new(StringComparer.OrdinalIgnoreCase);
 
+        // ─────────────────────────────────────────────
+        // 초기 풀 타이밍 최적화:
+        //
+        // - XqlSync.Start() 에서는 더 이상 PullSince(0)를 호출하지 않음.
+        // - 대신
+        //     * WorkbookOpen / NewWorkbook 시점에 "그 워크북의 ActiveSheet" 기준으로 한 번,
+        //     * 이후 SheetActivate 시점에(이미 안 했다면) 한 번
+        //   초기 Pull 을 시도한다.
+        //
+        //   * 키: project + workbookFullName
+        //   * 값: 이 워크북에 대해 초기 Pull을 한 번이라도 수행했는지 여부
+        //
+        //   + 보강:
+        //     - 실제 Pull 은 약간 딜레이 후,
+        //       아직도 동일 워크북/시트 위에 있을 때만 PullSince(null)를 수행.
+        // ─────────────────────────────────────────────
+        private static readonly HashSet<string> _initialPullDoneForWorkbook =
+            new(StringComparer.OrdinalIgnoreCase);
+        private static readonly object _initialPullLock = new();
+
         public static event System.Action? SchemaChanged;
         public static event System.Action? RequestReevalSync;
 
@@ -67,17 +87,20 @@ namespace XQLite.AddIn
             // 자동 푸시/풀 타이머 및 구독 활성화
             try { _sync.Start(); } catch { }
 
-            XqlAddIn.App!.SheetChange += App_SheetChange;
-            XqlAddIn.App!.SheetActivate += App_SheetActivate;
-            XqlAddIn.App!.SheetTableUpdate += App_SheetTableUpdate;
-            XqlAddIn.App!.SheetSelectionChange += App_SheetSelectionChange;
+            var events = (Excel.AppEvents_Event)XqlAddIn.App!;
 
-            XqlAddIn.App!.WorkbookOpen += App_WorkbookOpen;
-            XqlAddIn.App!.WorkbookBeforeClose += App_WorkbookBeforeClose;
-            XqlAddIn.App!.WorkbookBeforeSave += App_WorkbookBeforeSave;
+            events.SheetChange += App_SheetChange;
+            events.SheetActivate += App_SheetActivate;
+            events.SheetTableUpdate += App_SheetTableUpdate;
+            events.SheetSelectionChange += App_SheetSelectionChange;
 
-            XqlAddIn.App!.SheetBeforeDelete += App_SheetBeforeDelete;
-            XqlAddIn.App!.WorkbookNewSheet += App_WorkbookNewSheet;
+            events.NewWorkbook += App_NewWorkbook;
+            events.WorkbookOpen += App_WorkbookOpen;
+            events.WorkbookBeforeClose += App_WorkbookBeforeClose;
+            events.WorkbookBeforeSave += App_WorkbookBeforeSave;
+            events.WorkbookNewSheet += App_WorkbookNewSheet;
+
+            events.SheetBeforeDelete += App_SheetBeforeDelete;
         }
 
         public void Stop()
@@ -86,17 +109,20 @@ namespace XQLite.AddIn
             _started = false;
             try
             {
-                XqlAddIn.App!.SheetChange -= App_SheetChange;
-                XqlAddIn.App!.SheetActivate -= App_SheetActivate;
-                XqlAddIn.App!.SheetTableUpdate -= App_SheetTableUpdate;
-                XqlAddIn.App!.SheetSelectionChange -= App_SheetSelectionChange;
+                var events = (Excel.AppEvents_Event)XqlAddIn.App!;
 
-                XqlAddIn.App!.WorkbookOpen -= App_WorkbookOpen;
-                XqlAddIn.App!.WorkbookBeforeClose -= App_WorkbookBeforeClose;
-                XqlAddIn.App!.WorkbookBeforeSave -= App_WorkbookBeforeSave;
+                events.SheetChange -= App_SheetChange;
+                events.SheetActivate -= App_SheetActivate;
+                events.SheetTableUpdate -= App_SheetTableUpdate;
+                events.SheetSelectionChange -= App_SheetSelectionChange;
 
-                XqlAddIn.App!.SheetBeforeDelete -= App_SheetBeforeDelete;
-                XqlAddIn.App!.WorkbookNewSheet -= App_WorkbookNewSheet;
+                events.NewWorkbook -= App_NewWorkbook;
+                events.WorkbookOpen -= App_WorkbookOpen;
+                events.WorkbookBeforeClose -= App_WorkbookBeforeClose;
+                events.WorkbookBeforeSave -= App_WorkbookBeforeSave;
+                events.WorkbookNewSheet -= App_WorkbookNewSheet;
+
+                events.SheetBeforeDelete -= App_SheetBeforeDelete;
             }
             catch { }
         }
@@ -361,6 +387,12 @@ namespace XQLite.AddIn
 
         public void Cmd_RecoverFromExcel() { var _ = _backup.RecoverFromExcel(); }
 
+        private void App_NewWorkbook(Excel.Workbook wb)
+        {
+            // 새 통합문서도 기존 통합문서와 동일하게 처리
+            App_WorkbookOpen(wb);
+        }
+
         private void App_WorkbookOpen(Excel.Workbook wb)
         {
             try
@@ -389,6 +421,17 @@ namespace XQLite.AddIn
                             // 한 시트에서 터져도 다른 시트 처리 계속
                         }
                     }
+
+                    // 이 워크북이 막 열려서 화면에 올라온 첫 순간에는
+                    // SheetActivate 이벤트가 안 들어올 수 있으므로,
+                    // 여기서 ActiveSheet 기준으로 초기 Pull 을 한 번 시도한다.
+                    try
+                    {
+                        var activeWs = wb.ActiveSheet as Excel.Worksheet;
+                        if (activeWs != null)
+                            TryKickoffInitialPullForWorkbookAndSheet(activeWs);
+                    }
+                    catch { }
                 }
             }
             catch { }
@@ -412,15 +455,91 @@ namespace XQLite.AddIn
 
         private void App_SheetActivate(object Sh)
         {
+            Excel.Worksheet? ws = null;
             try
             {
-                var ws = Sh as Excel.Worksheet; if (ws == null) return;
+                ws = Sh as Excel.Worksheet;
+                if (ws == null) return;
                 Debug.WriteLine(string.Format("App_SheetActivate: {0}", ws.Name));
             }
             catch { }
 
+            if (ws != null)
+            {
+                // 시트가 실제로 화면에 활성화된 시점에서
+                // 이 워크북에 대해 한 번만 (딜레이 후) 초기 Pull을 수행한다.
+                TryKickoffInitialPullForWorkbookAndSheet(ws);
+            }
+
             // 리본에 씽크 버튼 재평가를 요청합니다.
             try { RequestReevalSync?.Invoke(); } catch { }
+        }
+
+        /// <summary>
+        /// 특정 워크북/시트에 대해, 프로세스 생애 동안 단 한 번만
+        /// (약간의 딜레이 후, 아직도 같은 워크북/시트일 때만) PullSince(null)을 비동기로 호출.
+        /// </summary>
+        private void TryKickoffInitialPullForWorkbookAndSheet(Excel.Worksheet wsAtActivate)
+        {
+            try
+            {
+                // 워크북 추출
+                using var wbW = SmartCom<Excel.Workbook>.Wrap(wsAtActivate.Parent as Excel.Workbook);
+                var wb = wbW?.Value;
+                if (wb == null) return;
+
+                var full = wb.FullName;
+                if (string.IsNullOrEmpty(full)) return;
+
+                var proj = XqlConfig.Project ?? "default";
+                var wbKey = $"{proj}::{full}";
+
+                lock (_initialPullLock)
+                {
+                    if (_initialPullDoneForWorkbook.Contains(wbKey))
+                        return;
+
+                    _initialPullDoneForWorkbook.Add(wbKey);
+                }
+
+                // 호출 시점의 시트 이름 캡처
+                var sheetNameAtActivate = wsAtActivate.Name;
+
+                // 딜레이 후, 여전히 같은 워크북/시트 위에 있을 때만 초기 Pull 실행
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.Delay(300).ConfigureAwait(false);
+
+                        bool stillSameSheet = await OnExcelThreadAsync(() =>
+                        {
+                            using var wbW2 = SmartCom<Excel.Workbook>.Wrap(XqlAddIn.App!.ActiveWorkbook);
+                            var wb2 = wbW2?.Value;
+                            if (wb2 == null) return false;
+                            if (!string.Equals(wb2.FullName, full, StringComparison.OrdinalIgnoreCase))
+                                return false;
+
+                            using var wsActiveW = SmartCom<Excel.Worksheet>.Wrap(XqlAddIn.App!.ActiveSheet as Excel.Worksheet);
+                            var wsActive = wsActiveW?.Value;
+                            if (wsActive == null) return false;
+
+                            return string.Equals(wsActive.Name, sheetNameAtActivate, StringComparison.OrdinalIgnoreCase);
+                        }).ConfigureAwait(false);
+
+                        if (!stillSameSheet) return;
+
+                        await _sync.PullSince(null).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        XqlLog.Warn("InitialPull (delayed) failed: " + ex.Message);
+                    }
+                });
+            }
+            catch
+            {
+            }
         }
 
         private void App_WorkbookNewSheet(Excel.Workbook Wb, object Sh)

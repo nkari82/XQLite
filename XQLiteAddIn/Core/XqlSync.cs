@@ -19,6 +19,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Excel = Microsoft.Office.Interop.Excel;
 using static XQLite.AddIn.XqlCommon;
+using System.Diagnostics;
 
 namespace XQLite.AddIn
 {
@@ -37,7 +38,6 @@ namespace XQLite.AddIn
         public long MaxRowVersion => Interlocked.Read(ref _maxRowVersionGlobal);
 
         private long _lastGapPullSince = 0;
-
 
         private readonly Dictionary<string, string?> _lastCommittedCellValue = new(StringComparer.Ordinal);
 
@@ -59,7 +59,6 @@ namespace XQLite.AddIn
             _pullTimer = new Timer(OnPullTimer, null, Timeout.Infinite, Timeout.Infinite);
         }
 
-
         public void Start()
         {
             if (_disposed || _started) return;
@@ -67,22 +66,15 @@ namespace XQLite.AddIn
 
             _cts = new CancellationTokenSource();
 
+            // 서버 구독 시작 (subscription 기반 서버 푸시 처리)
             _backend.StartSubscription(OnServerEvent, MaxRowVersion);
 
+            // 주기적인 Push/Pull 타이머 시작
             _pushTimer?.Change(_pushIntervalMs, _pushIntervalMs);
             _pullTimer?.Change(_pullIntervalMs, _pullIntervalMs);
 
-#if false
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await Task.Delay(200).ConfigureAwait(false);
-                    await PullSince(0).ConfigureAwait(false);
-                }
-                catch { }
-            });
-#endif
+            // ❌ 여기서 초기 PullSince(0)를 직접 호출하지 않는다.
+            //    최초 풀은 "시트가 실제로 활성화될 때" XqlExcelInterop.App_SheetActivate 에서 1회 트리거한다.
         }
 
         public void Stop()
@@ -258,8 +250,10 @@ namespace XQLite.AddIn
                 return;
             }
 
+            Stopwatch st = new Stopwatch();
             try
             {
+                st.Start();
                 var since = sinceOverride ?? (_forceFullPull ? 0 : MaxRowVersion);
 
                 // ① 증분
@@ -390,6 +384,8 @@ namespace XQLite.AddIn
                 _pullSem.Release();
                 Interlocked.Exchange(ref _pulling, 0);
                 PullStateChanged?.Invoke(false);
+                st.Stop();
+                Debug.WriteLine($"PullSince => {st.ElapsedMilliseconds}ms");
             }
         }
 
@@ -748,7 +744,6 @@ namespace XQLite.AddIn
             }
         }
 
-
         // Timer 콜백: Pull 쪽
         private async void OnPullTimer(object? state)
         {
@@ -763,7 +758,6 @@ namespace XQLite.AddIn
                 PushConflict(Conflict.System("pull", ex.Message));
             }
         }
-
 
         private void PushConflict(Conflict c)
         {
@@ -1270,7 +1264,6 @@ namespace XQLite.AddIn
                 bool advanced = HasAnyTableAdvanced(ev.MaxByTable) || (ev.MaxRowVersion > before);
                 if (advanced)
                 {
-
                     try
                     {
                         bool needs = await OnExcelThreadAsync(() =>
@@ -1293,7 +1286,6 @@ namespace XQLite.AddIn
                         }
                     }
                     catch (Exception ex) { PushConflict(Conflict.System("subscription", ex.Message)); }
-
                 }
 
                 if (ev.MaxRowVersion > 0)
