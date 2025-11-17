@@ -20,6 +20,14 @@ namespace XQLite.AddIn
         // 프로그램적 갱신 시 SheetChange 무시 플래그
         private bool _squelchSheetChange;
 
+        // ─────────────────────────────────────────────
+        // 각 테이블(프로젝트+테이블명 기준)별로
+        // "이 엑셀 프로세스에서 스키마를 한 번이라도 맞춰본 적 있는지" 추적.
+        // 첫 스키마 동기화(첫 Commit)에서는 컬럼 DROP 을 절대 하지 않기 위한 안전장치.
+        // ─────────────────────────────────────────────
+        private static readonly HashSet<string> _schemaTouchedTables =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         public static event System.Action? SchemaChanged;
         public static event System.Action? RequestReevalSync;
 
@@ -54,11 +62,11 @@ namespace XQLite.AddIn
             XqlAddIn.App!.SheetActivate += App_SheetActivate;
             XqlAddIn.App!.SheetTableUpdate += App_SheetTableUpdate;
             XqlAddIn.App!.SheetSelectionChange += App_SheetSelectionChange;
-            
+
             XqlAddIn.App!.WorkbookOpen += App_WorkbookOpen;
             XqlAddIn.App!.WorkbookBeforeClose += App_WorkbookBeforeClose;
             XqlAddIn.App!.WorkbookBeforeSave += App_WorkbookBeforeSave;
-            
+
             XqlAddIn.App!.SheetBeforeDelete += App_SheetBeforeDelete;
             XqlAddIn.App!.WorkbookNewSheet += App_WorkbookNewSheet;
         }
@@ -67,20 +75,21 @@ namespace XQLite.AddIn
         {
             if (!_started) return;
             _started = false;
-            try 
+            try
             {
                 XqlAddIn.App!.SheetChange -= App_SheetChange;
                 XqlAddIn.App!.SheetActivate -= App_SheetActivate;
                 XqlAddIn.App!.SheetTableUpdate -= App_SheetTableUpdate;
                 XqlAddIn.App!.SheetSelectionChange -= App_SheetSelectionChange;
-                
+
                 XqlAddIn.App!.WorkbookOpen -= App_WorkbookOpen;
                 XqlAddIn.App!.WorkbookBeforeClose -= App_WorkbookBeforeClose;
                 XqlAddIn.App!.WorkbookBeforeSave -= App_WorkbookBeforeSave;
-                
+
                 XqlAddIn.App!.SheetBeforeDelete -= App_SheetBeforeDelete;
                 XqlAddIn.App!.WorkbookNewSheet -= App_WorkbookNewSheet;
-            } catch { }
+            }
+            catch { }
         }
 
         public void Dispose() => Stop();
@@ -662,9 +671,35 @@ namespace XQLite.AddIn
                 finally { XqlSheetView.InvalidateHeaderCache(snap.SheetName!); }
             }
 
+            // ─────────────────────────────────────────────
+            // 컬럼 DROP 로직: "첫 스키마 터치"에서는 절대 DROP 하지 않음
+            // (프로젝트 + 테이블명 기준으로 첫 호출인지 확인)
+            // ─────────────────────────────────────────────
             {
-                var metaCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { snap.Key!, "row_version", "updated_at", "deleted" };
+                var metaCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    snap.Key!,
+                    "row_version",
+                    "updated_at",
+                    "deleted"
+                };
                 var headerSet = new HashSet<string>(snap.HeaderNames!, StringComparer.OrdinalIgnoreCase);
+
+                // 이 엑셀 프로세스에서 이 (프로젝트, 테이블) 조합에 대해
+                // 처음 스키마를 맞추는지 여부
+                bool firstSchemaTouch;
+                var project = XqlConfig.Project ?? "default";
+                var tableName = snap.Table ?? string.Empty;
+                var tableKey = $"{project}:{tableName}";
+
+                lock (_schemaTouchedTables)
+                {
+                    firstSchemaTouch = !_schemaTouchedTables.Contains(tableKey);
+                    if (firstSchemaTouch && tableKey.Length > 0)
+                    {
+                        _schemaTouchedTables.Add(tableKey);
+                    }
+                }
 
                 var drop = serverCols
                     .Where(c => !c.pk && !metaCols.Contains(c.name))
@@ -674,7 +709,8 @@ namespace XQLite.AddIn
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
 
-                if (drop.Count > 0)
+                // 첫 스키마 동기화인 경우, 서버 컬럼을 줄이지 않는다.
+                if (!firstSchemaTouch && drop.Count > 0)
                 {
                     try { await be.TryDropColumns(snap.Table!, drop).ConfigureAwait(false); }
                     catch (Exception ex) { XqlLog.Warn("DropColumns skipped: " + ex.Message); }
