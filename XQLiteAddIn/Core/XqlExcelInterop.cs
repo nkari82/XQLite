@@ -389,6 +389,42 @@ namespace XQLite.AddIn
 
         public void Cmd_RecoverFromExcel() { var _ = _backup.RecoverFromExcel(); }
 
+        // 현재 선택 영역 잠금 (셀/컬럼 자동 판정)
+        public void Cmd_LockSelection()
+        {
+            _ = Cmd_LockSelectionAsync(false);
+        }
+
+        // 현재 선택 영역 잠금 해제 (내가 가진 잠금 전체 해제)
+        public void Cmd_UnlockSelection()
+        {
+            _ = Cmd_UnlockSelectionAsync();
+        }
+
+        private async Task Cmd_LockSelectionAsync(bool wholeColumn)
+        {
+            try
+            {
+                await _collab.AcquireCurrent(wholeColumn).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                XqlLog.Warn("Cmd_LockSelection failed: " + ex.Message);
+            }
+        }
+
+        private async Task Cmd_UnlockSelectionAsync()
+        {
+            try
+            {
+                await _collab.ReleaseByMe().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                XqlLog.Warn("Cmd_UnlockSelection failed: " + ex.Message);
+            }
+        }
+
         private void App_NewWorkbook(Excel.Workbook wb)
         {
             // 새 통합문서도 기존 통합문서와 동일하게 처리

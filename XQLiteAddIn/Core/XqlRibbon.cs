@@ -93,6 +93,14 @@ namespace XQLite.AddIn
                   onAction='OnLockMgr' imageMso='Lock'
                   screentip='Lock Manager'
                   supertip='현재 시트/셀의 잠금 정보를 점검하고 해제할 수 있습니다.'/>
+          <button id='btnCellLock'  label='셀 잠금'
+                  onAction='OnCellLock' imageMso='Lock'
+                  screentip='선택 영역 잠금'
+                  supertip='현재 선택된 셀/행을 잠금 상태로 표시하고 서버에 락을 요청합니다.'/>
+          <button id='btnCellUnlock' label='잠금 해제'
+                  onAction='OnCellUnlock' imageMso='Lock'
+                  screentip='잠금 해제'
+                  supertip='현재 선택된 셀/행의 잠금을 해제합니다.'/>
         </group>
 
         <!-- DB/스키마 -->
@@ -126,6 +134,18 @@ namespace XQLite.AddIn
       </tab>
     </tabs>
   </ribbon>
+
+  <!-- 우클릭 컨텍스트 메뉴: 셀 잠금 / 해제 -->
+  <contextMenus>
+    <contextMenu idMso='ContextMenuCell'>
+      <button id='ctxXqlLock' label='XQLite 셀 잠금'
+              imageMso='Lock'
+              onAction='OnCellLock' />
+      <button id='ctxXqlUnlock' label='XQLite 셀 잠금 해제'
+              imageMso='Lock'
+              onAction='OnCellUnlock' />
+    </contextMenu>
+  </contextMenus>
 </customUI>";
 
         // ───────────────────── Ribbon lifecycle / dynamic enable ─────────────────────
@@ -345,6 +365,19 @@ namespace XQLite.AddIn
         {
             try { XqlLockForm.ShowSingleton(); }
             catch (Exception ex) { MessageBox.Show("Lock Manager failed: " + ex.Message, "XQLite"); }
+        }
+
+        // 🔒 셀 잠금 / 해제 (리본 + 우클릭 메뉴 공용)
+        public void OnCellLock(IRibbonControl _)
+        {
+            try { XqlAddIn.ExcelInterop?.Cmd_LockSelection(); }
+            catch (Exception ex) { MessageBox.Show("셀 잠금 실패: " + ex.Message, "XQLite"); }
+        }
+
+        public void OnCellUnlock(IRibbonControl _)
+        {
+            try { XqlAddIn.ExcelInterop?.Cmd_UnlockSelection(); }
+            catch (Exception ex) { MessageBox.Show("셀 잠금 해제 실패: " + ex.Message, "XQLite"); }
         }
 
         // ───────────────────────── Meta / Header ─────────────────────────
