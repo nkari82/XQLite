@@ -780,11 +780,30 @@ namespace XQLite.AddIn
             var serverCols = await be.GetTableColumns(snap.Table!).ConfigureAwait(false);
             var serverSet = new HashSet<string>(serverCols.Select(c => c.name), StringComparer.OrdinalIgnoreCase);
 
-            var renames = InferRenamesByIndex(serverCols, snap.HeaderNames!);
+            var renames = InferRenamesByIndex(serverCols, snap.HeaderNames!, snap.Meta!);
             if (renames.Count > 0)
             {
-                try { await be.TryRenameColumns(snap.Table!, renames).ConfigureAwait(false); }
-                catch (Exception ex) { XqlLog.Warn("RenameColumns skipped: " + ex.Message); }
+                try
+                {
+                    await be.TryRenameColumns(snap.Table!, renames).ConfigureAwait(false);
+
+                    // 🔹 메타 컬럼 키도 from → to 로 맞춰준다
+                    foreach (var r in renames)
+                    {
+                        if (snap.Meta!.Columns.TryGetValue(r.From, out var ct))
+                        {
+                            snap.Meta.Columns.Remove(r.From);
+                            snap.Meta.Columns[r.To] = ct;
+
+                            if (string.IsNullOrWhiteSpace(ct.Name))
+                                ct.Name = r.From;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    XqlLog.Warn("RenameColumns skipped: " + ex.Message);
+                }
                 finally
                 {
                     serverCols = await be.GetTableColumns(snap.Table!).ConfigureAwait(false);
@@ -949,29 +968,78 @@ namespace XQLite.AddIn
             return result;
         }
 
-        private static List<RenameDef> InferRenamesByIndex(IReadOnlyList<ColumnInfo> serverCols, IList<string> header)
+        private static List<RenameDef> InferRenamesByIndex(
+            IReadOnlyList<ColumnInfo> serverCols,
+            IList<string> header,
+            XqlSheet.Meta meta)
         {
             var renames = new List<RenameDef>();
-            if (serverCols.Count == 0 || header.Count == 0) return renames;
+            if (serverCols == null || header == null || meta == null ||
+                serverCols.Count == 0 || header.Count == 0)
+                return renames;
 
-            var bizCols = serverCols.Where(c => !c.pk && !IsReserved(c.name)).ToList();
-            int lim = Math.Min(bizCols.Count, header.Count);
+            // 1) 서버 비즈니스 컬럼 이름 집합 (pk/예약 컬럼 제외)
+            var serverBizNames = serverCols
+                .Where(c => !c.pk && !IsReserved(c.name))
+                .Select(c => (c.name ?? string.Empty).Trim())
+                .Where(n => n.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
 
-            for (int i = 0; i < lim; i++)
+            var serverBizSet = new HashSet<string>(serverBizNames, StringComparer.OrdinalIgnoreCase);
+
+            // 2) 헤더 비즈니스 컬럼 이름 집합
+            //    - PK 이름(id 등)과 예약 컬럼(row_version 등)은 제외
+            var pkNames = new HashSet<string>(
+                serverCols
+                    .Where(c => c.pk)
+                    .Select(c => (c.name ?? string.Empty).Trim())
+                    .Where(n => n.Length > 0),
+                StringComparer.OrdinalIgnoreCase);
+
+            var headerBizNames = header
+                .Select(h => (h ?? string.Empty).Trim())
+                .Where(h => h.Length > 0)
+                .Where(h => !pkNames.Contains(h))
+                .Where(h => !IsReserved(h))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var headerBizSet = new HashSet<string>(headerBizNames, StringComparer.OrdinalIgnoreCase);
+
+            // 3) 집합 차이로 rename 후보 구하기
+            var removed = serverBizNames.Where(n => !headerBizSet.Contains(n)).ToList(); // 서버에는 있었는데 헤더에서 사라진 컬럼
+            var added = headerBizNames.Where(n => !serverBizSet.Contains(n)).ToList(); // 헤더에 새로 생긴 컬럼
+
+            if (removed.Count != 1 || added.Count != 1)
+                return renames; // 여러 개 동시에 바뀐 복잡한 경우는 보수적으로 무시
+
+            var from = removed[0];
+            var to = added[0];
+
+            if (string.IsNullOrWhiteSpace(from) ||
+                string.IsNullOrWhiteSpace(to) ||
+                from.Equals(to, StringComparison.OrdinalIgnoreCase))
+                return renames;
+
+            // 4) 메타의 OriginalName 을 통해 "진짜 이어지는 컬럼"인지 한 번 더 검증 (옵션이지만 안전)
+            //    - from 컬럼을 OriginalName 으로 가지고 있던 메타가 있는지 확인
+            bool likelySame =
+                meta.Columns.Values.Any(ct =>
+                    !string.IsNullOrWhiteSpace(ct.Name) &&
+                    ct.Name.Equals(from, StringComparison.OrdinalIgnoreCase));
+
+            // 메타에 정보가 없더라도 일단 rename 시도는 가능하지만,
+            // 한 번이라도 commit 된 컬럼이면 OriginalName 이 채워져 있어야 정상 케이스라
+            // 이 체크가 "안전벨트" 역할을 한다.
+            if (!likelySame)
             {
-                var oldName = (bizCols[i].name ?? "").Trim();
-                var newName = (header[i] ?? "").Trim();
-                if (string.IsNullOrEmpty(oldName) || string.IsNullOrEmpty(newName)) continue;
-                if (oldName.Equals(newName, StringComparison.OrdinalIgnoreCase)) continue;
-                renames.Add(new RenameDef { From = oldName, To = newName });
+                // 필요하다면 여기서 그냥 return renames 해서 rename 건너뛰어도 된다.
+                // 지금은 실용적으로 rename 을 시도하도록 둔다.
             }
 
-            return renames
-                .Where(r => !string.IsNullOrWhiteSpace(r.From) && !string.IsNullOrWhiteSpace(r.To)
-                         && !r.From.Equals(r.To, StringComparison.OrdinalIgnoreCase))
-                .GroupBy(r => (From: r.From.ToLowerInvariant(), To: r.To.ToLowerInvariant()))
-                .Select(g => g.First())
-                .ToList();
+            renames.Add(new RenameDef { From = from, To = to });
+            return renames;
         }
 
         private static bool IsReserved(string name)
@@ -979,17 +1047,32 @@ namespace XQLite.AddIn
             || string.Equals(name, "updated_at", StringComparison.OrdinalIgnoreCase)
             || string.Equals(name, "deleted", StringComparison.OrdinalIgnoreCase);
 
-        private static Dictionary<string, (string Type, bool NotNull, string? Check)> BuildDesiredColumnSpec(XqlSheet.Meta sm, IEnumerable<string> headerNames)
+        // XqlExcelInterop.cs 안
+
+        private static Dictionary<string, (string Type, bool NotNull, string? Check)>
+            BuildDesiredColumnSpec(XqlSheet.Meta sm, IEnumerable<string> headerNames)
         {
             var result = new Dictionary<string, (string, bool, string?)>(StringComparer.OrdinalIgnoreCase);
             foreach (var n in headerNames)
             {
                 if (string.IsNullOrWhiteSpace(n)) continue;
+
                 if (!sm.Columns.TryGetValue(n, out var ct))
                 {
                     ct = new XqlSheet.ColumnType { Kind = XqlSheet.ColumnKind.Text, Nullable = true };
+
+                    // 🔹 새로 생긴 컬럼이면, 현재 헤더 이름을 "원래 이름"으로 기록
+                    ct.Name = n;
+
                     sm.SetColumn(n, ct);
                 }
+                else
+                {
+                    // 🔹 기존 컬럼인데 OriginalName 이 비어있으면 한 번 채워둔다
+                    if (string.IsNullOrWhiteSpace(ct.Name))
+                        ct.Name = n;
+                }
+
                 string sqlType = ct.Kind switch
                 {
                     XqlSheet.ColumnKind.Int => "INTEGER",
@@ -1004,6 +1087,7 @@ namespace XQLite.AddIn
             }
             return result;
         }
+
 
         private static List<AlterDef> InferAlters(IEnumerable<ColumnInfo> serverCols, Dictionary<string, (string Type, bool NotNull, string? Check)> desired)
         {

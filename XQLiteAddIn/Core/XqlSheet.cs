@@ -48,6 +48,11 @@ namespace XQLite.AddIn
             public ColumnKind Kind { get; set; } = ColumnKind.Text;
             public bool Nullable { get; set; } = true;
 
+            // 🔹 서버 스키마 기준 "원래 컬럼 이름"
+            //    - 처음 생성/동기화 시 헤더 이름을 여기에도 저장
+            //    - 이후 헤더 텍스트가 바뀌어도 이 값으로 rename 매핑 가능
+            public string? Name { get; set; }
+
             public string ToTooltip()
             {
                 var k = Kind switch
