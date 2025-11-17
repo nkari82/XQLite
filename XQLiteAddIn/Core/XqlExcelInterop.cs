@@ -59,6 +59,8 @@ namespace XQLite.AddIn
 
         public static event System.Action? SchemaChanged;
         public static event System.Action? RequestReevalSync;
+        // ⬇️ 선택 셀/시트 변경 시 리본 헤더 UI 재평가용 이벤트
+        public static event System.Action? RequestReevalHeaderUi;
 
         public XqlExcelInterop(XqlSync sync, XqlCollab collab, XqlSheet sheet, XqlBackup backup)
         {
@@ -592,6 +594,9 @@ namespace XQLite.AddIn
                 string sheet = ws.Name;
                 string cell = Target?.Address[false, false] ?? "";
                 XqlAddIn.Collab?.SelectionChanged(sheet, cell);
+
+                // 선택 셀 변경 시, 리본의 컬럼 타입 메뉴 라벨/Enabled 재평가
+                try { RequestReevalHeaderUi?.Invoke(); } catch { }
             }
             catch { }
         }
@@ -828,6 +833,8 @@ namespace XQLite.AddIn
                         Check = null
                     };
                 }).ToList();
+
+
 
                 try { await be.TryAddColumns(snap.Table!, defs).ConfigureAwait(false); }
                 catch (Exception ex) { XqlLog.Warn("AddColumns skipped: " + ex.Message); }

@@ -1709,20 +1709,42 @@ namespace XQLite.AddIn
                     AllowFiltering: true,
                     AllowSorting: true
                 );
+
+                // 🔐 언락된 셀만 선택 가능 → Locked 셀(id 컬럼)은 클릭/선택 불가
                 try { ws.EnableSelection = Excel.XlEnableSelection.xlUnlockedCells; } catch { }
             }
-            catch { /* 무음 */ }
+            catch
+            {
+                // 무시
+            }
         }
 
         internal static void ApplyProtectionForHeaderAndIdOnly(Excel.Worksheet ws, Excel.Range header, XqlSheet.Meta sm)
         {
             if (ws == null || header == null || sm == null) return;
 
+            // 1) 일단 보호 해제
             try { ws.Unprotect(Type.Missing); } catch { }
+
+            // 2) 시트 전체를 편집 가능 상태로 초기화
+            //    → 기본 Locked = true 때문에, 여기서 한 번 전체를 false 로 내려줘야
+            //      "id 컬럼만 잠그고 나머지는 전부 편집 가능" 이 된다.
+            try
+            {
+                ws.Cells.Locked = false;
+            }
+            catch
+            {
+                // 무시 (일부 시나리오에서 실패해도 치명적이지 않음)
+            }
 
             int colCount = 0;
             try { colCount = header.Columns.Count; } catch { colCount = 0; }
-            if (colCount <= 0) { EnsureSheetProtectedUiOnly(ws); return; }
+            if (colCount <= 0)
+            {
+                EnsureSheetProtectedUiOnly(ws);
+                return;
+            }
 
             for (int i = 1; i <= colCount; i++)
             {
@@ -1733,14 +1755,26 @@ namespace XQLite.AddIn
                 bool isIdCol = !string.IsNullOrWhiteSpace(sm.KeyColumn) &&
                                string.Equals(name, sm.KeyColumn, StringComparison.OrdinalIgnoreCase);
 
-                try { if (h.Value != null) h.Value.Locked = isIdCol; } catch { }
+                // id 컬럼 헤더만 다시 잠금
+                try
+                {
+                    if (h.Value != null)
+                        h.Value.Locked = isIdCol;   // id 컬럼이면 true, 나머지는 false (이미 전체 false 이지만 한 번 더 명시)
+                }
+                catch { }
 
+                // id 컬럼의 데이터 부분만 다시 잠금
                 using var body = SmartCom<Excel.Range>.Wrap(ColBelowToEnd(ws, h.Value!));
                 if (body.Value == null) continue;
 
-                try { body.Value.Locked = isIdCol; } catch { }
+                try
+                {
+                    body.Value.Locked = isIdCol;   // id 컬럼 전체만 Locked = true
+                }
+                catch { }
             }
 
+            // 3) 보호 재적용 + 선택은 Unlocked 셀만 허용
             EnsureSheetProtectedUiOnly(ws);
         }
 
