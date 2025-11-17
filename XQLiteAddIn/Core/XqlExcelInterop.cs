@@ -21,12 +21,21 @@ namespace XQLite.AddIn
         private bool _squelchSheetChange;
 
         // ─────────────────────────────────────────────
-        // 각 테이블(프로젝트+테이블명 기준)별로
-        // "이 엑셀 프로세스에서 스키마를 한 번이라도 맞춰본 적 있는지" 추적.
-        // 첫 스키마 동기화(첫 Commit)에서는 컬럼 DROP 을 절대 하지 않기 위한 안전장치.
+        // 컬럼 DROP 안전장치:
+        //
+        // - 키: project + workbookPath + tableName
+        // - 값: 이 워크북/테이블에서 "한 번이라도 헤더에 등장했던 컬럼 이름들" 집합
+        //
+        // 정책:
+        //   * 서버 컬럼 DROP 은,
+        //       1) 현재 헤더에는 없고,
+        //       2) 이 세션에서 "헤더에 있었던 적이 있는" 컬럼만 대상으로 한다.
+        //
+        //   → 어떤 워크북이 처음부터 B 컬럼이 없었다면
+        //     그 워크북 때문에 서버의 B 가 삭제될 일은 없다.
         // ─────────────────────────────────────────────
-        private static readonly HashSet<string> _schemaTouchedTables =
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, HashSet<string>> _seenHeaderColumnsByTable =
+            new(StringComparer.OrdinalIgnoreCase);
 
         public static event System.Action? SchemaChanged;
         public static event System.Action? RequestReevalSync;
@@ -143,7 +152,7 @@ namespace XQLite.AddIn
                     return 0;
                 }).ConfigureAwait(false);
 
-                // (B) 스키마 정합성 확보
+                // (B) 스키마 정합성 확보 (테이블 생성/추가/ALTER, DROP 은 매우 보수적으로)
                 await EnsureActiveSheetSchema().ConfigureAwait(false);
 
                 // (C) 신규행 스냅샷 (id 비어있는 행만 UpsertRows로 처리)
@@ -314,11 +323,12 @@ namespace XQLite.AddIn
                 // (F) 펜딩 셀 변경(기존 행 수정분) 즉시 플러시
                 await _sync.FlushAllPendingsNowAsync(processTableOpsFirst: true).ConfigureAwait(false);
 
-
+                // 최신 데이터 Pull (per-table max_row_version 기반 게이팅은 XqlSync 안에서 처리)
                 {
                     var _ = _sync.PullSince(null);
                 }
 
+                // Pull 이후 한 번 더 스키마 정합성 확인 (이때도 DROP 은 보수적으로 동작)
                 await EnsureActiveSheetSchema().ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -436,16 +446,19 @@ namespace XQLite.AddIn
                 var sheetName = ws.Name ?? "";
                 if (sheetName.StartsWith(".", StringComparison.Ordinal)) return;
 
-                string table;
-                if (XqlSheet.TryResolveTableName(ws, out var tbl) && !string.IsNullOrWhiteSpace(tbl))
-                    table = tbl!;
-                else
-                {
-                    var sm = _sheet.GetOrCreateSheet(sheetName);
-                    table = string.IsNullOrWhiteSpace(sm.TableName) ? sheetName : sm.TableName!;
-                }
+                // 워크북 가져오기
+                Excel.Workbook? wb = null;
+                try { wb = ws.Parent as Excel.Workbook; } catch { }
 
-                EnqueuePendingDropProjectAware(XqlConfig.Project ?? "default", table);
+                // XqlSheet 쪽 공용 삭제 헬퍼 사용
+                XqlAddIn.Sheet?.HandleSheetDeleted(
+                    wb!,
+                    sheetName,
+                    table =>
+                    {
+                        EnqueuePendingDropProjectAware(XqlConfig.Project ?? "default", table);
+                        return true;
+                    });
 
                 var _ = _sync.FlushAllPendingsNowAsync(processTableOpsFirst: true);
             }
@@ -595,16 +608,47 @@ namespace XQLite.AddIn
 
                 var tableResolved = ResolveTableNameLocal(ws.Value, sm);
 
+                // 워크북 경로 추출
+                string? workbookPath = null;
+                try
+                {
+                    var wb = ws.Value.Parent as Excel.Workbook;
+                    workbookPath = wb?.FullName;
+                }
+                catch { }
+
                 result.SheetName = ws.Value.Name;
                 result.Table = tableResolved;
                 result.Key = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn!;
                 result.HeaderNames = normalizedHeader;
                 result.Meta = sm;
+                result.WorkbookPath = workbookPath;
                 result.HasHeader = true;
                 return result;
             });
 
             if (!snap.HasHeader) return;
+
+            // 이 테이블/워크북에 대해 "본 적 있는 헤더 컬럼" 집합 업데이트
+            var proj = XqlConfig.Project ?? "default";
+            var tableName = snap.Table ?? string.Empty;
+            var tableScopeKey = MakeTableScopeKey(proj, snap.WorkbookPath, tableName);
+
+            lock (_seenHeaderColumnsByTable)
+            {
+                if (!_seenHeaderColumnsByTable.TryGetValue(tableScopeKey, out var seen))
+                {
+                    seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    _seenHeaderColumnsByTable[tableScopeKey] = seen;
+                }
+
+                foreach (var n in snap.HeaderNames!)
+                {
+                    var col = (n ?? "").Trim();
+                    if (col.Length == 0) continue;
+                    seen.Add(col);
+                }
+            }
 
             await be.TryCreateTable(snap.Table!, snap.Key!).ConfigureAwait(false);
             XqlSheetView.InvalidateHeaderCache(snap.SheetName!);
@@ -672,8 +716,13 @@ namespace XQLite.AddIn
             }
 
             // ─────────────────────────────────────────────
-            // 컬럼 DROP 로직: "첫 스키마 터치"에서는 절대 DROP 하지 않음
-            // (프로젝트 + 테이블명 기준으로 첫 호출인지 확인)
+            // 컬럼 DROP 로직 (매우 보수적):
+            //
+            //   - metaCols(키/메타) 제외
+            //   - 현재 헤더에 없는 컬럼만 후보
+            //   - 그리고 "이 워크북/테이블에서 한 번이라도 헤더에 있었던 컬럼"만 실제 DROP 대상
+            //
+            //   → 오래된 워크북이 처음부터 B 를 몰랐으면 절대 B 를 지우지 않는다.
             // ─────────────────────────────────────────────
             {
                 var metaCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -685,32 +734,22 @@ namespace XQLite.AddIn
                 };
                 var headerSet = new HashSet<string>(snap.HeaderNames!, StringComparer.OrdinalIgnoreCase);
 
-                // 이 엑셀 프로세스에서 이 (프로젝트, 테이블) 조합에 대해
-                // 처음 스키마를 맞추는지 여부
-                bool firstSchemaTouch;
-                var project = XqlConfig.Project ?? "default";
-                var tableName = snap.Table ?? string.Empty;
-                var tableKey = $"{project}:{tableName}";
-
-                lock (_schemaTouchedTables)
+                HashSet<string>? seenCols = null;
+                lock (_seenHeaderColumnsByTable)
                 {
-                    firstSchemaTouch = !_schemaTouchedTables.Contains(tableKey);
-                    if (firstSchemaTouch && tableKey.Length > 0)
-                    {
-                        _schemaTouchedTables.Add(tableKey);
-                    }
+                    _seenHeaderColumnsByTable.TryGetValue(tableScopeKey, out seenCols);
                 }
 
                 var drop = serverCols
                     .Where(c => !c.pk && !metaCols.Contains(c.name))
                     .Select(c => c.name?.Trim() ?? "")
                     .Where(n => n.Length > 0)
-                    .Where(n => !headerSet.Contains(n))
+                    .Where(n => !headerSet.Contains(n))                  // 지금 헤더에는 없음
+                    .Where(n => seenCols != null && seenCols.Contains(n)) // 예전에 이 헤더에서 본 적은 있음
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
 
-                // 첫 스키마 동기화인 경우, 서버 컬럼을 줄이지 않는다.
-                if (!firstSchemaTouch && drop.Count > 0)
+                if (drop.Count > 0)
                 {
                     try { await be.TryDropColumns(snap.Table!, drop).ConfigureAwait(false); }
                     catch (Exception ex) { XqlLog.Warn("DropColumns skipped: " + ex.Message); }
@@ -729,6 +768,7 @@ namespace XQLite.AddIn
             public string? Key;
             public List<string>? HeaderNames;
             public XqlSheet.Meta? Meta;
+            public string? WorkbookPath;
         }
 
         private static List<string> NormalizeHeaderNamesWithLetters(Excel.Range header, IList<string> names)
@@ -884,6 +924,15 @@ namespace XQLite.AddIn
             }
             catch { }
             return string.IsNullOrWhiteSpace(sm.TableName) ? ws.Name : sm.TableName!;
+        }
+
+        // 테이블 스코프 키 생성 (project + workbook path + tableName)
+        private static string MakeTableScopeKey(string? project, string? workbookPath, string? tableName)
+        {
+            project ??= "default";
+            workbookPath ??= "";
+            tableName ??= "";
+            return $"{project}::{workbookPath}::{tableName}";
         }
 
         // ─────────────────────────────────────────────────────────────
