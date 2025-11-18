@@ -59,7 +59,7 @@ namespace XQLite.AddIn
 
         public static event System.Action? SchemaChanged;
         public static event System.Action? RequestReevalSync;
-        // ⬇️ 선택 셀/시트 변경 시 리본 헤더 UI 재평가용 이벤트
+        // 선택 셀/시트 변경 시 리본 헤더 UI 재평가용 이벤트
         public static event System.Action? RequestReevalHeaderUi;
 
         public XqlExcelInterop(XqlSync sync, XqlCollab collab, XqlSheet sheet, XqlBackup backup)
@@ -130,7 +130,6 @@ namespace XQLite.AddIn
         }
 
         public void Dispose() => Stop();
-
 
         // ===== Commit: Task 래핑 (async void 지양)
         public void Cmd_CommitSync() => _ = Cmd_CommitSyncAsync();
@@ -389,16 +388,26 @@ namespace XQLite.AddIn
 
         public void Cmd_RecoverFromExcel() { var _ = _backup.RecoverFromExcel(); }
 
-        // 현재 선택 영역 잠금 (셀/컬럼 자동 판정)
+        // ────────────────────────────────
+        // Lock / Unlock Commands
+        // ────────────────────────────────
+
+        // 현재 선택 영역 잠금 (셀 단위: cell::<sheet>::RrCc)
         public void Cmd_LockSelection()
         {
             _ = Cmd_LockSelectionAsync(false);
         }
 
-        // 현재 선택 영역 잠금 해제 (내가 가진 잠금 전체 해제)
+        // 현재 선택 영역 잠금 해제 (내가 가진 잠금 중, 이 Selection에 해당하는 것만 해제)
         public void Cmd_UnlockSelection()
         {
-            _ = Cmd_UnlockSelectionAsync();
+            _collab.ReleaseSelection().ConfigureAwait(false);
+        }
+
+        // 내가 가진 모든 잠금 해제 (Unlock My Locks)
+        public void Cmd_UnlockMyLocks()
+        {
+            _collab.UnlockMyLocks().ConfigureAwait(false);
         }
 
         private async Task Cmd_LockSelectionAsync(bool wholeColumn)
@@ -413,17 +422,9 @@ namespace XQLite.AddIn
             }
         }
 
-        private async Task Cmd_UnlockSelectionAsync()
-        {
-            try
-            {
-                await _collab.ReleaseByMe().ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                XqlLog.Warn("Cmd_UnlockSelection failed: " + ex.Message);
-            }
-        }
+        // ────────────────────────────────
+        // Excel 이벤트 핸들러
+        // ────────────────────────────────
 
         private void App_NewWorkbook(Excel.Workbook wb)
         {
@@ -460,7 +461,7 @@ namespace XQLite.AddIn
                         }
                     }
 
-                    // 이 워크북이 막 열려서 화면에 올라온 첫 순간에는
+                    // 워크북이 막 열려서 화면에 올라온 첫 순간에는
                     // SheetActivate 이벤트가 안 들어올 수 있으므로,
                     // 여기서 ActiveSheet 기준으로 초기 Pull 을 한 번 시도한다.
                     try
@@ -745,6 +746,10 @@ namespace XQLite.AddIn
             catch { return null; }
         }
 
+        // ────────────────────────────────
+        // 스키마 정합성 보장
+        // ────────────────────────────────
+
         private async Task EnsureActiveSheetSchema()
         {
             if (XqlAddIn.Backend is not IXqlBackend be) return;
@@ -823,7 +828,7 @@ namespace XQLite.AddIn
                 {
                     await be.TryRenameColumns(snap.Table!, renames).ConfigureAwait(false);
 
-                    // 🔹 메타 컬럼 키도 from → to 로 맞춰준다
+                    // 메타 컬럼 키도 from → to 로 맞춰준다
                     foreach (var r in renames)
                     {
                         if (snap.Meta!.Columns.TryGetValue(r.From, out var ct))
@@ -888,8 +893,6 @@ namespace XQLite.AddIn
                         Check = null
                     };
                 }).ToList();
-
-
 
                 try { await be.TryAddColumns(snap.Table!, defs).ConfigureAwait(false); }
                 catch (Exception ex) { XqlLog.Warn("AddColumns skipped: " + ex.Message); }
@@ -1045,7 +1048,7 @@ namespace XQLite.AddIn
 
             // 3) 집합 차이로 rename 후보 구하기
             var removed = serverBizNames.Where(n => !headerBizSet.Contains(n)).ToList(); // 서버에는 있었는데 헤더에서 사라진 컬럼
-            var added = headerBizNames.Where(n => !serverBizSet.Contains(n)).ToList(); // 헤더에 새로 생긴 컬럼
+            var added = headerBizNames.Where(n => !serverBizSet.Contains(n)).ToList();   // 헤더에 새로 생긴 컬럼
 
             if (removed.Count != 1 || added.Count != 1)
                 return renames; // 여러 개 동시에 바뀐 복잡한 경우는 보수적으로 무시
@@ -1059,19 +1062,14 @@ namespace XQLite.AddIn
                 return renames;
 
             // 4) 메타의 OriginalName 을 통해 "진짜 이어지는 컬럼"인지 한 번 더 검증 (옵션이지만 안전)
-            //    - from 컬럼을 OriginalName 으로 가지고 있던 메타가 있는지 확인
             bool likelySame =
                 meta.Columns.Values.Any(ct =>
                     !string.IsNullOrWhiteSpace(ct.Name) &&
                     ct.Name.Equals(from, StringComparison.OrdinalIgnoreCase));
 
-            // 메타에 정보가 없더라도 일단 rename 시도는 가능하지만,
-            // 한 번이라도 commit 된 컬럼이면 OriginalName 이 채워져 있어야 정상 케이스라
-            // 이 체크가 "안전벨트" 역할을 한다.
             if (!likelySame)
             {
                 // 필요하다면 여기서 그냥 return renames 해서 rename 건너뛰어도 된다.
-                // 지금은 실용적으로 rename 을 시도하도록 둔다.
             }
 
             renames.Add(new RenameDef { From = from, To = to });
@@ -1082,8 +1080,6 @@ namespace XQLite.AddIn
             => string.Equals(name, "row_version", StringComparison.OrdinalIgnoreCase)
             || string.Equals(name, "updated_at", StringComparison.OrdinalIgnoreCase)
             || string.Equals(name, "deleted", StringComparison.OrdinalIgnoreCase);
-
-        // XqlExcelInterop.cs 안
 
         private static Dictionary<string, (string Type, bool NotNull, string? Check)>
             BuildDesiredColumnSpec(XqlSheet.Meta sm, IEnumerable<string> headerNames)
@@ -1097,14 +1093,14 @@ namespace XQLite.AddIn
                 {
                     ct = new XqlSheet.ColumnType { Kind = XqlSheet.ColumnKind.Text, Nullable = true };
 
-                    // 🔹 새로 생긴 컬럼이면, 현재 헤더 이름을 "원래 이름"으로 기록
+                    // 새로 생긴 컬럼이면, 현재 헤더 이름을 "원래 이름"으로 기록
                     ct.Name = n;
 
                     sm.SetColumn(n, ct);
                 }
                 else
                 {
-                    // 🔹 기존 컬럼인데 OriginalName 이 비어있으면 한 번 채워둔다
+                    // 기존 컬럼인데 OriginalName 이 비어있으면 한 번 채워둔다
                     if (string.IsNullOrWhiteSpace(ct.Name))
                         ct.Name = n;
                 }
@@ -1123,7 +1119,6 @@ namespace XQLite.AddIn
             }
             return result;
         }
-
 
         private static List<AlterDef> InferAlters(IEnumerable<ColumnInfo> serverCols, Dictionary<string, (string Type, bool NotNull, string? Check)> desired)
         {

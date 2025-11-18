@@ -134,6 +134,7 @@ type DBBundle = {
 
     lockAcquire: Database.Statement;
     lockReleaseBy: Database.Statement;
+    lockReleaseForCells: (count: number) => Database.Statement;
     lockCleanup: Database.Statement;
 
     auditInsert: Database.Statement;
@@ -341,6 +342,13 @@ function openBundle(projectRaw?: string | null): DBBundle {
       ON CONFLICT(cell) DO UPDATE SET by=excluded.by, updated_at=excluded.updated_at
     `),
     lockReleaseBy: db.prepare(`DELETE FROM admin._locks WHERE by=@by`),
+
+    // 선택 영역 해제: 특정 사용자(by)의 특정 셀 목록만 삭제
+    lockReleaseForCells: (count: number) => db.prepare(`
+      DELETE FROM admin._locks
+      WHERE by = ? AND cell IN (${Array(count).fill('?').join(',')})
+    `),
+
     lockCleanup: db.prepare(`DELETE FROM admin._locks WHERE updated_at < @cutoff`),
 
     auditInsert: db.prepare(`
@@ -555,6 +563,13 @@ const typeDefs = /* GraphQL */ `
     deleted: Int!
   }
 
+  # 🔒 현재 살아있는 잠금 정보
+  type Lock {
+    cell: String!
+    by: String!
+    updated_at: Float!
+  }
+
   # ── normalized snapshot (id + row_version + deleted + cells)
   type RowSnapshot {
     id: String!
@@ -600,6 +615,9 @@ const typeDefs = /* GraphQL */ `
     tableColumns(table: String!, project: String): [ColumnInfo!]!
     exportDatabase(project: String): String
     health: String!
+
+    # 🔒 현재 활성 잠금 목록
+    locks(project: String): [Lock!]!
   }
 
   type Mutation {
@@ -614,6 +632,7 @@ const typeDefs = /* GraphQL */ `
     presenceTouch(nickname: String!, sheet: String, cell: String, project: String): Ok!
     acquireLock(cell: String!, by: String!, project: String): Ok!
     releaseLocksBy(by: String!, project: String): Ok!
+    releaseLocks(cells: [String!]!, by: String!, project: String): Ok!
     rebuildRowState(table: String, project: String): Ok!
 
     dropTable(name: String!, project: String): Ok!
@@ -794,6 +813,29 @@ const resolvers = {
     },
 
     health: () => 'ok',
+
+    locks: (_: unknown, args: { project?: string }, ctx: any) => {
+      const bundle = bundleFrom(ctx, args.project);
+      const cutoff = nowMs() - LOCK_TTL_MS;
+      const rows = bundle.db
+        .prepare(`
+          SELECT cell, by, updated_at
+          FROM admin._locks
+          WHERE updated_at >= @cutoff
+          ORDER BY updated_at DESC
+        `)
+        .all({ cutoff }) as Array<{ cell: string; by: string; updated_at: number }>;
+
+      if (LOG_PACKETS) {
+        console.log(`[QUERY locks] project=${bundle.project} -> ${rows.length}`);
+      }
+
+      return rows.map(r => ({
+        cell: r.cell,
+        by: r.by,
+        updated_at: r.updated_at,
+      }));
+    },
   },
 
   Mutation: {
@@ -820,6 +862,29 @@ const resolvers = {
       const bundle = bundleFrom(ctx, args.project);
       bundle.stmts.lockReleaseBy.run({ by: args.by });
       if (LOG_PACKETS) console.log(`[MUT releaseLocksBy] by=${args.by} project=${bundle.project}`);
+      return { ok: true };
+    },
+
+    releaseLocks: (_: unknown, args: { cells: string[]; by: string; project?: string }, ctx: any) => {
+      const cells = (args.cells ?? [])
+        .map(c => c.trim())
+        .filter(c => c.length > 0);
+
+      if (cells.length === 0) {
+        return { ok: true };
+      }
+
+      if (READONLY) return { ok: true };
+
+      const bundle = bundleFrom(ctx, args.project);
+      const stmt = bundle.stmts.lockReleaseForCells(cells.length);
+      // 첫 번째 ? = by, 나머지 ? = cell 목록
+      stmt.run(args.by, ...cells);
+
+      if (LOG_PACKETS) {
+        console.log(`[MUT releaseLocks] by=${args.by} cells=${cells.length} project=${bundle.project}`);
+      }
+
       return { ok: true };
     },
 

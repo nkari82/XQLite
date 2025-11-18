@@ -22,7 +22,6 @@ namespace XQLite.AddIn
     // =======================================================================
     internal interface IXqlBackend : IDisposable
     {
-        // ⚠ 인터페이스 멤버엔 접근지정자 금지 → internal 제거
         enum ConnState { Disconnected, Connecting, Online, Degraded }
 
         // Sync
@@ -35,6 +34,7 @@ namespace XQLite.AddIn
         Task PresenceTouch(string nickname, string? sheet, string? cell, CancellationToken ct = default);
         Task AcquireLock(string cellOrResourceKey, string by, CancellationToken ct = default);
         Task ReleaseLocksBy(string by, CancellationToken ct = default);
+        Task ReleaseLocksFor(string by, IEnumerable<string> cells, CancellationToken ct = default);
 
         // Schema
         Task TryCreateTable(string table, string key, CancellationToken ct = default);
@@ -115,8 +115,20 @@ namespace XQLite.AddIn
           presenceTouch(nickname:$n, sheet:$s, cell:$c){ ok }
         }";
 
-        private const string MUT_ACQUIRE = @"mutation($cell:String!, $by:String!){ acquireLock(cell:$cell, by:$by){ ok } }";
-        private const string MUT_RELEASE_BY = @"mutation($by:String!){ releaseLocksBy(by:$by){ ok } }";
+        private const string MUT_ACQUIRE = @"
+        mutation($cell:String!, $by:String!){
+          acquireLock(cell:$cell, by:$by){ ok }
+        }";
+
+        private const string MUT_RELEASE_BY = @"
+        mutation($by: String!) {
+          releaseLocksBy(by: $by) { ok }
+        }";
+
+        private const string MUT_RELEASE_SELECTION = @"
+        mutation($cells: [String!]!, $by: String!) {
+          releaseLocks(cells: $cells, by: $by) { ok }
+        }";
 
         private const string MUT_CREATE_TABLE = @"
         mutation($table:String!, $key:String!){
@@ -174,7 +186,16 @@ namespace XQLite.AddIn
         }";
 
         private const string Q_EXPORT_DB = @"query{ exportDatabase }";
-        private const string Q_PRESENCE = @"query { presence { nickname sheet cell updated_at } }";
+
+        private const string Q_PRESENCE = @"
+        query {
+          presence {
+            nickname
+            sheet
+            cell
+            updated_at
+          }
+        }";
 
         private const string Q_TABLE_COLUMNS = @"
         query($t:String!){
@@ -215,7 +236,10 @@ namespace XQLite.AddIn
         internal XqlGqlBackend(string httpEndpoint, string? apiKey, string? project = null, int heartbeatSec = 3)
         {
             var httpUri = new Uri(httpEndpoint);
-            var wsUri = new UriBuilder(httpUri) { Scheme = httpUri.Scheme == "https" ? "wss" : "ws" }.Uri;
+            var wsUri = new UriBuilder(httpUri)
+            {
+                Scheme = httpUri.Scheme == "https" ? "wss" : "ws"
+            }.Uri;
 
             // project 헤더 고정
             var prj = string.IsNullOrWhiteSpace(project) ? "default" : project!.Trim();
@@ -225,7 +249,6 @@ namespace XQLite.AddIn
                 new NewtonsoftJsonSerializer()
             );
 
-            // WebSocket에도 헤더를 확실히 실어줌
             _ws = new GraphQLHttpClient(
                 new GraphQLHttpClientOptions
                 {
@@ -252,16 +275,19 @@ namespace XQLite.AddIn
             {
                 if (_http.HttpClient.DefaultRequestHeaders.Contains(H))
                     _http.HttpClient.DefaultRequestHeaders.Remove(H);
-
                 if (_ws.HttpClient.DefaultRequestHeaders.Contains(H))
                     _ws.HttpClient.DefaultRequestHeaders.Remove(H);
 
                 _http.HttpClient.DefaultRequestHeaders.Add(H, prj);
                 _ws.HttpClient.DefaultRequestHeaders.Add(H, prj);
             }
-            catch { /* ignore */ }
+            catch
+            {
+                // ignore
+            }
 
-            _heartbeat = new Timer(async _ => await SafeHeartbeat().ConfigureAwait(false), null, Timeout.Infinite, Timeout.Infinite);
+            _heartbeat = new Timer(async _ => await SafeHeartbeat().ConfigureAwait(false),
+                                   null, Timeout.Infinite, Timeout.Infinite);
             _ = SafeHeartbeat();
             _heartbeat.Change(TimeSpan.FromSeconds(heartbeatSec), TimeSpan.FromSeconds(heartbeatSec));
         }
@@ -271,7 +297,6 @@ namespace XQLite.AddIn
             if (_disposed) return;
             _disposed = true;
 
-            // 1) 더 이상 구독/재구독/heartbeat가 돌지 않도록 즉시 차단
             try { StopSubscription(); } catch { }
             try { _resubTimer?.Dispose(); _resubTimer = null; } catch { }
             try { _http.Dispose(); } catch { }
@@ -314,8 +339,10 @@ namespace XQLite.AddIn
                 else
                 {
                     var ms = (now - LastOkUtc).TotalMilliseconds;
-                    if (ms > HB_TTL_MS) SetState(IXqlBackend.ConnState.Disconnected, $"ping timeout {(int)(ms / 1000)}s");
-                    else SetState(IXqlBackend.ConnState.Degraded, $"ping fail: {ex.GetType().Name}");
+                    if (ms > HB_TTL_MS)
+                        SetState(IXqlBackend.ConnState.Disconnected, $"ping timeout {(int)(ms / 1000)}s");
+                    else
+                        SetState(IXqlBackend.ConnState.Degraded, $"ping fail: {ex.GetType().Name}");
                 }
                 throw;
             }
@@ -365,12 +392,16 @@ namespace XQLite.AddIn
         {
             var now = DateTime.UtcNow;
             if (LastOkUtc == DateTime.MinValue)
+            {
                 SetState(IXqlBackend.ConnState.Connecting, ex.GetType().Name);
+            }
             else
             {
                 var ms = (now - LastOkUtc).TotalMilliseconds;
-                if (ms > HB_TTL_MS) SetState(IXqlBackend.ConnState.Disconnected, ex.GetType().Name);
-                else SetState(IXqlBackend.ConnState.Degraded, ex.GetType().Name);
+                if (ms > HB_TTL_MS)
+                    SetState(IXqlBackend.ConnState.Disconnected, ex.GetType().Name);
+                else
+                    SetState(IXqlBackend.ConnState.Degraded, ex.GetType().Name);
             }
         }
 
@@ -389,7 +420,6 @@ namespace XQLite.AddIn
 
             StopSubscription();
 
-            // 마지막 본 버전 기준 보정
             var start = Math.Max(since, Interlocked.Read(ref _lastSeenVersion));
             var since32 = (int)Clamp(start, int.MinValue, int.MaxValue);
             var req = new GraphQLRequest { Query = SUB_ROWS, Variables = new { since = (int?)since32 } };
@@ -472,7 +502,17 @@ namespace XQLite.AddIn
         {
             try
             {
-                var req = new GraphQLRequest { Query = MUT_PRESENCE, Variables = new { n = nickname, s = string.IsNullOrWhiteSpace(sheet) ? null : sheet!.Trim(), c = string.IsNullOrWhiteSpace(cell) ? null : cell!.Trim() } };
+                var req = new GraphQLRequest
+                {
+                    Query = MUT_PRESENCE,
+                    Variables = new
+                    {
+                        n = nickname,
+                        s = string.IsNullOrWhiteSpace(sheet) ? null : sheet!.Trim(),
+                        c = string.IsNullOrWhiteSpace(cell) ? null : cell!.Trim()
+                    }
+                };
+
                 var resp = await SendMutationSafeAsync<PresenceTouchMutation>(req, ct).ConfigureAwait(false);
                 if (resp.Data?.presenceTouch?.ok != true)
                     throw new Exception("presenceTouch failed");
@@ -485,84 +525,128 @@ namespace XQLite.AddIn
         }
 
         public Task AcquireLock(string cellOrResourceKey, string by, CancellationToken ct = default)
-            => SendMutationSafeAsync<JObject>(new GraphQLRequest { Query = MUT_ACQUIRE, Variables = new { cell = cellOrResourceKey, by } }, ct);
+        {
+            var req = new GraphQLRequest
+            {
+                Query = MUT_ACQUIRE,
+                Variables = new { cell = cellOrResourceKey, by }
+            };
+            return SendMutationSafeAsync<JObject>(req, ct);
+        }
 
         public Task ReleaseLocksBy(string by, CancellationToken ct = default)
-            => SendMutationSafeAsync<JObject>(new GraphQLRequest { Query = MUT_RELEASE_BY, Variables = new { by } }, ct);
+        {
+            var req = new GraphQLRequest
+            {
+                Query = MUT_RELEASE_BY,
+                Variables = new { by }
+            };
+            return SendMutationSafeAsync<JObject>(req, ct);
+        }
+
+        public Task ReleaseLocksFor(string by, IEnumerable<string> cells, CancellationToken ct = default)
+        {
+            var list = cells?
+                .Where(c => !string.IsNullOrWhiteSpace(c))
+                .Distinct(StringComparer.Ordinal)
+                .ToArray() ?? Array.Empty<string>();
+
+            if (list.Length == 0) return Task.CompletedTask;
+
+            var req = new GraphQLRequest
+            {
+                Query = MUT_RELEASE_SELECTION,
+                Variables = new { cells = list, by }
+            };
+            return SendMutationSafeAsync<JObject>(req, ct);
+        }
 
         // ── Schema ───────────────────────────────────────────────────────────
         public Task TryCreateTable(string table, string key, CancellationToken ct = default)
-            => SendMutationSafeAsync<object>(new GraphQLRequest
-            {
-                Query = MUT_CREATE_TABLE,
-                Variables = new { table, key }
-            }, ct);
+            => SendMutationSafeAsync<object>(
+                new GraphQLRequest
+                {
+                    Query = MUT_CREATE_TABLE,
+                    Variables = new { table, key }
+                }, ct);
 
         public Task TryAddColumns(string table, IEnumerable<ColumnDef> cols, CancellationToken ct = default)
-            => SendMutationSafeAsync<object>(new GraphQLRequest
-            {
-                Query = MUT_ADD_COLUMNS,
-                Variables = new
+            => SendMutationSafeAsync<object>(
+                new GraphQLRequest
                 {
-                    table,
-                    columns = cols?.Where(c => !string.IsNullOrWhiteSpace(c.Name))
-                                   .Select(c => new
-                                   {
-                                       name = c.Name,
-                                       type = MapType(c.Kind),
-                                       notNull = c.NotNull,
-                                       check = c.Check
-                                   }).ToArray() ?? Array.Empty<object>()
-                }
-            }, ct);
+                    Query = MUT_ADD_COLUMNS,
+                    Variables = new
+                    {
+                        table,
+                        columns = cols?
+                            .Where(c => !string.IsNullOrWhiteSpace(c.Name))
+                            .Select(c => new
+                            {
+                                name = c.Name,
+                                type = MapType(c.Kind),
+                                notNull = c.NotNull,
+                                check = c.Check
+                            }).ToArray() ?? Array.Empty<object>()
+                    }
+                }, ct);
 
         public Task TryDropColumns(string table, IEnumerable<string> names, CancellationToken ct = default)
         {
-            var list = names?.Where(n => !string.IsNullOrWhiteSpace(n))
-                             .Distinct(StringComparer.OrdinalIgnoreCase)
-                             .ToArray() ?? Array.Empty<string>();
+            var list = names?
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray() ?? Array.Empty<string>();
+
             if (list.Length == 0) return Task.CompletedTask;
 
-            return SendMutationSafeAsync<object>(new GraphQLRequest
-            {
-                Query = MUT_DROP_COLUMNS,
-                Variables = new { t = table, ns = list }
-            }, ct);
+            return SendMutationSafeAsync<object>(
+                new GraphQLRequest
+                {
+                    Query = MUT_DROP_COLUMNS,
+                    Variables = new { t = table, ns = list }
+                }, ct);
         }
 
         public Task TryRenameColumns(string table, IEnumerable<RenameDef> renames, CancellationToken ct = default)
         {
-            var pairs = renames?.Where(r => !string.IsNullOrWhiteSpace(r.From) && !string.IsNullOrWhiteSpace(r.To) &&
-                                            !r.From.Equals(r.To, StringComparison.OrdinalIgnoreCase))
-                                .Select(r => new { from = r.From, to = r.To })
-                                .ToArray() ?? Array.Empty<object>();
+            var pairs = renames?
+                .Where(r => !string.IsNullOrWhiteSpace(r.From) &&
+                            !string.IsNullOrWhiteSpace(r.To) &&
+                            !r.From.Equals(r.To, StringComparison.OrdinalIgnoreCase))
+                .Select(r => new { from = r.From, to = r.To })
+                .ToArray() ?? Array.Empty<object>();
+
             if (pairs.Length == 0) return Task.CompletedTask;
 
-            return SendMutationSafeAsync<object>(new GraphQLRequest
-            {
-                Query = MUT_RENAME_COLUMNS,
-                Variables = new { t = table, rs = pairs }
-            }, ct);
+            return SendMutationSafeAsync<object>(
+                new GraphQLRequest
+                {
+                    Query = MUT_RENAME_COLUMNS,
+                    Variables = new { t = table, rs = pairs }
+                }, ct);
         }
 
         public Task TryAlterColumns(string table, IEnumerable<AlterDef> alters, CancellationToken ct = default)
         {
-            var list = alters?.Where(a => !string.IsNullOrWhiteSpace(a.Name))
-                              .Select(a => new
-                              {
-                                  name = a.Name,
-                                  toType = a.ToType != null ? MapType(a.ToType) : null,
-                                  toNotNull = a.ToNotNull,
-                                  toCheck = a.ToCheck
-                              })
-                              .ToArray() ?? Array.Empty<object>();
+            var list = alters?
+                .Where(a => !string.IsNullOrWhiteSpace(a.Name))
+                .Select(a => new
+                {
+                    name = a.Name,
+                    toType = a.ToType != null ? MapType(a.ToType) : null,
+                    toNotNull = a.ToNotNull,
+                    toCheck = a.ToCheck
+                })
+                .ToArray() ?? Array.Empty<object>();
+
             if (list.Length == 0) return Task.CompletedTask;
 
-            return SendMutationSafeAsync<object>(new GraphQLRequest
-            {
-                Query = MUT_ALTER_COLUMNS,
-                Variables = new { t = table, alters = list }
-            }, ct);
+            return SendMutationSafeAsync<object>(
+                new GraphQLRequest
+                {
+                    Query = MUT_ALTER_COLUMNS,
+                    Variables = new { t = table, alters = list }
+                }, ct);
         }
 
         // ── Meta / Audit / Export / Presence ────────────────────────────────
@@ -570,13 +654,18 @@ namespace XQLite.AddIn
         {
             try
             {
-                var resp = await SendQuerySafeAsync<JObject>(new GraphQLRequest { Query = Q_META }, ct).ConfigureAwait(false);
+                var resp = await SendQuerySafeAsync<JObject>(
+                    new GraphQLRequest { Query = Q_META }, ct).ConfigureAwait(false);
+
                 var raw = resp.Data?["meta"];
                 if (raw is JObject jo) return jo;
 
                 if (raw is JValue jv)
                 {
-                    var s = jv.Type == JTokenType.String ? (string?)jv.Value : jv.ToString(Newtonsoft.Json.Formatting.None);
+                    var s = jv.Type == JTokenType.String
+                        ? (string?)jv.Value
+                        : jv.ToString(Newtonsoft.Json.Formatting.None);
+
                     if (!string.IsNullOrWhiteSpace(s))
                     {
                         try { return JObject.Parse(s!); } catch { }
@@ -584,7 +673,10 @@ namespace XQLite.AddIn
                 }
                 return null;
             }
-            catch { return null; }
+            catch
+            {
+                return null;
+            }
         }
 
         public async Task<JArray?> TryFetchAuditLog(long? since = null, CancellationToken ct = default)
@@ -595,17 +687,22 @@ namespace XQLite.AddIn
                 var clamped = Math.Max(int.MinValue, Math.Min(int.MaxValue, since.Value));
                 s = unchecked((int)clamped);
             }
+
             var resp = await SendQuerySafeAsync<JObject>(
                 new GraphQLRequest { Query = Q_AUDIT, Variables = new { since = s } }, ct
             ).ConfigureAwait(false);
+
             return resp.Data?["audit_log"] as JArray;
         }
 
         public async Task<byte[]?> TryExportDatabase(CancellationToken ct = default)
         {
-            var resp = await SendQuerySafeAsync<JObject>(new GraphQLRequest { Query = Q_EXPORT_DB }, ct).ConfigureAwait(false);
+            var resp = await SendQuerySafeAsync<JObject>(
+                new GraphQLRequest { Query = Q_EXPORT_DB }, ct).ConfigureAwait(false);
+
             var s = (string?)resp.Data?["exportDatabase"];
             if (string.IsNullOrWhiteSpace(s)) return null;
+
             try { return Convert.FromBase64String(s); }
             catch { return null; }
         }
@@ -629,7 +726,12 @@ namespace XQLite.AddIn
                 return (object)obj;
             }).ToList();
 
-            var req = new GraphQLRequest { Query = MUT_UPSERT_ROWS, Variables = new { table, rows = normRows } };
+            var req = new GraphQLRequest
+            {
+                Query = MUT_UPSERT_ROWS,
+                Variables = new { table, rows = normRows }
+            };
+
             var resp = await SendMutationSafeAsync<JObject>(req, ct).ConfigureAwait(false);
             return ParseUpsert(resp.Data);
         }
@@ -639,7 +741,11 @@ namespace XQLite.AddIn
         {
             try
             {
-                var req = new GraphQLRequest { Query = Q_ROWS_SNAPSHOT, Variables = new { t = table } };
+                var req = new GraphQLRequest
+                {
+                    Query = Q_ROWS_SNAPSHOT,
+                    Variables = new { t = table }
+                };
                 var resp = await SendQuerySafeAsync<JObject>(req, ct).ConfigureAwait(false);
 
                 var arr = resp.Data?["rowsSnapshot"] as JArray;
@@ -656,7 +762,9 @@ namespace XQLite.AddIn
                     if (cc != null)
                     {
                         foreach (var p in cc.Properties())
-                            cells[p.Name] = p.Value.Type == JTokenType.Null ? null : p.Value.ToObject<object?>();
+                            cells[p.Name] = p.Value.Type == JTokenType.Null
+                                ? null
+                                : p.Value.ToObject<object?>();
                     }
 
                     list.Add(new RowPatch
@@ -678,22 +786,35 @@ namespace XQLite.AddIn
 
         public async Task<UpsertResult> UpsertCells(IEnumerable<EditCell> cells, CancellationToken ct = default)
         {
-            // ⚠ 빈 테이블/컬럼은 상위(XqlSync)에서 걸러지지만, 여기서도 한 번 더 방어
             var payload = cells
-                .Where(c => c != null && !string.IsNullOrWhiteSpace(c.Table) && !string.IsNullOrWhiteSpace(c.Column))
+                .Where(c => c != null &&
+                            !string.IsNullOrWhiteSpace(c.Table) &&
+                            !string.IsNullOrWhiteSpace(c.Column))
                 .Select(c => new
                 {
                     table = c.Table.Trim(),
-                    row_key = (ValueToString(c.RowKey) ?? "").Trim(), // ""면 서버가 신규로 처리 가능
+                    row_key = (ValueToString(c.RowKey) ?? "").Trim(),
                     column = c.Column.Trim(),
-                    value = ValueToString(c.Value) // 서버는 string|null 허용
+                    value = ValueToString(c.Value)
                 })
                 .ToArray();
 
             if (payload.Length == 0)
-                return new UpsertResult { MaxRowVersion = 0, Errors = null, Conflicts = null, Assigned = null, MaxByTable = null };
+                return new UpsertResult
+                {
+                    MaxRowVersion = 0,
+                    Errors = null,
+                    Conflicts = null,
+                    Assigned = null,
+                    MaxByTable = null
+                };
 
-            var req = new GraphQLRequest { Query = MUT_UPSERT_CELLS, Variables = new { cells = payload } };
+            var req = new GraphQLRequest
+            {
+                Query = MUT_UPSERT_CELLS,
+                Variables = new { cells = payload }
+            };
+
             var resp = await SendMutationSafeAsync<JObject>(req, ct).ConfigureAwait(false);
             return ParseUpsert(resp.Data);
         }
@@ -709,7 +830,14 @@ namespace XQLite.AddIn
         // ── Parser ───────────────────────────────────────────────────────────
         private static UpsertResult ParseUpsert(JObject? data)
         {
-            var res = new UpsertResult { MaxRowVersion = 0, Errors = new List<string>(), Conflicts = new List<Conflict>(), Assigned = null, MaxByTable = null };
+            var res = new UpsertResult
+            {
+                MaxRowVersion = 0,
+                Errors = new List<string>(),
+                Conflicts = new List<Conflict>(),
+                Assigned = null,
+                MaxByTable = null
+            };
             if (data == null) return res;
 
             var root = data["upsertCells"] ?? data["upsertRows"];
@@ -733,7 +861,10 @@ namespace XQLite.AddIn
             }
 
             if (u["errors"] is JArray errs)
-                foreach (var e in errs) res.Errors!.Add(e?.ToString() ?? "");
+            {
+                foreach (var e in errs)
+                    res.Errors!.Add(e?.ToString() ?? "");
+            }
             if (res.Errors != null && res.Errors.Count == 0) res.Errors = null;
 
             if (u["conflicts"] is JArray cts)
@@ -759,7 +890,12 @@ namespace XQLite.AddIn
 
         private static PullResult ParsePull(JObject? data)
         {
-            var res = new PullResult { MaxRowVersion = 0, Patches = new List<RowPatch>(), MaxByTable = null };
+            var res = new PullResult
+            {
+                MaxRowVersion = 0,
+                Patches = new List<RowPatch>(),
+                MaxByTable = null
+            };
             if (data == null) return res;
 
             var root = data["rows"] as JObject;
@@ -782,8 +918,12 @@ namespace XQLite.AddIn
                     };
 
                     if (p["cells"] is JObject cc)
+                    {
                         foreach (var prop in cc.Properties())
-                            rp.Cells[prop.Name] = prop.Value.Type == JTokenType.Null ? null : prop.Value.ToObject<object?>();
+                            rp.Cells[prop.Name] = prop.Value.Type == JTokenType.Null
+                                ? null
+                                : prop.Value.ToObject<object?>();
+                    }
 
                     res.Patches!.Add(rp);
                 }
@@ -793,7 +933,12 @@ namespace XQLite.AddIn
 
         private static ServerEvent ParseSub(JObject? data)
         {
-            var ev = new ServerEvent { MaxRowVersion = 0, Patches = new List<RowPatch>(), MaxByTable = null };
+            var ev = new ServerEvent
+            {
+                MaxRowVersion = 0,
+                Patches = new List<RowPatch>(),
+                MaxByTable = null
+            };
             if (data == null) return ev;
 
             var root = data["events"] as JObject;
@@ -820,7 +965,9 @@ namespace XQLite.AddIn
                     if (p["cells"] is JObject cc)
                     {
                         foreach (var prop in cc.Properties())
-                            rp.Cells[prop.Name] = prop.Value.Type == JTokenType.Null ? null : prop.Value.ToObject<object?>();
+                            rp.Cells[prop.Name] = prop.Value.Type == JTokenType.Null
+                                ? null
+                                : prop.Value.ToObject<object?>();
                     }
 
                     ev.Patches!.Add(rp);
@@ -843,7 +990,11 @@ namespace XQLite.AddIn
                 long v = 0;
                 var val = p.Value;
 
-                if (val == null || val.Type == JTokenType.Null) { dict[name] = 0; continue; }
+                if (val == null || val.Type == JTokenType.Null)
+                {
+                    dict[name] = 0;
+                    continue;
+                }
 
                 switch (val.Type)
                 {
@@ -862,6 +1013,7 @@ namespace XQLite.AddIn
                             v = inner["max_row_version"]!.Value<long>();
                         break;
                 }
+
                 dict[name] = Math.Max(0, v);
             }
             return dict.Count == 0 ? null : dict;
@@ -883,7 +1035,6 @@ namespace XQLite.AddIn
             if (k is "INT" or "INTEGER") return "INTEGER";
             if (k is "REAL" or "FLOAT" or "DOUBLE" or "NUMERIC") return "REAL";
             if (k is "BOOL" or "BOOLEAN") return "INTEGER";
-            // 서버(sqlType)는 DATE/DATETIME/TIMESTAMP → TEXT 보관
             if (k is "DATE" or "DATETIME" or "TIMESTAMP") return "TEXT";
             if (k is "JSON") return "JSON";
             if (k is "TEXT" or "STRING") return "TEXT";
@@ -899,18 +1050,28 @@ namespace XQLite.AddIn
                 var resp = await SendMutationSafeAsync<JObject>(req, ct).ConfigureAwait(false);
                 return ParseOkOrBool(resp.Data as JObject, "dropTable", out _);
             }
-            catch { return false; }
+            catch
+            {
+                return false;
+            }
         }
 
         public async Task<bool> TryRenameTable(string oldName, string newName, CancellationToken ct = default)
         {
-            var req = new GraphQLRequest { Query = MUT_RENAME_TABLE, Variables = new { old = oldName, fresh = newName } };
+            var req = new GraphQLRequest
+            {
+                Query = MUT_RENAME_TABLE,
+                Variables = new { old = oldName, fresh = newName }
+            };
             try
             {
                 var resp = await SendMutationSafeAsync<JObject>(req, ct).ConfigureAwait(false);
                 return ParseOkOrBool(resp.Data as JObject, "renameTable", out _);
             }
-            catch { return false; }
+            catch
+            {
+                return false;
+            }
         }
 
         private static bool ParseOkOrBool(JObject? data, string field, out string? error)
@@ -1018,7 +1179,7 @@ namespace XQLite.AddIn
     internal sealed class UpsertResult
     {
         public long MaxRowVersion;
-        public Dictionary<string, long>? MaxByTable;   // ← 추가
+        public Dictionary<string, long>? MaxByTable;   // per-table max_row_version
         public List<string>? Errors;
         public List<Conflict>? Conflicts;
         public List<AssignedId>? Assigned;
@@ -1027,14 +1188,14 @@ namespace XQLite.AddIn
     internal sealed class PullResult
     {
         public long MaxRowVersion;
-        public Dictionary<string, long>? MaxByTable;   // ← 추가
+        public Dictionary<string, long>? MaxByTable;   // per-table max_row_version
         public List<RowPatch>? Patches;
     }
 
     internal sealed class ServerEvent
     {
         public long MaxRowVersion;
-        public Dictionary<string, long>? MaxByTable;   // ← 추가
+        public Dictionary<string, long>? MaxByTable;   // per-table max_row_version
         public List<RowPatch>? Patches;
     }
 }

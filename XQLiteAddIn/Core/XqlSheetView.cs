@@ -1833,7 +1833,12 @@ namespace XQLite.AddIn
             _tableToSheet.TryRemove(table, out _);
         }
 
-        internal static void ApplyCollabLocks(string sheetName, IEnumerable<CollabLock> locks, string? myOwner = null)
+        /// <summary>
+        /// 콜라보 잠금 적용.
+        /// - 헤더/ID 기본 보호를 먼저 건 뒤,
+        /// - 내 잠금을 제외한 "남의 잠금"만 Excel Locked 로 반영.
+        /// </summary>
+        internal static void ApplyCollabLocks(string sheetName, IEnumerable<XqlCollab.LockInfo>? locks, string? myOwner = null)
         {
             if (string.IsNullOrWhiteSpace(sheetName)) return;
             var items = locks?.ToList() ?? new();
@@ -1847,8 +1852,10 @@ namespace XQLite.AddIn
                 var sm = XqlAddIn.Sheet?.GetOrCreateSheet(sheetName);
                 if (headerW.Value == null || sm == null) return (object?)null;
 
+                // 1) 기본 보호(헤더/ID 만 잠금) 적용
                 ApplyProtectionForHeaderAndIdOnly(wsW.Value, headerW.Value, sm);
 
+                // 2) 내 잠금을 제외한 "남의 잠금"만 Excel 보호에 반영
                 var foreignLocks = string.IsNullOrWhiteSpace(myOwner)
                     ? items
                     : items.Where(l => !string.Equals(l.Owner, myOwner, StringComparison.Ordinal)).ToList();
@@ -1857,6 +1864,7 @@ namespace XQLite.AddIn
 
                 try { wsW.Value.Unprotect(Type.Missing); } catch { }
 
+                // 기존 코멘트는 그대로 두고, 잠금 표시가 필요한 곳에만 새 코멘트 작성
                 foreach (var lk in foreignLocks)
                 {
                     try
@@ -1864,34 +1872,63 @@ namespace XQLite.AddIn
                         if (!XqlSheet.TryParse(lk.ResourceKey, out var desc)) continue;
                         if (!XqlSheet.TryResolve(desc, out var target, out _, out _)) continue;
                         using var tW = SmartCom<Excel.Range>.Wrap(target);
+                        if (tW.Value == null) continue;
 
-                        if (tW.Value != null)
+                        if (string.Equals(desc.Kind, "col", StringComparison.OrdinalIgnoreCase))
                         {
-                            if (string.Equals(desc.Kind, "col", StringComparison.OrdinalIgnoreCase))
+                            // 열 잠금: 헤더 아래부터 마지막 행까지 body 잠금
+                            using var first = SmartCom<Excel.Range>.Wrap((Excel.Range)tW.Value.Offset[1, 0]);
+                            using var last = SmartCom<Excel.Range>.Wrap((Excel.Range)wsW.Value.Cells[wsW.Value.Rows.Count, tW.Value.Column]);
+                            using var body = SmartCom<Excel.Range>.Wrap(wsW.Value.Range[first.Value, last.Value]);
+                            if (body.Value != null)
                             {
-                                using var first = SmartCom<Excel.Range>.Wrap((Excel.Range)tW.Value.Offset[1, 0]);
-                                using var last = SmartCom<Excel.Range>.Wrap((Excel.Range)wsW.Value.Cells[wsW.Value.Rows.Count, tW.Value.Column]);
-                                using var body = SmartCom<Excel.Range>.Wrap(wsW.Value.Range[first.Value, last.Value]);
-                                if (body.Value != null) body.Value.Locked = true;
-                            }
-                            else
-                            {
-                                tW.Value.Locked = true;
+                                body.Value.Locked = true;
+
+                                // 열 전체에 대한 잠금 표시: 헤더 셀에 코멘트 하나만 단다.
+                                try
+                                {
+                                    string tooltip = $"🔒 Locked by {lk.Owner}";
+                                    var commentTarget = (Excel.Range)tW.Value;
+                                    var cmt = commentTarget.Comment;
+                                    if (cmt != null)
+                                    {
+                                        try { cmt.Delete(); } catch { }
+                                    }
+                                    commentTarget.AddComment(tooltip);
+                                    commentTarget.Comment.Visible = false;
+                                }
+                                catch { /* per lock ignore */ }
                             }
                         }
+                        else
+                        {
+                            // 단일 셀 잠금
+                            tW.Value.Locked = true;
+
+                            // 셀 코멘트에 잠금 오너 표시
+                            try
+                            {
+                                string tooltip = $"🔒 Locked by {lk.Owner}";
+                                var cmt = tW.Value.Comment;
+                                if (cmt != null)
+                                {
+                                    try { cmt.Delete(); } catch { }
+                                }
+                                tW.Value.AddComment(tooltip);
+                                tW.Value.Comment.Visible = false;
+                            }
+                            catch { /* per lock ignore */ }
+                        }
                     }
-                    catch { /* ignore per lock */ }
+                    catch
+                    {
+                        // per-lock 오류 무시
+                    }
                 }
 
                 EnsureSheetProtectedUiOnly(wsW.Value);
                 return (object?)null;
             });
-        }
-
-        internal sealed class CollabLock
-        {
-            public string ResourceKey { get; set; } = "";
-            public string Owner { get; set; } = "";
         }
     }
 }

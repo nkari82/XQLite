@@ -380,6 +380,15 @@ namespace XQLite.AddIn
             catch (Exception ex) { MessageBox.Show("셀 잠금 해제 실패: " + ex.Message, "XQLite"); }
         }
 
+        public void OnLockSelection(IRibbonControl control)
+            => XqlAddIn.ExcelInterop?.Cmd_LockSelection();
+
+        public void OnUnlockSelection(IRibbonControl control)
+            => XqlAddIn.ExcelInterop?.Cmd_UnlockSelection();
+
+        public void OnUnlockMyLocks(IRibbonControl control)
+            => XqlAddIn.ExcelInterop?.Cmd_UnlockMyLocks();
+
         // ───────────────────────── Meta / Header ─────────────────────────
         public void OnInsertHeader(IRibbonControl _) => XqlSheetView.InstallHeader();
         public void OnHeaderInfo(IRibbonControl _) => XqlSheetView.ShowHeaderInfo();
