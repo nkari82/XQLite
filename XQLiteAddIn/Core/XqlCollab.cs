@@ -27,24 +27,49 @@ namespace XQLite.AddIn
         private long _lastPresenceMs;
         private string? _lastPresenceSig;
 
+        private int _refreshing;      // SafeRefresh 중복 실행 방지
+        private bool _disposed;
+
         public XqlCollab(IXqlBackend backend, string nickname, int refreshSec = 3)
         {
             _backend = backend ?? throw new ArgumentNullException(nameof(backend));
             _nickname = string.IsNullOrWhiteSpace(nickname) ? "anonymous" : nickname.Trim();
 
-            _refresh = new Timer(async _ => await SafeRefresh().ConfigureAwait(false), null, Timeout.Infinite, Timeout.Infinite);
-            _ = SafeRefresh(); // 즉시 1회
+            _refresh = new Timer(OnTimer, null, Timeout.Infinite, Timeout.Infinite);
+
+            // 즉시 1회
+            _ = SafeRefresh();
+
+            // 주기 실행
             _refresh.Change(TimeSpan.FromSeconds(refreshSec), TimeSpan.FromSeconds(refreshSec));
         }
 
         public void Dispose()
         {
+            if (_disposed) return;
+            _disposed = true;
+
             try
             {
                 _refresh.Change(Timeout.Infinite, Timeout.Infinite);
+            }
+            catch
+            {
+            }
+
+            try
+            {
                 _refresh.Dispose();
             }
-            catch { }
+            catch
+            {
+            }
+        }
+
+        private void OnTimer(object? state)
+        {
+            if (_disposed) return;
+            _ = SafeRefresh();
         }
 
         // 선택 변경 시 즉시 presence 디바운스 전송
@@ -75,21 +100,42 @@ namespace XQLite.AddIn
         }
 
         // ─────────────────────────────────────────────────────────────────────
-        // Presence
+        // Presence + Locks polling
         // ─────────────────────────────────────────────────────────────────────
         private async Task SafeRefresh()
         {
+            if (_disposed) return;
+            if (Interlocked.Exchange(ref _refreshing, 1) == 1) return;
+
             try
             {
-                // UI 스냅샷만 Excel 스레드에서 짧게 획득
                 var (sheet, cell) = await TryGetCurrentSheetAndCellKeyOrNullAsync().ConfigureAwait(false);
 
-                // 네트워크 호출은 백그라운드에서
+                // 1) presence
                 await _backend.PresenceTouch(_nickname, sheet, cell).ConfigureAwait(false);
+
+                // 2) locks 스냅샷
+                var locks = await _backend.FetchLocks().ConfigureAwait(false);
+                if (locks == null) return;
+
+                // 3) 시트별로 그룹핑해서 UI 반영
+                var bySheet = locks
+                    .GroupBy(lk => XqlSheet.TryParse(lk.ResourceKey, out var desc) ? desc.Sheet : "")
+                    .Where(g => !string.IsNullOrWhiteSpace(g.Key));
+
+                foreach (var g in bySheet)
+                {
+                    // ApplyCollabLocks 내부에서 내 잠금/남의 잠금 표시 + 툴팁 처리
+                    XqlSheetView.ApplyCollabLocks(g.Key, g, _nickname);
+                }
             }
             catch
             {
                 // 네트워크/일시 오류 무시
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _refreshing, 0);
             }
         }
 
@@ -134,6 +180,11 @@ namespace XQLite.AddIn
         /// <summary>
         /// 현재 Selection 에 해당하는 리소스 키들을 계산해서 한 번에 해제
         /// (Unlock Selection 메뉴에서 사용)
+        ///
+        /// - 열 단위 락(col) + 셀 단위 락(cell)을 모두 계산
+        /// - 리소스 키 포맷은 XqlSheet.ColumnKey / CellKey 와 동일:
+        ///   col:Sheet:Table:HhRowChCol:dx=...
+        ///   cell:Sheet:Table:HhRowChCol:dr=...:dc=...
         /// </summary>
         public async Task<bool> ReleaseSelection()
         {
@@ -151,78 +202,54 @@ namespace XQLite.AddIn
                     try { sel = (Excel.Range)XqlAddIn.App!.Selection; } catch { }
                     if (sel == null) return list;
 
-                    using var headerW = SmartCom<Excel.Range>.Wrap(
-                        XQLite.AddIn.XqlSheetView.GetHeaderOrFallback(wsW.Value!)
-                    );
-                    var hasHeader = headerW.Value != null;
+                    string sheetName = wsW.Value!.Name;
 
-                    // 다중 영역 지원 (Area 별로 처리)
                     foreach (Excel.Range area in sel.Areas)
                     {
+                        Excel.ListObject? lo = null;
+                        try { lo = area.ListObject ?? XqlSheet.FindListObjectContaining(wsW.Value!, area); } catch { }
+                        if (lo?.HeaderRowRange == null) continue;
+
+                        int hRow = lo.HeaderRowRange.Row;
+                        int hCol = lo.HeaderRowRange.Column;
+                        int hCols = lo.HeaderRowRange.Columns.Count;
+
+                        string tableName = XqlTableNameMap.Map(lo.Name, sheetName);
+
                         int row1 = area.Row;
                         int row2 = area.Row + area.Rows.Count - 1;
                         int col1 = area.Column;
                         int col2 = area.Column + area.Columns.Count - 1;
 
-                        // 열 단위 락(col::) 지원: 헤더 영역과 겹치는 열은 col:: 로, 나머지는 cell:: 로 본다.
-                        // 여기서는 "셀렉션 언락" 이므로, selection 안의 col:: / cell:: 키를 모두 만들어 준다.
+                        // 헤더와 겹치는 열 범위 (col 락)
+                        int colFrom = Math.Max(col1, hCol);
+                        int colTo = Math.Min(col2, hCol + hCols - 1);
 
-                        // ① 헤더가 있는 경우: 헤더와 겹치는 열들은 col::<sheet>::<header-name or col-letter>
-                        if (hasHeader)
+                        // ① 열 단위(col) 키: selection 안의 테이블 열 전체
+                        for (int c = colFrom; c <= colTo; ++c)
                         {
-                            var header = headerW.Value!;
-                            int hRow = header.Row;
-                            int hCol = header.Column;
-                            int hCols = header.Columns.Count;
+                            int colOffset = c - hCol;
+                            if (colOffset < 0 || colOffset >= hCols) continue;
 
-                            // 헤더 범위와 수평으로 겹치는 열 범위 계산
-                            int hCol1 = hCol;
-                            int hCol2 = hCol + hCols - 1;
-                            int colFrom = Math.Max(col1, hCol1);
-                            int colTo = Math.Min(col2, hCol2);
-
-                            // 1) 헤더와 겹치는 열은 col:: 키
-                            for (int c = colFrom; c <= colTo; ++c)
-                            {
-                                string colName = XqlCommon.ColumnIndexToLetter(c);
-                                try
-                                {
-                                    using var hCell = SmartCom<Excel.Range>.Wrap((Excel.Range)header.Cells[1, c - hCol + 1]);
-                                    var txt = Convert.ToString(hCell.Value?.Value2)?.Trim();
-                                    if (!string.IsNullOrWhiteSpace(txt)) colName = txt!;
-                                }
-                                catch
-                                {
-                                    // fallback 유지
-                                }
-
-                                list.Add($"col::{wsW.Value!.Name}::{colName}");
-                            }
-
-                            // 2) 나머지 영역(본문)은 cell::RrCc 키
-                            for (int r = row1; r <= row2; ++r)
-                            {
-                                for (int c = col1; c <= col2; ++c)
-                                {
-                                    // 이미 col:: 로 처리한 열이면 스킵
-                                    if (c >= colFrom && c <= colTo) continue;
-
-                                    // 헤더 Row 포함 영역이면 역시 스킵
-                                    if (r == hRow) continue;
-
-                                    list.Add($"cell::{wsW.Value!.Name}::R{r}C{c}");
-                                }
-                            }
+                            var colKey = XqlSheet.ColumnKey(sheetName, tableName, hRow, hCol, colOffset, null);
+                            list.Add(colKey);
                         }
-                        else
+
+                        // ② 셀 단위(cell) 키: 헤더 아래 데이터 영역만
+                        int dataStartRow = hRow + 1;
+                        int fromRow = Math.Max(row1, dataStartRow);
+                        if (fromRow > row2) continue;
+
+                        for (int r = fromRow; r <= row2; ++r)
                         {
-                            // 헤더가 없으면 전부 cell:: 키로 처리
-                            for (int r = row1; r <= row2; ++r)
+                            int rowOffset = r - dataStartRow;
+                            for (int c = col1; c <= col2; ++c)
                             {
-                                for (int c = col1; c <= col2; ++c)
-                                {
-                                    list.Add($"cell::{wsW.Value!.Name}::R{r}C{c}");
-                                }
+                                int colOffset = c - hCol;
+                                if (colOffset < 0 || colOffset >= hCols) continue; // 테이블 밖 열은 무시
+
+                                var cellKey = XqlSheet.CellKey(sheetName, tableName, hRow, hCol, rowOffset, colOffset);
+                                list.Add(cellKey);
                             }
                         }
                     }
@@ -247,7 +274,6 @@ namespace XQLite.AddIn
                     }
                     catch
                     {
-                        // ignore
                     }
                 });
 
@@ -259,7 +285,14 @@ namespace XQLite.AddIn
             }
         }
 
-        // 내부에서만 쓰이므로 internal 로 제한
+        /// <summary>
+        /// 현재 Selection 을 잠금.
+        /// wholeColumn == true 이면 선택된 열을 "열 단위(col)"로 잠금,
+        /// false 이면 선택된 셀을 "셀 단위(cell)"로 잠금.
+        ///
+        /// 리소스 키는 XqlSheet.ColumnKey / CellKey 를 사용해서 생성하므로
+        /// XqlSheet.TryParse / TryResolve / XqlSheetView.ApplyCollabLocks 와 완전히 호환된다.
+        /// </summary>
         internal async Task AcquireCurrent(bool wholeColumn)
         {
             try
@@ -276,16 +309,21 @@ namespace XQLite.AddIn
                     try { sel = (Excel.Range)XqlAddIn.App!.Selection; } catch { }
                     if (sel == null) return (keys, "선택 없음");
 
-                    using var headerW = SmartCom<Excel.Range>.Wrap(
-                        XQLite.AddIn.XqlSheetView.GetHeaderOrFallback(wsW.Value!)
-                    );
-                    var hasHeader = headerW.Value != null;
                     string sheetName = wsW.Value!.Name;
-
                     string display = $"{sheetName}!{sel.Address[false, false]}";
 
                     foreach (Excel.Range area in sel.Areas)
                     {
+                        Excel.ListObject? lo = null;
+                        try { lo = area.ListObject ?? XqlSheet.FindListObjectContaining(wsW.Value!, area); } catch { }
+                        if (lo?.HeaderRowRange == null) continue;
+
+                        int hRow = lo.HeaderRowRange.Row;
+                        int hCol = lo.HeaderRowRange.Column;
+                        int hCols = lo.HeaderRowRange.Columns.Count;
+
+                        string tableName = XqlTableNameMap.Map(lo.Name, sheetName);
+
                         int row1 = area.Row;
                         int row2 = area.Row + area.Rows.Count - 1;
                         int col1 = area.Column;
@@ -293,53 +331,36 @@ namespace XQLite.AddIn
 
                         if (wholeColumn)
                         {
-                            // Selection 영역에 포함된 열들에 대해 col:: 키 생성
-                            if (hasHeader)
+                            // Selection 영역과 테이블 헤더가 겹치는 열들에 대해 col 키 생성
+                            int colFrom = Math.Max(col1, hCol);
+                            int colTo = Math.Min(col2, hCol + hCols - 1);
+
+                            for (int c = colFrom; c <= colTo; ++c)
                             {
-                                var header = headerW.Value!;
-                                int hRow = header.Row;
-                                int hCol = header.Column;
-                                int hCols = header.Columns.Count;
-                                int hCol1 = hCol;
-                                int hCol2 = hCol + hCols - 1;
+                                int colOffset = c - hCol;
+                                if (colOffset < 0 || colOffset >= hCols) continue;
 
-                                int colFrom = Math.Max(col1, hCol1);
-                                int colTo = Math.Min(col2, hCol2);
-
-                                for (int c = colFrom; c <= colTo; ++c)
-                                {
-                                    string colName = XqlCommon.ColumnIndexToLetter(c);
-                                    try
-                                    {
-                                        using var hCell = SmartCom<Excel.Range>.Wrap((Excel.Range)header.Cells[1, c - hCol + 1]);
-                                        var txt = Convert.ToString(hCell.Value?.Value2)?.Trim();
-                                        if (!string.IsNullOrWhiteSpace(txt)) colName = txt!;
-                                    }
-                                    catch
-                                    {
-                                        // fallback 유지
-                                    }
-
-                                    keys.Add($"col::{sheetName}::{colName}");
-                                }
-                            }
-                            else
-                            {
-                                for (int c = col1; c <= col2; ++c)
-                                {
-                                    string colName = XqlCommon.ColumnIndexToLetter(c);
-                                    keys.Add($"col::{sheetName}::{colName}");
-                                }
+                                var colKey = XqlSheet.ColumnKey(sheetName, tableName, hRow, hCol, colOffset, null);
+                                keys.Add(colKey);
                             }
                         }
                         else
                         {
-                            // 셀 리소스 키: "cell::<sheet>::R{r}C{c}"
-                            for (int r = row1; r <= row2; ++r)
+                            // 셀 리소스 키: 헤더 바로 아래 데이터 행부터
+                            int dataStartRow = hRow + 1;
+                            int fromRow = Math.Max(row1, dataStartRow);
+                            if (fromRow > row2) continue;
+
+                            for (int r = fromRow; r <= row2; ++r)
                             {
+                                int rowOffset = r - dataStartRow;
                                 for (int c = col1; c <= col2; ++c)
                                 {
-                                    keys.Add($"cell::{sheetName}::R{r}C{c}");
+                                    int colOffset = c - hCol;
+                                    if (colOffset < 0 || colOffset >= hCols) continue; // 테이블 밖 열은 건너뜀
+
+                                    var cellKey = XqlSheet.CellKey(sheetName, tableName, hRow, hCol, rowOffset, colOffset);
+                                    keys.Add(cellKey);
                                 }
                             }
                         }
@@ -354,11 +375,11 @@ namespace XQLite.AddIn
 
                 if (resourceKeys.Count == 0)
                 {
-                    MessageBox.Show("선택 영역에서 잠글 대상이 없습니다.", "XQLite");
+                    MessageBox.Show("선택 영역에서 잠글 대상이 없습니다.\r\n(테이블 헤더 아래 데이터 영역에서만 잠금 가능합니다.)", "XQLite");
                     return;
                 }
 
-                // 2) 백엔드에 Acquire 요청 (지금은 개별 호출이지만, GraphQL bulk 로 바꾸기 쉬운 구조)
+                // 2) 백엔드에 Acquire 요청 (현재는 개별 호출)
                 int okCount = 0;
                 foreach (var key in resourceKeys)
                 {
@@ -380,7 +401,6 @@ namespace XQLite.AddIn
                     }
                     catch
                     {
-                        // ignore
                     }
                 });
             }

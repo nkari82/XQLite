@@ -12,6 +12,7 @@
 // - “_” 프리픽스 사용자 테이블 자동 이관(main → admin)
 // - meta.schema_hash 제공(스키마 변화 감지용)
 //
+//
 // deps:
 //   npm i graphql graphql-yoga graphql-type-json better-sqlite3
 //   npm i -D ts-node typescript @types/node
@@ -563,10 +564,10 @@ const typeDefs = /* GraphQL */ `
     deleted: Int!
   }
 
-  # 🔒 현재 살아있는 잠금 정보
+  # 🔒 현재 살아있는 잠금 정보 (Q_LOCKS 에 맞춤)
   type Lock {
-    cell: String!
-    by: String!
+    resource_key: String!
+    owner: String!
     updated_at: Float!
   }
 
@@ -830,9 +831,10 @@ const resolvers = {
         console.log(`[QUERY locks] project=${bundle.project} -> ${rows.length}`);
       }
 
+      // Q_LOCKS: query { locks { resource_key owner } } 에 맞춰 필드 이름 매핑
       return rows.map(r => ({
-        cell: r.cell,
-        by: r.by,
+        resource_key: r.cell,
+        owner: r.by,
         updated_at: r.updated_at,
       }));
     },
@@ -1442,7 +1444,7 @@ const resolvers = {
         }
       });
 
-      try { tx2(); } catch (e: any) { errors.push(String(e?.message ?? e)); console.error('[upsertRows/tx error]', e); }
+      try { tx2(); } catch (e: any) { errors.push(String(e?.message ?? e)); console.error('[upsertRows/tx error]', e?.message ?? e); }
 
       const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
       const maxRow = (mv?.v ?? 0) | 0;

@@ -392,10 +392,16 @@ namespace XQLite.AddIn
         // Lock / Unlock Commands
         // ────────────────────────────────
 
-        // 현재 선택 영역 잠금 (셀 단위: cell::<sheet>::RrCc)
+        // 현재 선택 영역 잠금 (셀 단위)
         public void Cmd_LockSelection()
         {
             _ = Cmd_LockSelectionAsync(false);
+        }
+
+        // 현재 선택 영역 열 단위 잠금 (컬럼 전체 잠금)
+        public void Cmd_LockSelectionColumns()
+        {
+            _ = Cmd_LockSelectionAsync(true);
         }
 
         // 현재 선택 영역 잠금 해제 (내가 가진 잠금 중, 이 Selection에 해당하는 것만 해제)

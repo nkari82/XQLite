@@ -36,6 +36,9 @@ namespace XQLite.AddIn
         Task ReleaseLocksBy(string by, CancellationToken ct = default);
         Task ReleaseLocksFor(string by, IEnumerable<string> cells, CancellationToken ct = default);
 
+        // 🔹 현재 서버에 존재하는 모든 락 스냅샷 조회 (리소스 키 + 소유자)
+        Task<List<XqlCollab.LockInfo>> FetchLocks(CancellationToken ct = default);
+
         // Schema
         Task TryCreateTable(string table, string key, CancellationToken ct = default);
         Task TryAddColumns(string table, IEnumerable<ColumnDef> cols, CancellationToken ct = default);
@@ -213,6 +216,17 @@ namespace XQLite.AddIn
           }
         }";
 
+        // 🔹 현재 서버 락 목록 조회용 쿼리
+        //   - resource_key: XqlSheet.ColumnKey / CellKey 로 생성된 리소스 키
+        //   - owner      : 락 소유자 (nickname)
+        private const string Q_LOCKS = @"
+        query {
+          locks {
+            resource_key
+            owner
+          }
+        }";
+
         // ── 필드 ─────────────────────────────────────────────────────────────
         private readonly GraphQLHttpClient _http;
         private readonly GraphQLHttpClient _ws;
@@ -220,8 +234,8 @@ namespace XQLite.AddIn
         private int _subRetry;
         private long _lastSeenVersion = 0;
 
-        private readonly Timer _heartbeat;
-        private Timer? _resubTimer;
+        private readonly System.Threading.Timer _heartbeat;
+        private System.Threading.Timer? _resubTimer;
 
         private volatile bool _disposed;
 
@@ -286,8 +300,8 @@ namespace XQLite.AddIn
                 // ignore
             }
 
-            _heartbeat = new Timer(async _ => await SafeHeartbeat().ConfigureAwait(false),
-                                   null, Timeout.Infinite, Timeout.Infinite);
+            _heartbeat = new System.Threading.Timer(async _ => await SafeHeartbeat().ConfigureAwait(false),
+                                                    null, Timeout.Infinite, Timeout.Infinite);
             _ = SafeHeartbeat();
             _heartbeat.Change(TimeSpan.FromSeconds(heartbeatSec), TimeSpan.FromSeconds(heartbeatSec));
         }
@@ -470,7 +484,7 @@ namespace XQLite.AddIn
             var old = Interlocked.Exchange(ref _resubTimer, null);
             try { old?.Dispose(); } catch { }
 
-            _resubTimer = new Timer(_ =>
+            _resubTimer = new System.Threading.Timer(_ =>
             {
                 try
                 {
@@ -559,6 +573,42 @@ namespace XQLite.AddIn
                 Variables = new { cells = list, by }
             };
             return SendMutationSafeAsync<JObject>(req, ct);
+        }
+
+        // 🔹 현재 서버 락 목록 스냅샷 조회
+        //    - GraphQL 스키마 예시:
+        //      type Lock { resource_key: String!, owner: String! }
+        //      type Query { locks: [Lock!]! }
+        public async Task<List<XqlCollab.LockInfo>> FetchLocks(CancellationToken ct = default)
+        {
+            var req = new GraphQLRequest { Query = Q_LOCKS };
+            var resp = await SendQuerySafeAsync<LocksResp>(req, ct).ConfigureAwait(false);
+
+            var arr = resp.Data?.locks;
+            var result = new List<XqlCollab.LockInfo>();
+
+            if (arr == null || arr.Length == 0)
+                return result;
+
+            foreach (var l in arr)
+            {
+                if (l == null) continue;
+
+                // 필드 이름이 resource_key / resourceKey / by 등으로 들어와도 대응
+                var key = (l.resource_key ?? l.resourceKey ?? "").Trim();
+                var owner = (l.owner ?? l.by ?? "").Trim();
+
+                if (string.IsNullOrWhiteSpace(key))
+                    continue;
+
+                result.Add(new XqlCollab.LockInfo
+                {
+                    ResourceKey = key,
+                    Owner = owner
+                });
+            }
+
+            return result;
         }
 
         // ── Schema ───────────────────────────────────────────────────────────
@@ -959,6 +1009,7 @@ namespace XQLite.AddIn
                         RowKey = p["row_key"]?.ToObject<object>() ?? 0,
                         RowVersion = (long?)p["row_version"] ?? 0,
                         Deleted = ParseDeleted(p["deleted"]),
+
                         Cells = new Dictionary<string, object?>(StringComparer.Ordinal)
                     };
 
@@ -1197,5 +1248,19 @@ namespace XQLite.AddIn
         public long MaxRowVersion;
         public Dictionary<string, long>? MaxByTable;   // per-table max_row_version
         public List<RowPatch>? Patches;
+    }
+
+    // 🔹 locks 쿼리 응답 DTO
+    internal sealed class LockDto
+    {
+        public string? resource_key { get; set; }
+        public string? resourceKey { get; set; }
+        public string? owner { get; set; }
+        public string? by { get; set; }
+    }
+
+    internal sealed class LocksResp
+    {
+        public LockDto[]? locks { get; set; }
     }
 }
