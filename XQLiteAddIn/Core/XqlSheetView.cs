@@ -1880,11 +1880,8 @@ namespace XQLite.AddIn
         {
             try
             {
+                // 기존 잠금 코멘트 제거
                 ClearLockCommentIfAny(cell);
-
-                var comment = cell.AddComment();
-                comment.Visible = false;
-                comment.Shape.TextFrame.AutoSize = true;
 
                 string who = string.IsNullOrWhiteSpace(owner) ? "(알 수 없음)" : owner;
 
@@ -1897,13 +1894,61 @@ namespace XQLite.AddIn
                     ? $"소유자: {who}\r\n이 셀은 내가 잠금 중입니다.\r\n(다른 사용자가 편집하면 충돌 위험)"
                     : $"소유자: {who}\r\n이 셀은 다른 사용자가 잠금 중입니다.\r\n편집 전 꼭 확인하세요.";
 
-                comment.Text($"{LockCommentPrefix}{title}\r\n{body}");
+                var text = $"{LockCommentPrefix}{title}\r\n{body}";
+
+                Excel.Comment? comment = null;
+
+                // 일부 버전에서는 AddComment() 호출 시 바로 텍스트가 있어야 더 안정적이다.
+                try
+                {
+                    comment = cell.AddComment(text);
+                }
+                catch
+                {
+                    // 이미 코멘트가 존재하거나, AddComment 가 실패한 경우 마지막 시도
+                    try
+                    {
+                        comment = cell.Comment;
+                        if (comment != null)
+                        {
+                            comment.Text(text);
+                        }
+                    }
+                    catch
+                    {
+                        comment = null;
+                    }
+                }
+
+                if (comment == null)
+                    return;
+
+                try { comment.Visible = false; } catch { }
+
+                // 여기서 AutoSize 를 시도하되, 실패해도 UI 에 치명적이지 않으므로 조용히 무시
+                try
+                {
+                    var shape = comment.Shape;
+                    if (shape != null)
+                    {
+                        var frame = shape.TextFrame;
+                        if (frame != null)
+                        {
+                            frame.AutoSize = true;
+                        }
+                    }
+                }
+                catch
+                {
+                    // AutoSize 를 지원하지 않는 환경(예: 특정 버전/설정)에서는 그냥 고정 크기로 둔다.
+                }
             }
             catch
             {
                 // non-fatal
             }
         }
+
 
         /// <summary>
         /// 콜라보 잠금 UI를 위해 시트가 보호 상태인지 확인.
@@ -1980,18 +2025,16 @@ namespace XQLite.AddIn
             {
                 try
                 {
-                    var app = XqlAddIn.App;
-                    if (app == null) return;
-
-                    Excel.Worksheet? wsRaw = null;
-                    try { wsRaw = app.Worksheets[sheetName] as Excel.Worksheet; }
-                    catch { }
-
-                    if (wsRaw == null) return;
+                    // 엑셀이 아직 완전히 뜨지 않았거나, 해당 이름의 시트가
+                    // 어떤 워크북에도 없으면 그냥 조용히 빠져나간다.
+                    var wsRaw = XqlSheet.FindWorksheet(sheetName);
+                    if (wsRaw == null)
+                        return;
 
                     using var wsW = SmartCom<Excel.Worksheet>.Wrap(wsRaw);
                     var ws = wsW.Value;
-                    if (ws == null) return;
+                    if (ws == null)
+                        return;
 
                     // 1) 이전 락 UI 모두 복원
                     if (_lastLockVisualsBySheet.TryGetValue(sheetName, out var oldVisuals) && oldVisuals != null)

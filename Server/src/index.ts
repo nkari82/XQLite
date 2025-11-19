@@ -42,8 +42,27 @@ const READONLY = process.env.XQLITE_READONLY === '1';
 const LOG_PACKETS = process.env.XQLITE_LOG_PACKETS === '1';
 const LOG_SQL = process.env.XQLITE_LOG_SQL === '1';
 
-const PRESENCE_TTL_MS = 10_000;
-const LOCK_TTL_MS = 10_000;
+// Presence(접속 표시)는 짧게, Lock 은 재시작 후에도 보이도록 길게 유지
+const PRESENCE_TTL_MS = 10_000; // 10초
+
+// 잠금 TTL (기본: 24시간).
+// 환경변수 XQLITE_LOCK_TTL_SEC(초 단위)로 조정 가능.
+// 최소 60초, 최대 7일로 강제.
+const LOCK_TTL_MS = (() => {
+  const raw = process.env.XQLITE_LOCK_TTL_SEC;
+  if (!raw) {
+    return 24 * 60 * 60 * 1000; // 24시간
+  }
+  const sec = Number(raw);
+  if (!Number.isFinite(sec) || sec <= 0) {
+    return 24 * 60 * 60 * 1000;
+  }
+  const ms = sec * 1000;
+  const min = 60_000;                           // 최소 60초
+  const max = 7 * 24 * 60 * 60 * 1000;          // 최대 7일
+  return Math.min(Math.max(ms, min), max);
+})();
+
 const CLEAN_INTERVAL_MS = 5_000;
 const BROADCAST_BACKSCAN = 1024;
 
@@ -828,7 +847,7 @@ const resolvers = {
         .all({ cutoff }) as Array<{ cell: string; by: string; updated_at: number }>;
 
       if (LOG_PACKETS) {
-        console.log(`[QUERY locks] project=${bundle.project} -> ${rows.length}`);
+        console.log(`[QUERY locks] project=${bundle.project} ttlMs=${LOCK_TTL_MS} -> ${rows.length}`);
       }
 
       // Q_LOCKS: query { locks { resource_key owner } } 에 맞춰 필드 이름 매핑
@@ -1652,7 +1671,7 @@ function stopCleaners() { for (const t of cleaners) clearInterval(t); cleaners.c
 
 httpServer.listen(PORT, () => {
   startCleaners();
-  console.log(`${new Date().toISOString()} XQLite server ready on :${PORT} (data dir: ${DATA_DIR}) RO=${READONLY ? '1' : '0'} LOG=${LOG_PACKETS ? '1' : '0'}`);
+  console.log(`${new Date().toISOString()} XQLite server ready on :${PORT} (data dir: ${DATA_DIR}) RO=${READONLY ? '1' : '0'} LOG=${LOG_PACKETS ? '1' : '0'} PRESENCE_TTL_MS=${PRESENCE_TTL_MS} LOCK_TTL_MS=${LOCK_TTL_MS}`);
 });
 
 // HTTP 레벨 에러 로깅
