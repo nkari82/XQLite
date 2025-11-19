@@ -27,6 +27,12 @@ namespace XQLite.AddIn
         private long _lastPresenceMs;
         private string? _lastPresenceSig;
 
+        private readonly HashSet<string> _myLocalLocks = new(StringComparer.Ordinal);
+
+        // 마지막 스냅샷 기준으로 "잠금 UI가 적용되어 있던 시트" 목록
+        // (다음 스냅샷에서 해당 시트에 락이 하나도 없으면 빈 스냅샷으로 호출해서 UI를 정리한다)
+        private readonly HashSet<string> _lastLockSheets = new(StringComparer.OrdinalIgnoreCase);
+
         public XqlCollab(IXqlBackend backend, string nickname, int refreshSec = 3)
         {
             _backend = backend ?? throw new ArgumentNullException(nameof(backend));
@@ -45,7 +51,30 @@ namespace XQLite.AddIn
                 _refresh.Dispose();
             }
             catch { }
+
+            // 콜라보 세션이 종료될 때, 마지막으로 잠금 UI가 적용되어 있던 시트들의
+            // 테두리/툴팁/Locked 상태를 한 번 정리해 준다.
+            try
+            {
+                lock (_lastLockSheets)
+                {
+                    if (_lastLockSheets.Count == 0)
+                        return;
+
+                    foreach (var sheet in _lastLockSheets.ToArray())
+                    {
+                        XqlSheetView.ApplyCollabLocks(sheet, Array.Empty<LockInfo>(), _nickname);
+                    }
+
+                    _lastLockSheets.Clear();
+                }
+            }
+            catch
+            {
+                // non-fatal
+            }
         }
+
 
         // 선택 변경 시 즉시 presence 디바운스 전송
         public void SelectionChanged(string sheet, string cellAddr)
@@ -86,16 +115,66 @@ namespace XQLite.AddIn
                 // 1) presence
                 await _backend.PresenceTouch(_nickname, sheet, cell).ConfigureAwait(false);
 
-                // 2) locks 스냅샷
-                var locks = await _backend.FetchLocks().ConfigureAwait(false);
+                // 2) 서버에서 잠금 스냅샷 가져오기
+                var serverLocks = await _backend.FetchLocks().ConfigureAwait(false);
+
+                // 2-1) 리스트로 고정
+                var lockList = serverLocks?.ToList() ?? new List<LockInfo>();
+
+                // 2-2) 내 로컬 잠금(_myLocalLocks)과 합집합 만들기
+                lock (_myLocalLocks)
+                {
+                    foreach (var key in _myLocalLocks)
+                    {
+                        if (string.IsNullOrWhiteSpace(key))
+                            continue;
+
+                        bool exists = lockList.Any(lk =>
+                            string.Equals(lk.ResourceKey, key, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(lk.Owner, _nickname, StringComparison.OrdinalIgnoreCase));
+
+                        if (!exists)
+                        {
+                            lockList.Add(new LockInfo
+                            {
+                                ResourceKey = key,
+                                Owner = _nickname
+                            });
+                        }
+                    }
+                }
 
                 // 3) 시트별로 그룹핑해서 UI 반영
-                var bySheet = locks
+                var bySheet = lockList
                     .GroupBy(lk => XqlSheet.TryParse(lk.ResourceKey, out var desc) ? desc.Sheet : "")
                     .Where(g => !string.IsNullOrWhiteSpace(g.Key));
 
+                // 이번 스냅샷 기준으로 실제 락이 존재하는 시트들
+                var currentSheets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                // 3-1) 락이 존재하는 시트들에 대해 ApplyCollabLocks 호출
                 foreach (var g in bySheet)
+                {
+                    currentSheets.Add(g.Key);
                     XqlSheetView.ApplyCollabLocks(g.Key, g, _nickname);
+                }
+
+                // 3-2) 이전에는 락이 있었지만, 이번 스냅샷에는 하나도 없는 시트들 정리
+                lock (_lastLockSheets)
+                {
+                    foreach (var s in _lastLockSheets)
+                    {
+                        if (!currentSheets.Contains(s))
+                        {
+                            // 빈 스냅샷으로 호출 → 이전 락 UI(테두리/툴팁/Locked) 복원
+                            XqlSheetView.ApplyCollabLocks(s, Array.Empty<LockInfo>(), _nickname);
+                        }
+                    }
+
+                    _lastLockSheets.Clear();
+                    foreach (var s in currentSheets)
+                        _lastLockSheets.Add(s);
+                }
             }
             catch
             {
@@ -110,8 +189,19 @@ namespace XQLite.AddIn
         {
             try
             {
-                if (string.IsNullOrWhiteSpace(resourceKey)) return false;
-                await _backend.AcquireLock(resourceKey.Trim(), _nickname).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(resourceKey))
+                    return false;
+
+                resourceKey = resourceKey.Trim();
+
+                await _backend.AcquireLock(resourceKey, _nickname).ConfigureAwait(false);
+
+                // 로컬 캐시에 내가 잡은 잠금 기록
+                lock (_myLocalLocks)
+                {
+                    _myLocalLocks.Add(resourceKey);
+                }
+
                 return true;
             }
             catch
@@ -120,6 +210,9 @@ namespace XQLite.AddIn
             }
         }
 
+
+        // XqlCollab.cs
+
         /// <summary>
         /// 내가 잡은 모든 잠금을 해제 (Unlock My Locks 메뉴에서 사용)
         /// </summary>
@@ -127,7 +220,18 @@ namespace XQLite.AddIn
         {
             try
             {
+                // 1) 백엔드에서 내 닉네임으로 잡힌 모든 잠금 해제
                 await _backend.ReleaseLocksBy(_nickname).ConfigureAwait(false);
+
+                // 2) 로컬 캐시 초기화
+                lock (_myLocalLocks)
+                {
+                    _myLocalLocks.Clear();
+                }
+
+                // 3) 바로 락 스냅샷 다시 반영 → 테두리/툴팁/Locked 상태 복원
+                await SafeRefresh().ConfigureAwait(false);
+
                 return true;
             }
             catch
@@ -140,6 +244,7 @@ namespace XQLite.AddIn
         /// UI에서 쓰기 좋은 별칭: 내 모든 잠금을 언락
         /// </summary>
         public Task<bool> UnlockMyLocks() => ReleaseByMe();
+
 
         /// <summary>
         /// 현재 Selection 에 해당하는 리소스 키들을 계산해서 한 번에 해제
@@ -203,7 +308,8 @@ namespace XQLite.AddIn
                             }
                         }
 
-                        if (!hasHeader) continue;
+                        if (!hasHeader)
+                            continue;
 
                         int row1 = area.Row;
                         int row2 = area.Row + area.Rows.Count - 1;
@@ -213,6 +319,7 @@ namespace XQLite.AddIn
                         int colFrom = Math.Max(col1, hCol);
                         int colTo = Math.Min(col2, hCol + hCols - 1);
 
+                        // 열 단위 락(col)
                         for (int c = colFrom; c <= colTo; ++c)
                         {
                             int colOffset = c - hCol;
@@ -222,6 +329,7 @@ namespace XQLite.AddIn
                             list.Add(colKey);
                         }
 
+                        // 셀 단위 락(cell)
                         int dataStartRow = hRow + 1;
                         int fromRow = Math.Max(row1, dataStartRow);
                         if (fromRow > row2) continue;
@@ -247,6 +355,16 @@ namespace XQLite.AddIn
 
                 // 2) 백엔드에 Selection 잠금 해제 요청 (내가 잡은 잠금만 삭제)
                 await _backend.ReleaseLocksFor(_nickname, keys).ConfigureAwait(false);
+
+                // 2-1) 로컬 캐시에서 선택한 키 제거
+                lock (_myLocalLocks)
+                {
+                    foreach (var k in keys)
+                        _myLocalLocks.Remove(k);
+                }
+
+                // 2-2) 바로 락 스냅샷 다시 반영 → 우측 테두리/툴팁/Locked 복원
+                await SafeRefresh().ConfigureAwait(false);
 
                 // 3) UI 피드백
                 ExcelAsyncUtil.QueueAsMacro(() =>
@@ -394,6 +512,9 @@ namespace XQLite.AddIn
                     if (await Acquire(key).ConfigureAwait(false))
                         okCount++;
                 }
+
+                // 2-1) 새로 획득한 락까지 포함해서 전체 스냅샷 재적용
+                await SafeRefresh().ConfigureAwait(false);
 
                 // 3) 결과 UI 피드백
                 ExcelAsyncUtil.QueueAsMacro(() =>

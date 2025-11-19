@@ -29,9 +29,10 @@ namespace XQLite.AddIn
         // 문자열 매핑 캐시(⚠ COM 보관 금지)
         private static readonly ConcurrentDictionary<string, string> _tableToSheet = new(StringComparer.Ordinal);
 
-        private static readonly Dictionary<string, List<LockVisual>> _lastLockVisualsBySheet = new(StringComparer.Ordinal);
+        // sheetName → (cellAddress → LockVisual)
+        private static readonly Dictionary<string, Dictionary<string, LockVisual>> _lastLockVisualsBySheet
+            = new Dictionary<string, Dictionary<string, LockVisual>>(StringComparer.OrdinalIgnoreCase);
 
-        // 콜라보 잠금 툴팁 주석 식별용 프리픽스
         private const string LockCommentPrefix = "[XQLock]";
 
         // ───────────────────────── 공통 파이프라인
@@ -44,11 +45,24 @@ namespace XQLite.AddIn
             public HeaderSpec(IList<string> columns) { Columns = columns; }
         }
 
+        /// <summary>
+        /// 잠금 시 적용하는 UI 스냅샷:
+        /// - Address: "A1" 형태
+        /// - Owner: 잠금 소유자 닉네임
+        /// - IsMine: 내 잠금인지 여부
+        /// - Original*: 잠금 적용 전 상태(테두리/Locked)를 백업해서 언락 시 복원
+        /// </summary>
         private sealed class LockVisual
         {
-            public string CellAddress { get; set; } = "";
-            public string Owner { get; set; } = "";
-            public bool IsMine { get; set; }
+            public string Address = "";
+            public string Owner = "";
+            public bool IsMine;
+
+            public bool Captured = false;
+            public bool Locked;
+            public int BorderColorIndex;
+            public int BorderLineStyle;
+            public int BorderWeight;
         }
 
         private static bool RunHeaderPipeline(HeaderOp op)
@@ -1841,6 +1855,8 @@ namespace XQLite.AddIn
             _tableToSheet.TryRemove(table, out _);
         }
 
+        // XqlSheetView.cs 내부
+
         private static void ClearLockCommentIfAny(Excel.Range cell)
         {
             try
@@ -1864,30 +1880,24 @@ namespace XQLite.AddIn
         {
             try
             {
+                ClearLockCommentIfAny(cell);
+
+                var comment = cell.AddComment();
+                comment.Visible = false;
+                comment.Shape.TextFrame.AutoSize = true;
+
                 string who = string.IsNullOrWhiteSpace(owner) ? "(알 수 없음)" : owner;
-                string title = isMine ? "내 잠금" : "잠금됨";
-                string body = $"{LockCommentPrefix}{title}\r\n소유자: {who}";
 
-                // 기존 XQLock 코멘트면 내용만 갱신, 아니면 삭제 후 다시 붙이기
-                if (cell.Comment != null)
-                {
-                    string old = cell.Comment.Text() ?? "";
-                    if (!old.StartsWith(LockCommentPrefix, StringComparison.Ordinal))
-                    {
-                        cell.Comment.Delete();
-                        cell.AddComment(body);
-                    }
-                    else
-                    {
-                        cell.Comment.Text(body);
-                    }
-                }
-                else
-                {
-                    cell.AddComment(body);
-                }
+                // 내 락 vs 남의 락이 한눈에 보이도록 텍스트를 좀 과격하게
+                var title = isMine
+                    ? "🔒 내 잠금 (편집 가능)"
+                    : "🔒 잠금됨 (다른 사람 잠금)";
 
-                cell.Comment!.Visible = false;
+                var body = isMine
+                    ? $"소유자: {who}\r\n이 셀은 내가 잠금 중입니다.\r\n(다른 사용자가 편집하면 충돌 위험)"
+                    : $"소유자: {who}\r\n이 셀은 다른 사용자가 잠금 중입니다.\r\n편집 전 꼭 확인하세요.";
+
+                comment.Text($"{LockCommentPrefix}{title}\r\n{body}");
             }
             catch
             {
@@ -1896,241 +1906,248 @@ namespace XQLite.AddIn
         }
 
         /// <summary>
-        /// 락 하이라이트 적용:
-        /// - previousLocks 로 칠해져 있던 배경색/잠금 툴팁(XQLock) 제거
-        /// - myLocks(내 락) / otherLocks(남의 락)에 각각 색 + Locked 를 적용
+        /// 콜라보 잠금 UI를 위해 시트가 보호 상태인지 확인.
+        /// - Locked 플래그는 전혀 건드리지 않고,
+        /// - ProtectContents 가 꺼져 있으면 UI 전용 보호를 켠다.
         /// </summary>
-        internal static List<string> ApplyLockHighlights(
-            Excel.Worksheet ws,
-            IEnumerable<string>? myLocks,
-            IEnumerable<string>? otherLocks,
-            IEnumerable<string>? previousLocks)
-        {
-            if (ws == null) throw new ArgumentNullException(nameof(ws));
-            var result = new List<string>();
-
-            // 1) 이전 하이라이트 제거 (배경색 리셋 + XQLock 주석 제거)
-            if (previousLocks != null)
-            {
-                foreach (var addr in previousLocks)
-                {
-                    if (string.IsNullOrWhiteSpace(addr)) continue;
-                    try
-                    {
-                        var range = ws.Range[addr];
-                        range.Interior.ColorIndex = Excel.XlColorIndex.xlColorIndexNone;
-
-                        Excel.Range? cell = null;
-                        try { cell = (Excel.Range)range.Cells[1, 1]; } catch { cell = null; }
-                        if (cell != null)
-                        {
-                            Excel.Comment? cmt = null;
-                            try { cmt = cell.Comment; } catch { cmt = null; }
-                            if (cmt != null)
-                            {
-                                var txt = SafeCommentText(cmt);
-                                if (txt.StartsWith(LockCommentPrefix, StringComparison.Ordinal))
-                                {
-                                    try { cmt.Delete(); } catch { }
-                                }
-                            }
-                        }
-                    }
-                    catch { }
-                }
-            }
-
-            int myLockColor = ColorTranslator.ToOle(Color.FromArgb(255, 255, 230));    // 연노랑
-            int otherLockColor = ColorTranslator.ToOle(Color.FromArgb(230, 230, 230)); // 연회색
-
-            void Paint(IEnumerable<string>? src, int color)
-            {
-                if (src == null) return;
-                foreach (var addr in src)
-                {
-                    if (string.IsNullOrWhiteSpace(addr)) continue;
-                    try
-                    {
-                        var range = ws.Range[addr];
-                        range.Locked = true;
-                        range.Interior.Color = color;
-                        if (!result.Contains(addr, StringComparer.OrdinalIgnoreCase))
-                            result.Add(addr);
-                    }
-                    catch { }
-                }
-            }
-
-            // 순서: 남의 락 → 내 락 (내 락이 있으면 덮어써서 더 눈에 띄게)
-            Paint(otherLocks, otherLockColor);
-            Paint(myLocks, myLockColor);
-
-            EnsureSheetProtectedForLocks(ws);
-            return result;
-        }
-
-        private static void EnsureSheetProtectedForLocks(Excel.Worksheet ws)
+        private static void EnsureSheetProtectedForLocks(Excel.Worksheet ws, IDictionary<string, LockVisual>? visuals = null)
         {
             if (ws == null) return;
+
             try
             {
-                if (!ws.ProtectContents)
+                // 보호 해제 후 Locked 플래그 조정
+                try { ws.Unprotect(Type.Missing); } catch { }
+
+                if (visuals != null)
                 {
-                    ws.Protect(
-                        Password: Type.Missing,
-                        DrawingObjects: false,
-                        Contents: true,
-                        Scenarios: false,
-                        UserInterfaceOnly: true,
-                        AllowFormattingCells: true,
-                        AllowFormattingColumns: true,
-                        AllowFiltering: true,
-                        AllowSorting: true
-                    );
+                    foreach (var kv in visuals)
+                    {
+                        var vis = kv.Value;
+                        if (string.IsNullOrWhiteSpace(vis.Address)) continue;
+
+                        Excel.Range? cell = null;
+                        try { cell = ws.Range[vis.Address]; } catch { cell = null; }
+                        if (cell == null) continue;
+
+                        try
+                        {
+                            // 내 락 → 편집 가능, 남의 락 → 편집 불가
+                            cell.Locked = !vis.IsMine;
+                        }
+                        catch { }
+                    }
                 }
+
+                // UI 전용 보호 (헤더/ID 보호 로직이 이미 한 번 돌았다고 가정)
+                EnsureSheetProtectedUiOnly(ws);
             }
-            catch { }
+            catch
+            {
+                // non-fatal
+            }
         }
 
+        // XqlSheetView.cs
+
         /// <summary>
-        /// 콜라보 잠금 적용.
-        /// - 헤더/ID 기본 보호를 먼저 건 뒤,
-        /// - 내 잠금/남의 잠금을 Excel Locked + 배경색 + 잠금 소유자 툴팁으로 시각화.
+        /// 콜라보 잠금 UI 적용:
+        /// 규칙:
+        /// - 내 락(IsMine = true): Locked = false (편집 가능), 오른쪽 테두리 진한 초록 + 툴팁
+        /// - 남의 락(IsMine = false): Locked = true (편집 불가), 오른쪽 테두리 빨강 + 툴팁
+        /// - 배경색은 절대 건드리지 않음
         /// </summary>
+        // XqlSheetView.cs 내부
+
         /// <summary>
-        /// 서버에서 받은 현재 락 스냅샷을 시트에 반영.
-        /// - 내 락: Locked = false (편집 가능), 코멘트로만 표시
-        /// - 남의 락: Locked = true (편집/선택 불가), 코멘트로 표시
+        /// 콜라보 잠금 UI 적용:
+        /// 규칙:
+        /// - 내 락(IsMine = true): Locked = false (편집 가능), 오른쪽 테두리 진한 초록 + 툴팁
+        /// - 남의 락(IsMine = false): Locked = true (편집 불가), 오른쪽 테두리 빨강 + 툴팁
         /// - 배경색은 절대 건드리지 않음
         /// </summary>
         internal static void ApplyCollabLocks(
             string sheetName,
-            IEnumerable<XqlCollab.LockInfo>? locks,
-            string? myOwner)
+            IEnumerable<XqlCollab.LockInfo> locks,
+            string myNickname)
         {
-            
+            if (string.IsNullOrWhiteSpace(sheetName))
+                return;
+
+            var snapshot = (locks ?? Enumerable.Empty<XqlCollab.LockInfo>()).ToList();
+
             ExcelAsyncUtil.QueueAsMacro(() =>
             {
-                if (XqlAddIn.App == null) return;
-
                 try
                 {
-                    using var wsW = SmartCom<Excel.Worksheet>.Wrap(
-                        XqlAddIn.App.Worksheets.Cast<Excel.Worksheet>()
-                            .FirstOrDefault(w => string.Equals(w.Name, sheetName, StringComparison.Ordinal)));
+                    var app = XqlAddIn.App;
+                    if (app == null) return;
 
+                    Excel.Worksheet? wsRaw = null;
+                    try { wsRaw = app.Worksheets[sheetName] as Excel.Worksheet; }
+                    catch { }
+
+                    if (wsRaw == null) return;
+
+                    using var wsW = SmartCom<Excel.Worksheet>.Wrap(wsRaw);
                     var ws = wsW.Value;
                     if (ws == null) return;
 
-                    // 기본 헤더/ID 보호 + Unlocked 셀만 선택 가능
-                    EnsureSheetProtectedForLocks(ws);
-
-                    var newLocks = locks?.ToList() ?? new List<XqlCollab.LockInfo>();
-                    var newVisualByAddr = new Dictionary<string, (string Owner, bool IsMine)>(
-                        StringComparer.OrdinalIgnoreCase);
-
-                    // 리소스 키 -> Range 로 해석해서 셀 단위 주소로 펼치기
-                    foreach (var lk in newLocks)
+                    // 1) 이전 락 UI 모두 복원
+                    if (_lastLockVisualsBySheet.TryGetValue(sheetName, out var oldVisuals) && oldVisuals != null)
                     {
-                        if (string.IsNullOrWhiteSpace(lk.ResourceKey)) continue;
-                        if (!XqlSheet.TryParse(lk.ResourceKey, out var desc)) continue;
-                        if (!XqlSheet.TryResolve(desc, out var rng, out _, out _)) continue;
-
-                        using var rW = SmartCom<Excel.Range>.Wrap(rng);
-                        var r = rW.Value;
-                        if (r == null) continue;
-
-                        bool isMine = !string.IsNullOrWhiteSpace(myOwner) &&
-                                      string.Equals(lk.Owner, myOwner, StringComparison.Ordinal);
-
-                        foreach (Excel.Range cell in r.Cells)
+                        foreach (var kv in oldVisuals)
                         {
+                            var vis = kv.Value;
+                            Excel.Range? cell = null;
+                            try { cell = ws.Range[vis.Address]; } catch { }
+                            if (cell == null) continue;
+
                             try
                             {
-                                string addr = cell.get_Address(false, false,
-                                    Excel.XlReferenceStyle.xlA1, Type.Missing, Type.Missing);
+                                // (1) 코멘트 제거
+                                ClearLockCommentIfAny(cell);
 
-                                newVisualByAddr[addr] = (lk.Owner ?? "", isMine);
+                                // (2) 콜라보용 우측 보더는 "무조건" 없애버린다.
+                                //     - Excel 테이블/스타일/기존 서식과 섞여도 깨끗하게 리셋되도록 보장
+                                var b = cell.Borders[Excel.XlBordersIndex.xlEdgeRight];
+                                try
+                                {
+                                    b.LineStyle = Excel.XlLineStyle.xlLineStyleNone;
+                                    // 색/굵기는 중요하지 않지만, 안전하게 기본값으로 돌려둔다.
+                                    try { b.ColorIndex = Excel.XlColorIndex.xlColorIndexNone; } catch { }
+
+                                    // 락을 걸었을 때 xlHairline이 깔끔해보임.
+                                    try { b.Weight = Excel.XlBorderWeight.xlThin; } catch { }
+                                }
+                                catch
+                                {
+                                    // 보더 설정 실패는 무시
+                                }
+
+                                // (3) Locked 상태는 원래 값으로 복원
+                                try { cell.Locked = vis.Locked; } catch { }
                             }
                             catch
                             {
-                                // ignore per-cell failure
+                                // non-fatal
                             }
                         }
                     }
 
-                    // 이전에 표시했던 셀 목록
-                    if (!_lastLockVisualsBySheet.TryGetValue(sheetName, out var oldList))
-                        oldList = new List<LockVisual>();
+                    // 2) 이번 스냅샷 기준으로 새 LockVisual 빌드
+                    var newVisuals = new Dictionary<string, LockVisual>(StringComparer.OrdinalIgnoreCase);
 
-                    var oldAddrs = new HashSet<string>(
-                        oldList.Select(v => v.CellAddress),
-                        StringComparer.OrdinalIgnoreCase);
-
-                    // 1) 더 이상 락이 아닌 셀: Locked=false + XQLock 코멘트 제거
-                    foreach (var addr in oldAddrs)
+                    foreach (var lk in snapshot)
                     {
-                        if (newVisualByAddr.ContainsKey(addr)) continue;
+                        if (lk == null || string.IsNullOrWhiteSpace(lk.ResourceKey))
+                            continue;
+
+                        if (!XqlSheet.TryParse(lk.ResourceKey, out var desc))
+                            continue;
+
+                        if (!string.Equals(desc.Sheet, sheetName, StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        if (!XqlSheet.TryResolve(desc, out var rng, out _, out _))
+                            continue;
+
+                        using var rngW = SmartCom<Excel.Range>.Wrap(rng);
+                        if (rngW.Value == null) continue;
+
+                        foreach (Excel.Range cell in rngW.Value.Cells)
+                        {
+                            string addr;
+                            try { addr = cell.get_Address(RowAbsolute: false, ColumnAbsolute: false); }
+                            catch { continue; }
+
+                            if (string.IsNullOrEmpty(addr))
+                                continue;
+
+                            if (!newVisuals.TryGetValue(addr, out var vis))
+                            {
+                                // 최초 방문 시 "락 적용 전" 셀 상태 백업 (Locked만 실제로 활용)
+                                vis = new LockVisual
+                                {
+                                    Address = addr,
+                                    Owner = lk.Owner,
+                                    IsMine = string.Equals(lk.Owner, myNickname, StringComparison.OrdinalIgnoreCase),
+                                };
+
+                                try
+                                {
+                                    var b0 = cell.Borders[Excel.XlBordersIndex.xlEdgeRight];
+                                    try { vis.BorderColorIndex = (int)b0.ColorIndex; } catch { }
+                                    try { vis.BorderLineStyle = (int)b0.LineStyle; } catch { }
+                                    try { vis.BorderWeight = (int)b0.Weight; } catch { }
+                                    try { vis.Locked = (bool)cell.Locked; } catch { }
+                                }
+                                catch
+                                {
+                                    // 스냅샷 실패 시 기본값 유지
+                                }
+
+                                newVisuals[addr] = vis;
+                            }
+
+                            // 여러 잠금이 같은 셀에 올 경우: "다른 사람 락"이 우선
+                            if (!vis.IsMine && !string.Equals(vis.Owner, lk.Owner, StringComparison.OrdinalIgnoreCase))
+                            {
+                                vis.Owner = lk.Owner;
+                            }
+                        }
+                    }
+
+                    // 3) 새 락 UI 적용
+                    foreach (var kv in newVisuals)
+                    {
+                        var vis = kv.Value;
+                        Excel.Range? cell = null;
+                        try { cell = ws.Range[vis.Address]; } catch { }
+                        if (cell == null) continue;
 
                         try
                         {
-                            using var cellW = SmartCom<Excel.Range>.Wrap(ws.Range[addr]);
-                            var cell = cellW.Value;
-                            if (cell == null) continue;
+                            // 내 락이면 편집 가능, 남의 락이면 잠금
+                            cell.Locked = !vis.IsMine;
 
-                            // 우리 락 표시만 정리
-                            ClearLockCommentIfAny(cell);
+                            // 시안성을 위해 오른쪽 테두리만 사용 (배경색은 그대로 둠)
+                            var b = cell.Borders[Excel.XlBordersIndex.xlEdgeRight];
 
-                            // 이 셀은 더 이상 "남의 락"이 아님 → 잠금 해제
-                            // (헤더/ID 잠금은 EnsureSheetProtectedForLocks 에서 따로 관리)
-                            cell.Locked = false;
+                            // 색: 내 락 = 초록, 남의 락 = 빨강
+                            b.ColorIndex = vis.IsMine ? 10 : 3;
+
+                            if (vis.IsMine)
+                            {
+                                // 내 락: 굵은 연속선
+                                b.LineStyle = Excel.XlLineStyle.xlContinuous;
+                                b.Weight = Excel.XlBorderWeight.xlThick;
+                            }
+                            else
+                            {
+                                // 남의 락: 굵은 이중선 (solid와 확실히 다른 느낌)
+                                b.LineStyle = Excel.XlLineStyle.xlDouble;
+                                b.Weight = Excel.XlBorderWeight.xlThick;
+                            }
+
+                            // 코멘트로 소유자/상태 표시
+                            SetLockTooltip(cell, vis.Owner, vis.IsMine);
                         }
                         catch
                         {
-                            // ignore per-cell failure
+                            // non-fatal
                         }
                     }
 
-                    // 2) 새로/계속 락인 셀: 코멘트 + Locked 설정
-                    foreach (var kv in newVisualByAddr)
-                    {
-                        var addr = kv.Key;
-                        var (owner, isMine) = kv.Value;
+                    // 4) 시트 보호 설정 (남의 락이 있는 셀은 Locked=true 이므로 보호 모드에서만 강제됨)
+                    EnsureSheetProtectedForLocks(ws, newVisuals);
 
-                        try
-                        {
-                            using var cellW = SmartCom<Excel.Range>.Wrap(ws.Range[addr]);
-                            var cell = cellW.Value;
-                            if (cell == null) continue;
-
-                            // 코멘트(툴팁) 갱신
-                            SetLockTooltip(cell, owner, isMine);
-
-                            // 내 락은 편집 가능, 남의 락은 편집/선택 불가
-                            cell.Locked = !isMine;
-                        }
-                        catch
-                        {
-                            // ignore per-cell failure
-                        }
-                    }
-
-                    // 3) 새 상태 캐시
-                    var newVisualList = new List<LockVisual>(newVisualByAddr.Count);
-                    foreach (var kv in newVisualByAddr)
-                    {
-                        newVisualList.Add(new LockVisual
-                        {
-                            CellAddress = kv.Key,
-                            Owner = kv.Value.Owner,
-                            IsMine = kv.Value.IsMine
-                        });
-                    }
-                    _lastLockVisualsBySheet[sheetName] = newVisualList;
+                    // 5) 다음 스냅샷을 위해 보관
+                    _lastLockVisualsBySheet[sheetName] = newVisuals;
                 }
                 catch
                 {
-                    // 시트가 삭제되었거나 등등 → 무시
+                    // non-fatal
                 }
             });
         }
