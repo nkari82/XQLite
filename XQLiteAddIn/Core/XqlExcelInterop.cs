@@ -482,9 +482,36 @@ namespace XQLite.AddIn
             catch { }
         }
 
+        // ─────────────────────────────────────────────────────────────
+        // 저장 전 UI 청소 연결
+        // ─────────────────────────────────────────────────────────────
         private void App_WorkbookBeforeSave(Excel.Workbook wb, bool SaveAsUI, ref bool Cancel)
         {
-            try { _sync.FlushAllPendingsNowAsync(processTableOpsFirst: true).GetAwaiter().GetResult(); } catch { }
+            // 1. 펜딩 데이터 플러시
+            try
+            {
+                _sync.FlushAllPendingsNowAsync(processTableOpsFirst: true).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                XqlLog.Warn("FlushPendings failed before save: " + ex.Message);
+            }
+
+            // 2. [추가] 저장 전에 락 UI(빗금, 툴팁, 테두리) 제거
+            try
+            {
+                // 화면 갱신 잠시 중단 (속도 향상)
+                bool oldUpdating = true;
+                try { oldUpdating = XqlAddIn.App!.ScreenUpdating; XqlAddIn.App!.ScreenUpdating = false; } catch { }
+
+                XqlSheetView.RemoveAllLockVisuals(wb);
+
+                try { XqlAddIn.App!.ScreenUpdating = oldUpdating; } catch { }
+            }
+            catch (Exception ex)
+            {
+                XqlLog.Error("Critical: Lock UI Cleanup Failed. " + ex.Message);
+            }
         }
 
         private void App_WorkbookBeforeClose(Excel.Workbook wb, ref bool Cancel)
