@@ -20,6 +20,7 @@ namespace XQLite.AddIn
     internal static class XqlSheetView
     {
         private const string Caption = "XQLite";
+        private const string TooltipShapeName = "_XQL_Tooltip_Shape"; // 툴팁 도형 이름
 
         private static readonly object _sumLock = new();
         private static HashSet<string> _sumTables = new(StringComparer.Ordinal);
@@ -49,25 +50,27 @@ namespace XQLite.AddIn
             public HeaderSpec(IList<string> columns) { Columns = columns; }
         }
 
-        /// <summary>
-        /// 잠금 시 적용하는 UI 스냅샷:
-        /// - Address: "A1" 형태
-        /// - Owner: 잠금 소유자 닉네임
-        /// - IsMine: 내 잠금인지 여부
-        /// - Original*: 잠금 적용 전 상태(테두리/Locked)를 백업해서 언락 시 복원
-        /// </summary>
         private sealed class LockVisual
         {
             public string Address = "";
             public string Owner = "";
             public bool IsMine = true;
-
-            public bool Captured = false;
             public bool Locked = false;
-            public int BorderColorIndex = 0;
-            public int BorderLineStyle = 0;
-            public int BorderWeight = 0;
+
+            // [패턴 백업]
+            public Excel.XlPattern OriginalPattern = Excel.XlPattern.xlPatternNone;
+            public double OriginalPatternColorIndex = (double)Excel.XlColorIndex.xlColorIndexAutomatic;
+            public double OriginalPatternColor = 0;
+            public object OriginalPatternTintAndShade = 0.0;
+
+            // [하이퍼링크 & 폰트 백업] (툴팁 적용 시 덮어쓰기 때문)
+            public bool HadHyperlink = false;
+            public string OriginalScreenTip = "";
+            public string OriginalSubAddress = "";
+            public double OriginalFontColor = 0;
+            public Excel.XlUnderlineStyle OriginalUnderline = Excel.XlUnderlineStyle.xlUnderlineStyleNone;
         }
+
 
         private static bool RunHeaderPipeline(HeaderOp op)
         {
@@ -2033,8 +2036,7 @@ namespace XQLite.AddIn
         /// </summary>
         private static string BuildLockSignatureForLocks(IEnumerable<XqlCollab.LockInfo> locksForSheet)
         {
-            if (locksForSheet == null)
-                return string.Empty;
+            if (locksForSheet == null) return string.Empty;
 
             var arr = locksForSheet
                 .Where(lk => lk != null && !string.IsNullOrWhiteSpace(lk.ResourceKey))
@@ -2050,31 +2052,31 @@ namespace XQLite.AddIn
             return string.Join(";", arr);
         }
 
+        // ─────────────────────────────────────────────────────────────────────
+        // ApplyCollabLocks (시안성 강화: 진한 빗금 사용)
+        // ─────────────────────────────────────────────────────────────────────
         internal static void ApplyCollabLocks(
-              string sheetName,
-              IEnumerable<XqlCollab.LockInfo> locks,
-              string myNickname)
+            string sheetName,
+            IEnumerable<XqlCollab.LockInfo> locks,
+            string myNickname)
         {
             if (string.IsNullOrWhiteSpace(sheetName)) return;
 
-            // 스냅샷 고정
             var snapshot = (locks ?? Enumerable.Empty<XqlCollab.LockInfo>()).ToList();
-
-            // 락 서명은 UI 스레드 밖에서 미리 계산
             string sig = BuildLockSignatureForLocks(snapshot);
 
             ExcelAsyncUtil.QueueAsMacro(() =>
             {
                 try
                 {
-                    // 0-A. 이전 서명과 동일하면 UI를 건드릴 필요 없음 → 깜빡임 방지
+                    // 0. 깜빡임 방지
                     if (_lastLockSignaturesBySheet.TryGetValue(sheetName, out var oldSig) &&
                         string.Equals(oldSig, sig, StringComparison.Ordinal))
                     {
                         return;
                     }
 
-                    // 0-B. 워크시트 준비
+                    // 1. 워크시트 준비
                     var wsRaw = XqlSheet.FindWorksheet(sheetName);
                     if (wsRaw == null) return;
 
@@ -2084,7 +2086,7 @@ namespace XQLite.AddIn
 
                     try { ws.Unprotect(Type.Missing); } catch { }
 
-                    // 1. 이전 락 UI 제거 (기존 코드 그대로)
+                    // 2. 이전 락 UI 정리 (Clean up)
                     if (_lastLockVisualsBySheet.TryGetValue(sheetName, out var oldVisuals) && oldVisuals != null)
                     {
                         foreach (var kv in oldVisuals)
@@ -2096,8 +2098,23 @@ namespace XQLite.AddIn
 
                             try
                             {
-                                ClearLockCommentIfAny(cell);
+                                // 테두리 제거
                                 cell.Borders.LineStyle = Excel.XlLineStyle.xlLineStyleNone;
+
+                                // 패턴 복원
+                                if (vis.OriginalPattern != Excel.XlPattern.xlPatternNone)
+                                {
+                                    cell.Interior.Pattern = vis.OriginalPattern;
+                                    try { cell.Interior.PatternColor = vis.OriginalPatternColor; }
+                                    catch { cell.Interior.PatternColorIndex = vis.OriginalPatternColorIndex; }
+                                    try { cell.Interior.PatternTintAndShade = vis.OriginalPatternTintAndShade; } catch { }
+                                }
+                                else
+                                {
+                                    cell.Interior.Pattern = Excel.XlPattern.xlPatternNone;
+                                }
+
+                                // Locked 복원
                                 try { cell.Locked = vis.Locked; } catch { }
                             }
                             catch { }
@@ -2105,7 +2122,7 @@ namespace XQLite.AddIn
                         }
                     }
 
-                    // 2. 이번 스냅샷 처리 (기존 코드 그대로)
+                    // 3. 이번 스냅샷 처리 (백업 및 Union)
                     var newVisuals = new Dictionary<string, LockVisual>(StringComparer.OrdinalIgnoreCase);
                     var rangeByOwner = new Dictionary<string, Excel.Range>(StringComparer.OrdinalIgnoreCase);
 
@@ -2124,7 +2141,6 @@ namespace XQLite.AddIn
 
                         try
                         {
-                            // 2-1) 상태 백업
                             foreach (Excel.Range cell in rngW.Value.Cells)
                             {
                                 try
@@ -2136,6 +2152,17 @@ namespace XQLite.AddIn
                                     {
                                         vis = new LockVisual { Address = addr, Owner = ownerKey, IsMine = isMine };
                                         try { vis.Locked = (bool)cell.Locked; } catch { }
+
+                                        // 패턴 백업 (RGB 포함)
+                                        try
+                                        {
+                                            vis.OriginalPattern = (Excel.XlPattern)cell.Interior.Pattern;
+                                            vis.OriginalPatternColorIndex = (double)cell.Interior.PatternColorIndex;
+                                            vis.OriginalPatternColor = (double)cell.Interior.PatternColor;
+                                            vis.OriginalPatternTintAndShade = cell.Interior.PatternTintAndShade;
+                                        }
+                                        catch { }
+
                                         newVisuals[addr] = vis;
                                     }
                                     else
@@ -2149,7 +2176,6 @@ namespace XQLite.AddIn
                         }
                         catch { continue; }
 
-                        // 2-2) Union
                         if (!rangeByOwner.ContainsKey(ownerKey))
                         {
                             rangeByOwner[ownerKey] = rngW.Detach();
@@ -2167,82 +2193,103 @@ namespace XQLite.AddIn
                         }
                     }
 
-                    // 3. 시각적 적용 (기존 DrawGroup/ApplyBorder 로직 그대로)
+                    // 4. 시각적 적용
+                    //    (1) 패턴 적용 (형광펜 효과)
                     foreach (var kv in rangeByOwner)
                     {
                         string owner = kv.Key;
                         bool isMine = string.Equals(owner, myNickname, StringComparison.OrdinalIgnoreCase);
-                        if (isMine)
-                            DrawGroup(kv.Value, owner, true);
+                        if (isMine) ApplyGroupPattern(kv.Value, isMine);
                     }
-
                     foreach (var kv in rangeByOwner)
                     {
                         string owner = kv.Key;
                         bool isMine = string.Equals(owner, myNickname, StringComparison.OrdinalIgnoreCase);
-                        if (!isMine)
-                            DrawGroup(kv.Value, owner, false);
+                        if (!isMine) ApplyGroupPattern(kv.Value, isMine);
                     }
 
+                    //    (2) 외곽선 그리기 (깔끔함 추가) - Area별 루프
+                    //    내 락 먼저 -> 타인 락 나중에 (경계선은 빨간색이 덮어쓰게)
+                    foreach (var kv in rangeByOwner)
+                    {
+                        if (string.Equals(kv.Key, myNickname, StringComparison.OrdinalIgnoreCase))
+                            ApplyPerimeterBorder(kv.Value, true);
+                    }
+                    foreach (var kv in rangeByOwner)
+                    {
+                        if (!string.Equals(kv.Key, myNickname, StringComparison.OrdinalIgnoreCase))
+                            ApplyPerimeterBorder(kv.Value, false);
+                    }
+
+
+                    // 5. 정리
                     foreach (var r in rangeByOwner.Values) XqlCommon.ReleaseCom(r);
                     rangeByOwner.Clear();
 
-                    // 4. 보호
+                    // 6. 보호 및 저장
                     EnsureSheetProtectedForLocks(ws, newVisuals);
                     _lastLockVisualsBySheet[sheetName] = newVisuals;
-
-                    // 5. 마지막 서명 갱신
                     _lastLockSignaturesBySheet[sheetName] = sig;
                 }
                 catch { /* non-fatal */ }
             });
 
-            // DrawGroup / ApplyBorder 는 기존 코드 그대로 유지
-            // 로컬 함수: 실제 그리기 로직 (Perimeter Algorithm + Tooltip)
-            void DrawGroup(Excel.Range unionRange, string owner, bool isMine)
+            // 로컬 함수: 형광펜 패턴 적용
+            void ApplyGroupPattern(Excel.Range unionRange, bool isMine)
             {
                 try
                 {
-                    var cellSet = new HashSet<(int, int)>();
-                    int minR = int.MaxValue;
-                    int minC = int.MaxValue;
-                    Excel.Range? globalTopLeft = null;
-
-                    // (A) 좌표 수집 & TopLeft 찾기
                     foreach (Excel.Range area in unionRange.Areas)
                     {
                         try
                         {
-                            area.Locked = !isMine; // 잠금 적용
+                            area.Locked = !isMine;
 
-                            int r1 = area.Row;
-                            int c1 = area.Column;
-                            int r2 = r1 + area.Rows.Count - 1;
-                            int c2 = c1 + area.Columns.Count - 1;
+                            // ★ 핵심: xlPatternGray16 (점묘) + 진한 색상 = 반투명 형광펜 효과
+                            // 이 패턴은 글자를 가리지 않으면서도, 흰 배경/유색 배경 모두에서 잘 보임.
+                            area.Interior.Pattern = Excel.XlPattern.xlPatternGray16;
 
+                            if (isMine)
+                            {
+                                // 내 락: 에메랄드 그린 (너무 밝지도 어둡지도 않게)
+                                area.Interior.PatternColor = ColorTranslator.ToOle(Color.FromArgb(0, 176, 80));
+                            }
+                            else
+                            {
+                                // 남 락: 살몬/오렌지 레드 (눈에 띄지만 텍스트 가독성 유지)
+                                area.Interior.PatternColor = ColorTranslator.ToOle(Color.FromArgb(255, 100, 100));
+                            }
+                            try { area.Interior.PatternTintAndShade = 0; } catch { }
+                        }
+                        catch { }
+                        finally { XqlCommon.ReleaseCom(area); }
+                    }
+                }
+                catch { }
+            }
+
+            // 로컬 함수: 외곽선 그리기 (Perimeter Algorithm)
+            void ApplyPerimeterBorder(Excel.Range unionRange, bool isMine)
+            {
+                try
+                {
+                    var cellSet = new HashSet<(int, int)>();
+
+                    // 좌표 수집
+                    foreach (Excel.Range area in unionRange.Areas)
+                    {
+                        try
+                        {
+                            int r1 = area.Row; int c1 = area.Column;
+                            int r2 = r1 + area.Rows.Count - 1; int c2 = c1 + area.Columns.Count - 1;
                             for (int r = r1; r <= r2; r++)
                                 for (int c = c1; c <= c2; c++)
                                     cellSet.Add((r, c));
-
-                            if (r1 < minR || (r1 == minR && c1 < minC))
-                            {
-                                minR = r1;
-                                minC = c1;
-                                if (globalTopLeft != null) XqlCommon.ReleaseCom(globalTopLeft);
-                                globalTopLeft = (Excel.Range)area.Cells[1, 1];
-                            }
                         }
                         finally { XqlCommon.ReleaseCom(area); }
                     }
 
-                    // (B) 툴팁 먼저 부착
-                    if (globalTopLeft != null)
-                    {
-                        SetLockTooltip(globalTopLeft, owner, isMine);
-                        XqlCommon.ReleaseCom(globalTopLeft);
-                    }
-
-                    // (C) 테두리 그리기 (Perimeter Algorithm)
+                    // 이웃 검사 후 외곽선 그리기
                     foreach (Excel.Range area in unionRange.Areas)
                     {
                         try
@@ -2251,14 +2298,11 @@ namespace XQLite.AddIn
                             {
                                 try
                                 {
-                                    int r = cell.Row;
-                                    int c = cell.Column;
-
-                                    // 이웃이 내 그룹에 없으면 -> 테두리 그리기
-                                    if (!cellSet.Contains((r - 1, c))) ApplyBorder(cell, Excel.XlBordersIndex.xlEdgeTop, isMine);
-                                    if (!cellSet.Contains((r + 1, c))) ApplyBorder(cell, Excel.XlBordersIndex.xlEdgeBottom, isMine);
-                                    if (!cellSet.Contains((r, c - 1))) ApplyBorder(cell, Excel.XlBordersIndex.xlEdgeLeft, isMine);
-                                    if (!cellSet.Contains((r, c + 1))) ApplyBorder(cell, Excel.XlBordersIndex.xlEdgeRight, isMine);
+                                    int r = cell.Row; int c = cell.Column;
+                                    if (!cellSet.Contains((r - 1, c))) DrawEdge(cell, Excel.XlBordersIndex.xlEdgeTop, isMine);
+                                    if (!cellSet.Contains((r + 1, c))) DrawEdge(cell, Excel.XlBordersIndex.xlEdgeBottom, isMine);
+                                    if (!cellSet.Contains((r, c - 1))) DrawEdge(cell, Excel.XlBordersIndex.xlEdgeLeft, isMine);
+                                    if (!cellSet.Contains((r, c + 1))) DrawEdge(cell, Excel.XlBordersIndex.xlEdgeRight, isMine);
                                 }
                                 finally { XqlCommon.ReleaseCom(cell); }
                             }
@@ -2270,16 +2314,184 @@ namespace XQLite.AddIn
                 catch { }
             }
 
-            void ApplyBorder(Excel.Range rng, Excel.XlBordersIndex idx, bool isMine)
+            void DrawEdge(Excel.Range cell, Excel.XlBordersIndex idx, bool isMine)
             {
                 try
                 {
-                    var b = rng.Borders[idx];
-                    // 타인의 락(빨강)이 내 락(초록)보다 나중에 그려지므로, 
-                    // 공유된 경계선은 빨간색(xlDouble)이 되어 "경계"임을 명확히 함.
-                    b.ColorIndex = isMine ? 10 : 3;
-                    b.LineStyle = isMine ? Excel.XlLineStyle.xlContinuous : Excel.XlLineStyle.xlDouble;
-                    b.Weight = Excel.XlBorderWeight.xlThick;
+                    var b = cell.Borders[idx];
+                    // 외곽선은 아주 얇은 실선으로 처리하여 깔끔하게 (형광펜 테두리 느낌)
+                    b.LineStyle = Excel.XlLineStyle.xlContinuous;
+                    b.Weight = Excel.XlBorderWeight.xlThin;
+
+                    if (isMine)
+                        b.Color = ColorTranslator.ToOle(Color.FromArgb(0, 120, 60)); // 진한 초록
+                    else
+                        b.Color = ColorTranslator.ToOle(Color.Red);
+                }
+                catch { }
+            }
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // OnSelectionChange: 클릭 시 툴팁 (도형) - 디자인 개선
+        // ─────────────────────────────────────────────────────────────────────
+        internal static void OnSelectionChange(Excel.Worksheet ws, Excel.Range target)
+        {
+            if (ws == null || target == null) return;
+
+            string sheetName = ws.Name;
+
+            // 보호 해제 (도형 조작 권한 확보)
+            bool protectedState = ws.ProtectContents;
+            if (protectedState)
+            {
+                try { ws.Unprotect(Type.Missing); } catch { return; }
+            }
+
+            try
+            {
+                // 1. 기존 툴팁 제거
+                try
+                {
+                    var existing = ws.Shapes.Item(TooltipShapeName);
+                    existing.Delete();
+                }
+                catch { /* 없으면 무시 */ }
+
+                // 2. 락 정보 확인
+                if (!_lastLockVisualsBySheet.TryGetValue(sheetName, out var visuals) || visuals == null)
+                    return;
+
+                // 3. 주소 확인
+                string addr = "";
+                try
+                {
+                    var active = ws.Application.ActiveCell;
+                    if (active != null)
+                    {
+                        if (active.Worksheet.Name == sheetName)
+                            addr = active.get_Address(RowAbsolute: false, ColumnAbsolute: false);
+                        XqlCommon.ReleaseCom(active);
+                    }
+                    if (string.IsNullOrEmpty(addr))
+                        addr = (target.Cells[1, 1] as Excel.Range)!.get_Address(RowAbsolute: false, ColumnAbsolute: false);
+                }
+                catch { return; }
+
+                if (string.IsNullOrEmpty(addr)) return;
+
+                // 4. 도형 생성
+                if (visuals.TryGetValue(addr, out var vis))
+                {
+                    try
+                    {
+                        string title = vis.IsMine ? "내 잠금 (편집 가능)" : $"🔒 {vis.Owner} 사용 중";
+                        string desc = vis.IsMine
+                            ? "다른 사용자와의 충돌을 방지합니다."
+                            : "현재 편집할 수 없습니다. 잠시만 기다려주세요.";
+
+                        string fullText = $"{title}\n{desc}";
+
+                        double left = (double)target.Left + (double)target.Width + 3;
+                        double top = (double)target.Top - 2;
+
+                        // 약간 더 둥글고 부드러운 쉐이프
+                        var shape = ws.Shapes.AddShape(
+                            Microsoft.Office.Core.MsoAutoShapeType.msoShapeRoundedRectangle,
+                            (float)left, (float)top, 140, 45);
+
+                        shape.Name = TooltipShapeName;
+
+                        // 모던한 스타일: 플랫한 흰색 배경 + 진한 테두리 + 그림자
+                        shape.Fill.ForeColor.RGB = ColorTranslator.ToOle(Color.White);
+                        shape.Fill.Transparency = 0.05f; // 살짝 투명
+                        shape.Line.ForeColor.RGB = vis.IsMine
+                            ? ColorTranslator.ToOle(Color.FromArgb(0, 120, 60))
+                            : ColorTranslator.ToOle(Color.Red);
+                        shape.Line.Weight = 1.25f;
+
+                        try { shape.Shadow.Type = Microsoft.Office.Core.MsoShadowType.msoShadow25; } catch { }
+                        try { shape.Shadow.Transparency = 0.6f; } catch { }
+
+                        var tf = shape.TextFrame;
+                        tf.MarginLeft = 5; tf.MarginRight = 5; tf.MarginTop = 3; tf.MarginBottom = 3;
+
+                        var chars = tf.Characters(Type.Missing, Type.Missing);
+                        chars.Text = fullText;
+                        chars.Font.Size = 9;
+                        chars.Font.Name = "맑은 고딕"; // 가독성 좋은 폰트 권장
+                        chars.Font.Color = ColorTranslator.ToOle(Color.FromArgb(60, 60, 60));
+
+                        // 타이틀 강조
+                        var titleChars = tf.Characters(1, title.Length);
+                        titleChars.Font.Bold = true;
+                        titleChars.Font.Size = 10;
+                        if (!vis.IsMine) titleChars.Font.Color = ColorTranslator.ToOle(Color.Red);
+                        else titleChars.Font.Color = ColorTranslator.ToOle(Color.FromArgb(0, 100, 0));
+
+                        tf.AutoSize = true;
+                        shape.ZOrder(Microsoft.Office.Core.MsoZOrderCmd.msoBringToFront);
+                    }
+                    catch { }
+                }
+            }
+            finally
+            {
+                if (protectedState) try { EnsureSheetProtectedUiOnly(ws); } catch { }
+            }
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // 저장 전 청소
+        // ─────────────────────────────────────────────────────────────────────
+        internal static void RemoveAllLockVisuals(Excel.Workbook wb)
+        {
+            if (wb == null) return;
+
+            foreach (Excel.Worksheet ws in wb.Worksheets)
+            {
+                try
+                {
+                    string sheetName = ws.Name;
+                    try { ws.Unprotect(Type.Missing); } catch { }
+                    try { ws.Shapes.Item(TooltipShapeName).Delete(); } catch { }
+
+                    if (_lastLockVisualsBySheet.TryGetValue(sheetName, out var visuals) && visuals != null)
+                    {
+                        foreach (var kv in visuals)
+                        {
+                            var vis = kv.Value;
+                            Excel.Range? cell = null;
+                            try { cell = ws.Range[vis.Address]; } catch { }
+                            if (cell == null) continue;
+
+                            try
+                            {
+                                // 테두리 제거
+                                cell.Borders.LineStyle = Excel.XlLineStyle.xlLineStyleNone;
+
+                                // 패턴 복원
+                                if (vis.OriginalPattern != Excel.XlPattern.xlPatternNone)
+                                {
+                                    cell.Interior.Pattern = vis.OriginalPattern;
+                                    try { cell.Interior.PatternColor = vis.OriginalPatternColor; }
+                                    catch { cell.Interior.PatternColorIndex = vis.OriginalPatternColorIndex; }
+                                    try { cell.Interior.PatternTintAndShade = vis.OriginalPatternTintAndShade; } catch { }
+                                }
+                                else
+                                {
+                                    cell.Interior.Pattern = Excel.XlPattern.xlPatternNone;
+                                }
+                                // Locked 복원
+                                try { cell.Locked = vis.Locked; } catch { }
+                            }
+                            catch { }
+                            finally { XqlCommon.ReleaseCom(cell); }
+                        }
+
+                        _lastLockVisualsBySheet.Remove(sheetName);
+                        _lastLockSignaturesBySheet.Remove(sheetName);
+                    }
                 }
                 catch { }
             }
