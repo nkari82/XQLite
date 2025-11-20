@@ -539,17 +539,27 @@ namespace XQLite.AddIn
             catch { return false; }
         }
 
+
         // ───────────────────────── Header (1행)
         internal static (Excel.Range header, List<string> names) GetHeaderAndNames(Excel.Worksheet ws)
         {
-            TryGetUsedBounds(ws, out var fr, out var fc, out var lr, out var lc);
-            int firstCol = Math.Max(1, fc);
-            int lastCol = Math.Max(firstCol, lc);
+            if (ws == null) throw new ArgumentNullException(nameof(ws));
 
-            using var s = SmartCom<Excel.Range>.Wrap(ws.Cells[1, firstCol] as Excel.Range);
-            using var e = SmartCom<Excel.Range>.Wrap(ws.Cells[1, lastCol] as Excel.Range);
-            using var header = SmartCom<Excel.Range>.Wrap(ws.Range[s.Value, e.Value]);
-            var detached = header.Detach()!;
+            // #TODO TryGetHeaderMarker 와 GetHeaderRange를 합쳐야 될거 같은데?
+            // 1) 마커가 있으면 무조건 그 Range를 사용
+            Excel.Range headerRange;
+            if (TryGetHeaderMarker(ws, out var markedHeader) && markedHeader != null)
+            {
+                headerRange = markedHeader;
+            }
+            else
+            {
+                // 2) 없을 때만 UsedRange 기반 추론
+                headerRange = GetHeaderRange(ws);
+            }
+
+            using var headerWrapped = SmartCom<Excel.Range>.Wrap(headerRange);
+            var detached = headerWrapped.Detach()!;
             var names = ComputeHeaderNames(detached);
             return (detached, names);
         }
