@@ -33,6 +33,10 @@ namespace XQLite.AddIn
         private static readonly Dictionary<string, Dictionary<string, LockVisual>> _lastLockVisualsBySheet
             = new Dictionary<string, Dictionary<string, LockVisual>>(StringComparer.OrdinalIgnoreCase);
 
+        // sheetName → 마지막 잠금 스냅샷 서명(ResourceKey+Owner 기준)
+        private static readonly Dictionary<string, string> _lastLockSignaturesBySheet
+            = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
         private const string LockCommentPrefix = "[XQLock]";
 
         // ───────────────────────── 공통 파이프라인
@@ -2023,21 +2027,54 @@ namespace XQLite.AddIn
             }
         }
 
-        internal static void ApplyCollabLocks(
-                string sheetName,
-                IEnumerable<XqlCollab.LockInfo> locks,
-                string myNickname)
+        /// <summary>
+        /// 한 시트의 LockInfo 목록을 서명 문자열로 변환.
+        /// - ResourceKey / Owner를 대소문자 무시하고 정렬해서 순서 변화에 안정적.
+        /// </summary>
+        private static string BuildLockSignatureForLocks(IEnumerable<XqlCollab.LockInfo> locksForSheet)
         {
-            if (string.IsNullOrWhiteSpace(sheetName))
-                return;
+            if (locksForSheet == null)
+                return string.Empty;
 
+            var arr = locksForSheet
+                .Where(lk => lk != null && !string.IsNullOrWhiteSpace(lk.ResourceKey))
+                .Select(lk =>
+                {
+                    var key = (lk.ResourceKey ?? string.Empty).Trim();
+                    var owner = (lk.Owner ?? string.Empty).Trim();
+                    return $"{key.ToUpperInvariant()}|{owner.ToUpperInvariant()}";
+                })
+                .OrderBy(s => s, StringComparer.Ordinal)
+                .ToArray();
+
+            return string.Join(";", arr);
+        }
+
+        internal static void ApplyCollabLocks(
+              string sheetName,
+              IEnumerable<XqlCollab.LockInfo> locks,
+              string myNickname)
+        {
+            if (string.IsNullOrWhiteSpace(sheetName)) return;
+
+            // 스냅샷 고정
             var snapshot = (locks ?? Enumerable.Empty<XqlCollab.LockInfo>()).ToList();
+
+            // 락 서명은 UI 스레드 밖에서 미리 계산
+            string sig = BuildLockSignatureForLocks(snapshot);
 
             ExcelAsyncUtil.QueueAsMacro(() =>
             {
                 try
                 {
-                    // 0. 워크시트 준비
+                    // 0-A. 이전 서명과 동일하면 UI를 건드릴 필요 없음 → 깜빡임 방지
+                    if (_lastLockSignaturesBySheet.TryGetValue(sheetName, out var oldSig) &&
+                        string.Equals(oldSig, sig, StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+
+                    // 0-B. 워크시트 준비
                     var wsRaw = XqlSheet.FindWorksheet(sheetName);
                     if (wsRaw == null) return;
 
@@ -2045,10 +2082,9 @@ namespace XQLite.AddIn
                     var ws = wsW.Value;
                     if (ws == null) return;
 
-                    // [안정성] 시트 보호 해제 (테두리/코멘트 조작을 위해 필수)
                     try { ws.Unprotect(Type.Missing); } catch { }
 
-                    // 1. 이전 락 UI 제거 (Clean up)
+                    // 1. 이전 락 UI 제거 (기존 코드 그대로)
                     if (_lastLockVisualsBySheet.TryGetValue(sheetName, out var oldVisuals) && oldVisuals != null)
                     {
                         foreach (var kv in oldVisuals)
@@ -2069,7 +2105,7 @@ namespace XQLite.AddIn
                         }
                     }
 
-                    // 2. 이번 스냅샷 처리 (Owner별 Range 합치기)
+                    // 2. 이번 스냅샷 처리 (기존 코드 그대로)
                     var newVisuals = new Dictionary<string, LockVisual>(StringComparer.OrdinalIgnoreCase);
                     var rangeByOwner = new Dictionary<string, Excel.Range>(StringComparer.OrdinalIgnoreCase);
 
@@ -2086,9 +2122,9 @@ namespace XQLite.AddIn
                         string ownerKey = lk.Owner ?? "";
                         bool isMine = string.Equals(ownerKey, myNickname, StringComparison.OrdinalIgnoreCase);
 
-                        // 2-1) 상태 백업
                         try
                         {
+                            // 2-1) 상태 백업
                             foreach (Excel.Range cell in rngW.Value.Cells)
                             {
                                 try
@@ -2131,107 +2167,123 @@ namespace XQLite.AddIn
                         }
                     }
 
-                    // 3. 시각적 적용
+                    // 3. 시각적 적용 (기존 DrawGroup/ApplyBorder 로직 그대로)
                     foreach (var kv in rangeByOwner)
                     {
                         string owner = kv.Key;
-                        Excel.Range unionRange = kv.Value;
                         bool isMine = string.Equals(owner, myNickname, StringComparison.OrdinalIgnoreCase);
-
-                        try
-                        {
-                            var cellSet = new HashSet<(int, int)>();
-                            int minR = int.MaxValue;
-                            int minC = int.MaxValue;
-                            Excel.Range? globalTopLeft = null;
-
-                            // (A) 좌표 수집 및 TopLeft 찾기
-                            foreach (Excel.Range area in unionRange.Areas)
-                            {
-                                try
-                                {
-                                    area.Locked = !isMine; // 잠금 적용
-
-                                    int r1 = area.Row;
-                                    int c1 = area.Column;
-                                    int r2 = r1 + area.Rows.Count - 1;
-                                    int c2 = c1 + area.Columns.Count - 1;
-
-                                    for (int r = r1; r <= r2; r++)
-                                        for (int c = c1; c <= c2; c++)
-                                            cellSet.Add((r, c));
-
-                                    if (r1 < minR || (r1 == minR && c1 < minC))
-                                    {
-                                        minR = r1;
-                                        minC = c1;
-                                        if (globalTopLeft != null) XqlCommon.ReleaseCom(globalTopLeft);
-                                        globalTopLeft = (Excel.Range)area.Cells[1, 1];
-                                    }
-                                }
-                                finally { XqlCommon.ReleaseCom(area); }
-                            }
-
-                            // (B) [순서 변경] 툴팁 먼저 부착 (테두리 에러나도 툴팁은 뜨도록)
-                            if (globalTopLeft != null)
-                            {
-                                SetLockTooltip(globalTopLeft, owner, isMine);
-                                XqlCommon.ReleaseCom(globalTopLeft);
-                            }
-
-                            // (C) 테두리 그리기 (Perimeter Algorithm)
-                            foreach (Excel.Range area in unionRange.Areas)
-                            {
-                                try
-                                {
-                                    foreach (Excel.Range cell in area.Cells)
-                                    {
-                                        try
-                                        {
-                                            int r = cell.Row;
-                                            int c = cell.Column;
-
-                                            // 내 상하좌우 이웃이 집합에 없으면 => 외곽선
-                                            if (!cellSet.Contains((r - 1, c))) ApplyBorder(cell, Excel.XlBordersIndex.xlEdgeTop, isMine);
-                                            if (!cellSet.Contains((r + 1, c))) ApplyBorder(cell, Excel.XlBordersIndex.xlEdgeBottom, isMine);
-                                            if (!cellSet.Contains((r, c - 1))) ApplyBorder(cell, Excel.XlBordersIndex.xlEdgeLeft, isMine);
-                                            if (!cellSet.Contains((r, c + 1))) ApplyBorder(cell, Excel.XlBordersIndex.xlEdgeRight, isMine);
-                                        }
-                                        finally { XqlCommon.ReleaseCom(cell); }
-                                    }
-                                }
-                                catch { /* 테두리 실패해도 계속 진행 */ }
-                                finally { XqlCommon.ReleaseCom(area); }
-                            }
-                        }
-                        catch { }
+                        if (isMine)
+                            DrawGroup(kv.Value, owner, true);
                     }
 
-                    // 4. 정리
+                    foreach (var kv in rangeByOwner)
+                    {
+                        string owner = kv.Key;
+                        bool isMine = string.Equals(owner, myNickname, StringComparison.OrdinalIgnoreCase);
+                        if (!isMine)
+                            DrawGroup(kv.Value, owner, false);
+                    }
+
                     foreach (var r in rangeByOwner.Values) XqlCommon.ReleaseCom(r);
                     rangeByOwner.Clear();
 
-                    // 5. 보호
+                    // 4. 보호
                     EnsureSheetProtectedForLocks(ws, newVisuals);
                     _lastLockVisualsBySheet[sheetName] = newVisuals;
+
+                    // 5. 마지막 서명 갱신
+                    _lastLockSignaturesBySheet[sheetName] = sig;
                 }
-                catch
-                {
-                    // non-fatal
-                }
+                catch { /* non-fatal */ }
             });
+
+            // DrawGroup / ApplyBorder 는 기존 코드 그대로 유지
+            // 로컬 함수: 실제 그리기 로직 (Perimeter Algorithm + Tooltip)
+            void DrawGroup(Excel.Range unionRange, string owner, bool isMine)
+            {
+                try
+                {
+                    var cellSet = new HashSet<(int, int)>();
+                    int minR = int.MaxValue;
+                    int minC = int.MaxValue;
+                    Excel.Range? globalTopLeft = null;
+
+                    // (A) 좌표 수집 & TopLeft 찾기
+                    foreach (Excel.Range area in unionRange.Areas)
+                    {
+                        try
+                        {
+                            area.Locked = !isMine; // 잠금 적용
+
+                            int r1 = area.Row;
+                            int c1 = area.Column;
+                            int r2 = r1 + area.Rows.Count - 1;
+                            int c2 = c1 + area.Columns.Count - 1;
+
+                            for (int r = r1; r <= r2; r++)
+                                for (int c = c1; c <= c2; c++)
+                                    cellSet.Add((r, c));
+
+                            if (r1 < minR || (r1 == minR && c1 < minC))
+                            {
+                                minR = r1;
+                                minC = c1;
+                                if (globalTopLeft != null) XqlCommon.ReleaseCom(globalTopLeft);
+                                globalTopLeft = (Excel.Range)area.Cells[1, 1];
+                            }
+                        }
+                        finally { XqlCommon.ReleaseCom(area); }
+                    }
+
+                    // (B) 툴팁 먼저 부착
+                    if (globalTopLeft != null)
+                    {
+                        SetLockTooltip(globalTopLeft, owner, isMine);
+                        XqlCommon.ReleaseCom(globalTopLeft);
+                    }
+
+                    // (C) 테두리 그리기 (Perimeter Algorithm)
+                    foreach (Excel.Range area in unionRange.Areas)
+                    {
+                        try
+                        {
+                            foreach (Excel.Range cell in area.Cells)
+                            {
+                                try
+                                {
+                                    int r = cell.Row;
+                                    int c = cell.Column;
+
+                                    // 이웃이 내 그룹에 없으면 -> 테두리 그리기
+                                    if (!cellSet.Contains((r - 1, c))) ApplyBorder(cell, Excel.XlBordersIndex.xlEdgeTop, isMine);
+                                    if (!cellSet.Contains((r + 1, c))) ApplyBorder(cell, Excel.XlBordersIndex.xlEdgeBottom, isMine);
+                                    if (!cellSet.Contains((r, c - 1))) ApplyBorder(cell, Excel.XlBordersIndex.xlEdgeLeft, isMine);
+                                    if (!cellSet.Contains((r, c + 1))) ApplyBorder(cell, Excel.XlBordersIndex.xlEdgeRight, isMine);
+                                }
+                                finally { XqlCommon.ReleaseCom(cell); }
+                            }
+                        }
+                        catch { }
+                        finally { XqlCommon.ReleaseCom(area); }
+                    }
+                }
+                catch { }
+            }
 
             void ApplyBorder(Excel.Range rng, Excel.XlBordersIndex idx, bool isMine)
             {
                 try
                 {
                     var b = rng.Borders[idx];
+                    // 타인의 락(빨강)이 내 락(초록)보다 나중에 그려지므로, 
+                    // 공유된 경계선은 빨간색(xlDouble)이 되어 "경계"임을 명확히 함.
                     b.ColorIndex = isMine ? 10 : 3;
-                    b.LineStyle = Excel.XlLineStyle.xlContinuous;
+                    b.LineStyle = isMine ? Excel.XlLineStyle.xlContinuous : Excel.XlLineStyle.xlDouble;
                     b.Weight = Excel.XlBorderWeight.xlThick;
                 }
                 catch { }
             }
         }
+
     }
 }

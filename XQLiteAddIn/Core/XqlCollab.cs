@@ -59,7 +59,9 @@ namespace XQLite.AddIn
                 lock (_lastLockSheets)
                 {
                     if (_lastLockSheets.Count == 0)
+                    {
                         return;
+                    }
 
                     foreach (var sheet in _lastLockSheets.ToArray())
                     {
@@ -74,7 +76,6 @@ namespace XQLite.AddIn
                 // non-fatal
             }
         }
-
 
         // 선택 변경 시 즉시 presence 디바운스 전송
         public void SelectionChanged(string sheet, string cellAddr)
@@ -103,6 +104,9 @@ namespace XQLite.AddIn
             }
         }
 
+        // ─────────────────────────────────────────────────────────────────────
+        // Presence
+        // ─────────────────────────────────────────────────────────────────────
         // ─────────────────────────────────────────────────────────────────────
         // Presence
         // ─────────────────────────────────────────────────────────────────────
@@ -152,16 +156,17 @@ namespace XQLite.AddIn
                 // 이번 스냅샷 기준으로 실제 락이 존재하는 시트들
                 var currentSheets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                // 3-1) 락이 존재하는 시트들에 대해 ApplyCollabLocks 호출
-                foreach (var g in bySheet)
-                {
-                    currentSheets.Add(g.Key);
-                    XqlSheetView.ApplyCollabLocks(g.Key, g, _nickname);
-                }
-
-                // 3-2) 이전에는 락이 있었지만, 이번 스냅샷에는 하나도 없는 시트들 정리
                 lock (_lastLockSheets)
                 {
+                    // 3-1) 락이 존재하는 시트들에 대해 ApplyCollabLocks 호출
+                    foreach (var g in bySheet)
+                    {
+                        var sheetName = g.Key;
+                        currentSheets.Add(sheetName);
+                        XqlSheetView.ApplyCollabLocks(sheetName, g, _nickname);
+                    }
+
+                    // 3-2) 이전에는 락이 있었지만, 이번 스냅샷에는 하나도 없는 시트들 정리
                     foreach (var s in _lastLockSheets)
                     {
                         if (!currentSheets.Contains(s))
