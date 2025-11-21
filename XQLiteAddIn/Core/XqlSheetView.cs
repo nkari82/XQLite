@@ -63,14 +63,16 @@ namespace XQLite.AddIn
             public double OriginalPatternColor = 0;
             public object OriginalPatternTintAndShade = 0.0;
 
-            // ★ 유저 배경색(Color) 백업 필수
-            public object OriginalColor = 16777215.0; // White
+            // ★ 유저 배경색(Color + ColorIndex) 백업 필수
+            public double OriginalColor = 0; // 실제 Color 값
+            public double OriginalColorIndex = (double)Excel.XlColorIndex.xlColorIndexAutomatic;
 
             // [하이퍼링크 & 폰트 백업]
             public bool HadHyperlink = false;
             public double OriginalFontColor = 0;
             public Excel.XlUnderlineStyle OriginalUnderline = Excel.XlUnderlineStyle.xlUnderlineStyleNone;
         }
+
 
         private static bool RunHeaderPipeline(HeaderOp op)
         {
@@ -1975,11 +1977,39 @@ namespace XQLite.AddIn
                                 cell.Borders.LineStyle = Excel.XlLineStyle.xlLineStyleNone;
 
                                 // (2) 배경/패턴 복원
-                                //     유저가 지정했던 Color와 Pattern을 모두 되돌림
-                                if (vis.OriginalColor is double dColor)
+                                try
                                 {
-                                    cell.Interior.Color = dColor;
+                                    var interior = cell.Interior;
+
+                                    // 2-1) 채우기색 복원 (ColorIndex 기준)
+                                    if (vis.OriginalColorIndex == (double)Excel.XlColorIndex.xlColorIndexNone)
+                                    {
+                                        // 원래 "채우기 없음" 이었다면 ColorIndex만 None으로
+                                        interior.ColorIndex = Excel.XlColorIndex.xlColorIndexNone;
+                                    }
+                                    else
+                                    {
+                                        // 일반 색상
+                                        try { interior.ColorIndex = (Excel.XlColorIndex)vis.OriginalColorIndex; } catch { }
+                                        try { interior.Color = vis.OriginalColor; } catch { }
+                                    }
+
+                                    // 2-2) 패턴 복원
+                                    interior.Pattern = vis.OriginalPattern;
+
+                                    if (vis.OriginalPattern == Excel.XlPattern.xlPatternNone)
+                                    {
+                                        // 패턴 없음일 경우, 패턴 색은 자동으로 돌림
+                                        try { interior.PatternColorIndex = Excel.XlColorIndex.xlColorIndexAutomatic; } catch { }
+                                    }
+                                    else
+                                    {
+                                        try { interior.PatternColorIndex = (Excel.XlColorIndex)vis.OriginalPatternColorIndex; } catch { }
+                                        try { interior.PatternColor = vis.OriginalPatternColor; } catch { }
+                                        try { interior.PatternTintAndShade = vis.OriginalPatternTintAndShade; } catch { }
+                                    }
                                 }
+                                catch { }
 
                                 if (vis.OriginalPattern != Excel.XlPattern.xlPatternNone)
                                 {
@@ -2043,11 +2073,14 @@ namespace XQLite.AddIn
                                         // [★중요★] 배경색 및 패턴 상태 백업
                                         try
                                         {
-                                            vis.OriginalColor = cell.Interior.Color; // 배경색 저장
-                                            vis.OriginalPattern = (Excel.XlPattern)cell.Interior.Pattern;
-                                            vis.OriginalPatternColorIndex = (double)cell.Interior.PatternColorIndex;
-                                            vis.OriginalPatternColor = (double)cell.Interior.PatternColor;
-                                            vis.OriginalPatternTintAndShade = cell.Interior.PatternTintAndShade;
+                                            var interior = cell.Interior;
+                                            vis.OriginalColorIndex = Convert.ToDouble(interior.ColorIndex);
+                                            vis.OriginalColor = Convert.ToDouble(interior.Color);
+
+                                            vis.OriginalPattern = (Excel.XlPattern)interior.Pattern;
+                                            vis.OriginalPatternColorIndex = Convert.ToDouble(interior.PatternColorIndex);
+                                            vis.OriginalPatternColor = Convert.ToDouble(interior.PatternColor);
+                                            vis.OriginalPatternTintAndShade = interior.PatternTintAndShade;
                                         }
                                         catch { }
 
@@ -2257,11 +2290,38 @@ namespace XQLite.AddIn
                             {
                                 cell.Borders.LineStyle = Excel.XlLineStyle.xlLineStyleNone;
 
-                                // ★ 배경색 복원 로직 추가
-                                if (vis.OriginalColor is double dColor)
+                                // ★ 배경색 + 패턴 복원 로직
+                                try
                                 {
-                                    cell.Interior.Color = dColor;
+                                    var interior = cell.Interior;
+
+                                    // 1) 채우기색 복원
+                                    if (vis.OriginalColorIndex == (double)Excel.XlColorIndex.xlColorIndexNone)
+                                    {
+                                        interior.ColorIndex = Excel.XlColorIndex.xlColorIndexNone;
+                                    }
+                                    else
+                                    {
+                                        try { interior.ColorIndex = (Excel.XlColorIndex)vis.OriginalColorIndex; } catch { }
+                                        try { interior.Color = vis.OriginalColor; } catch { }
+                                    }
+
+                                    // 2) 패턴 복원
+                                    interior.Pattern = vis.OriginalPattern;
+
+                                    if (vis.OriginalPattern == Excel.XlPattern.xlPatternNone)
+                                    {
+                                        try { interior.PatternColorIndex = Excel.XlColorIndex.xlColorIndexAutomatic; } catch { }
+                                    }
+                                    else
+                                    {
+                                        try { interior.PatternColorIndex = (Excel.XlColorIndex)vis.OriginalPatternColorIndex; } catch { }
+                                        try { interior.PatternColor = vis.OriginalPatternColor; } catch { }
+                                        try { interior.PatternTintAndShade = vis.OriginalPatternTintAndShade; } catch { }
+                                    }
                                 }
+                                catch { }
+
 
                                 if (vis.OriginalPattern != Excel.XlPattern.xlPatternNone)
                                 {
