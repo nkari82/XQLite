@@ -1250,13 +1250,23 @@ const resolvers = {
               errors.push(`table ${g.table} has non-integer primary key; cannot auto-assign`);
               continue;
             }
+
             const infoIns = bundle.db.prepare(`INSERT INTO ${escapeIdent(g.table)} DEFAULT VALUES`).run();
             const newId = Number(infoIns.lastInsertRowid);
             if (hasRealEdit && cols.length > 0) {
-              const sets = cols.map(c => `${escapeIdent(c)}=@${c}`).join(', ');
-              const param = { ...kv, id: newId };
-              bundle.db.prepare(`UPDATE ${escapeIdent(g.table)} SET ${sets} WHERE id=@id`).run(param);
+              const param: any = { id: newId };
+              const setClauses: string[] = [];
+              cols.forEach((c, idx) => {
+                const pname = `p${idx}`;
+                setClauses.push(`${escapeIdent(c)}=@${pname}`);
+                param[pname] = kv[c];
+              });
+              const sets = setClauses.join(', ');
+              bundle.db
+                .prepare(`UPDATE ${escapeIdent(g.table)} SET ${sets} WHERE id=@id`)
+                .run(param);
             }
+
             bundle.stmts.auditInsert.run({
               ts, user: 'excel', table_name: g.table, row_key: String(newId),
               column: hasRealEdit ? '(new)' : '(alloc)', old_value: null, new_value: null, row_version: rv,
@@ -1272,21 +1282,36 @@ const resolvers = {
             if (!hasRealEdit) continue;
           } else {
             const rowKeyCoerced = coercePkValue(pkType, g.row_key);
-
             const before = bundle.stmts.selectRowByPk(g.table, pk, rowKeyCoerced) ?? null;
+
             if (before) {
               if (cols.length > 0) {
-                const sets = cols.map(c => `${escapeIdent(c)}=@${c}`).join(', ');
-                const param = { ...kv, pk: rowKeyCoerced };
-                bundle.db.prepare(`UPDATE ${escapeIdent(g.table)} SET ${sets} WHERE ${escapeIdent(pk)}=@pk`).run(param);
+                const param: any = { pk: rowKeyCoerced };
+                const setClauses: string[] = [];
+                cols.forEach((c, idx) => {
+                  const pname = `p${idx}`;
+                  setClauses.push(`${escapeIdent(c)}=@${pname}`);
+                  param[pname] = kv[c];
+                });
+                const sets = setClauses.join(', ');
+                bundle.db
+                  .prepare(`UPDATE ${escapeIdent(g.table)} SET ${sets} WHERE ${escapeIdent(pk)}=@pk`)
+                  .run(param);
               }
             } else {
               const allCols = [pk, ...cols];
-              const placeholders = allCols.map(c => `@${c}`).join(', ');
-              const p: any = { [pk]: rowKeyCoerced };
-              for (const c of cols) p[c] = kv[c];
-              bundle.db.prepare(`INSERT INTO ${escapeIdent(g.table)}(${allCols.map(escapeIdent).join(', ')}) VALUES(${placeholders})`).run(p);
+              const placeholders: string[] = [];
+              const param: any = { [pk]: rowKeyCoerced };
+              allCols.forEach((c, idx) => {
+                const pname = `p${idx}`;
+                placeholders.push(`@${pname}`);
+                param[pname] = (c === pk) ? rowKeyCoerced : kv[c];
+              });
+              bundle.db
+                .prepare(`INSERT INTO ${escapeIdent(g.table)}(${allCols.map(escapeIdent).join(', ')}) VALUES(${placeholders.join(', ')})`)
+                .run(param);
             }
+
             for (const c of cols) {
               const oldVal = before ? (before[c] != null ? String(before[c]) : null) : null;
               const newVal = kv[c] != null ? String(kv[c]) : null;
@@ -1295,6 +1320,7 @@ const resolvers = {
                 column: c, old_value: oldVal, new_value: newVal, row_version: rv,
               });
             }
+
             bundle.stmts.insertEvent.run({
               row_version: rv, ts, table_name: g.table, row_key: String(rowKeyCoerced), deleted: 0, cells: JSON.stringify(kv),
             });
@@ -1409,9 +1435,17 @@ const resolvers = {
             const newId = Number(infoIns.lastInsertRowid);
 
             if (hasAnyUserValue && cols.length > 0) {
-              const sets = cols.map(c => `${escapeIdent(c)}=@${c}`).join(', ');
-              const param = { ...kv, id: newId };
-              bundle.db.prepare(`UPDATE ${escapeIdent(args.table)} SET ${sets} WHERE id=@id`).run(param);
+              const param: any = { id: newId };
+              const setClauses: string[] = [];
+              cols.forEach((c, idx) => {
+                const pname = `p${idx}`;
+                setClauses.push(`${escapeIdent(c)}=@${pname}`);
+                param[pname] = kv[c];
+              });
+              const sets = setClauses.join(', ');
+              bundle.db
+                .prepare(`UPDATE ${escapeIdent(args.table)} SET ${sets} WHERE id=@id`)
+                .run(param);
             }
 
             bundle.stmts.auditInsert.run({
@@ -1432,16 +1466,30 @@ const resolvers = {
 
             if (before) {
               if (cols.length > 0) {
-                const sets = cols.map(c => `${escapeIdent(c)}=@${c}`).join(', ');
-                const param = { ...kv, pk: row_key };
-                bundle.db.prepare(`UPDATE ${escapeIdent(args.table)} SET ${sets} WHERE ${escapeIdent(pk)}=@pk`).run(param);
+                const param: any = { pk: row_key };
+                const setClauses: string[] = [];
+                cols.forEach((c, idx) => {
+                  const pname = `p${idx}`;
+                  setClauses.push(`${escapeIdent(c)}=@${pname}`);
+                  param[pname] = kv[c];
+                });
+                const sets = setClauses.join(', ');
+                bundle.db
+                  .prepare(`UPDATE ${escapeIdent(args.table)} SET ${sets} WHERE ${escapeIdent(pk)}=@pk`)
+                  .run(param);
               }
             } else {
               const allCols = [pk, ...cols];
-              const placeholders = allCols.map(c => `@${c}`).join(', ');
-              const p: any = { [pk]: row_key };
-              for (const c of cols) p[c] = kv[c];
-              bundle.db.prepare(`INSERT INTO ${escapeIdent(args.table)}(${allCols.map(escapeIdent).join(', ')}) VALUES(${placeholders})`).run(p);
+              const placeholders: string[] = [];
+              const param: any = { [pk]: row_key };
+              allCols.forEach((c, idx) => {
+                const pname = `p${idx}`;
+                placeholders.push(`@${pname}`);
+                param[pname] = (c === pk) ? row_key : kv[c];
+              });
+              bundle.db
+                .prepare(`INSERT INTO ${escapeIdent(args.table)}(${allCols.map(escapeIdent).join(', ')}) VALUES(${placeholders.join(', ')})`)
+                .run(param);
             }
 
             for (const c of cols) {
