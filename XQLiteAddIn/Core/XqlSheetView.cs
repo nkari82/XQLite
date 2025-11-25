@@ -2305,7 +2305,25 @@ namespace XQLite.AddIn
                 {
                     string sheetName = ws.Name;
                     try { ws.Unprotect(Type.Missing); } catch { }
-                    try { ws.Shapes.Item(TooltipShapeName).Delete(); } catch { }
+                    // [FIX] ws.Shapes.Item(...) 접근 시 발생하는 오류를 피하기 위해
+                    // ws.Shapes 컬렉션을 확인하여 해당 이름의 도형이 있을 경우에만 Delete를 시도합니다.
+                    try
+                    {
+                        bool found = false;
+                        foreach (Excel.Shape shape in ws.Shapes)
+                        {
+                            if (string.Equals(shape.Name, TooltipShapeName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (found)
+                        {
+                            ws.Shapes.Item(TooltipShapeName).Delete();
+                        }
+                    }
+                    catch { } // 안전장치: 혹시 모를 COM 예외를 무시
 
                     if (_lastLockVisualsBySheet.TryGetValue(sheetName, out var visuals) && visuals != null)
                     {
