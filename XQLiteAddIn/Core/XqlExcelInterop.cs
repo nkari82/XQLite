@@ -256,6 +256,14 @@ namespace XQLite.AddIn
                             map[clientRowKey] = r;
                             rows.Add(obj);
                         }
+                        else
+                        {
+                            // Case 2: ID가 있는 기존 행 -> 서버로 보내서 Upsert (INSERT OR UPDATE)
+                            // [FIX] 기존에는 이 부분이 빠져있어서 동기화가 안 되었음.
+                            // ID를 명시적으로 포함시켜야 서버가 해당 행을 찾아 업데이트함.
+                            obj[keyName] = idVal is DateTime dtKey ? dtKey : idVal;
+                            rows.Add(obj);
+                        }
                     }
 
                     int keyAbsCol = header.Value.Column + keyIdx1 - 1;
@@ -545,7 +553,10 @@ namespace XQLite.AddIn
 
             if (ws != null)
             {
-                _ = Cmd_SyncAsync();
+                if (XqlSheet.TryGetHeaderMarker(ws, out var hdr) && hdr != null)
+                {
+                    _ = Cmd_SyncAsync();
+                }
             }
 
             // 리본에 씽크 버튼 재평가를 요청합니다.
