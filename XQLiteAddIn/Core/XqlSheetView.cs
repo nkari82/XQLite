@@ -260,9 +260,9 @@ namespace XQLite.AddIn
                 var sheet = XqlAddIn.Sheet!;
                 var sm = sheet.GetOrCreateSheet(wsW.Value.Name);
                 var sb = new System.Text.StringBuilder();
-                var addr = headerW.Value.Address[true, true, Excel.XlReferenceStyle.xlA1, false];
+                var addr = headerW?.Value!.Address[true, true, Excel.XlReferenceStyle.xlA1, false];
                 sb.AppendLine($"{wsW.Value.Name}!{addr}");
-                sb.AppendLine($"Start: Col {XqlCommon.ColumnIndexToLetter(headerW.Value.Column)} ({headerW.Value.Column}), Row {headerW.Value.Row}  |  Data @ {headerW.Value.Row + 1}");
+                sb.AppendLine($"Start: Col {XqlCommon.ColumnIndexToLetter(headerW!.Value!.Column)} ({headerW.Value.Column}), Row {headerW.Value.Row}  |  Data @ {headerW.Value.Row + 1}");
                 sb.AppendLine();
 
                 int cols = 0;
@@ -1699,8 +1699,8 @@ namespace XQLite.AddIn
         {
             if (XqlSheet.TryGetHeaderMarker(ws, out var old))
             {
-                using var _ = SmartCom<Excel.Range>.Wrap(old);
-                if (!XqlSheet.IsSameRange(old, candidate)) XqlSheet.SetHeaderMarker(ws, candidate);
+                if (!XqlSheet.IsSameRange(old!, candidate)) 
+                    XqlSheet.SetHeaderMarker(ws, candidate);
             }
             else
             {
@@ -2138,7 +2138,7 @@ namespace XQLite.AddIn
 
                         if (!rangeByOwner.ContainsKey(ownerKey))
                         {
-                            rangeByOwner[ownerKey] = rngW.Detach();
+                            rangeByOwner[ownerKey] = rngW.Detach()!;
                         }
                         else
                         {

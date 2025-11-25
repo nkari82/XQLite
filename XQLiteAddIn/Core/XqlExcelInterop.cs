@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading.Tasks;
+using System.Windows.Forms;
 using static XQLite.AddIn.XqlCommon;
 using Excel = Microsoft.Office.Interop.Excel;
 
@@ -86,9 +87,6 @@ namespace XQLite.AddIn
 
             try { XqlAddIn.App!.EnableEvents = true; } catch { }
 
-            // 자동 푸시/풀 타이머 및 구독 활성화
-            try { _sync.Start(); } catch { }
-
             var events = (Excel.AppEvents_Event)XqlAddIn.App!;
 
             events.SheetChange += App_SheetChange;
@@ -132,19 +130,24 @@ namespace XQLite.AddIn
         public void Dispose() => Stop();
 
         // ===== Commit: Task 래핑 (async void 지양)
-        public void Cmd_CommitSync() => _ = Cmd_CommitSyncAsync();
+        public void Cmd_Sync() => _ = Cmd_SyncAsync(isAutoTrigger: false);
 
-        public async Task Cmd_CommitSyncAsync()
+        public async Task Cmd_SyncAsync(bool isAutoTrigger = false)
         {
             // 0) 먼저 프로그레시브 링 띄우기 (Excel UI 스레드에서)
-            await OnExcelThreadAsync(() =>
+            // 0) UI 피드백 (수동일 때만 링 표시)
+            if (!isAutoTrigger)
             {
-                XqlSyncProgressForm.ShowSingleton();
-                return 0;
-            }).ConfigureAwait(false);
+                await OnExcelThreadAsync(() => { XqlSyncProgressForm.ShowSingleton(); return 0; }).ConfigureAwait(false);
+            }
 
+            bool success = false;
             try
             {
+                if (!isAutoTrigger) // 수동 클릭일 때만 수행 (자동 오픈 시에는 기존 시트만 처리)
+                {
+                }
+
                 var renamePairs = new List<(string oldTable, string newTable, string sheetName)>();
 
                 // (A) 워크북 전체 시트에서 테이블명/시트명 차이 감지
@@ -357,33 +360,27 @@ namespace XQLite.AddIn
 
                 // Pull 이후 한 번 더 스키마 정합성 확인 (이때도 DROP 은 보수적으로 동작)
                 await EnsureActiveSheetSchema().ConfigureAwait(false);
+
+                success = true;
             }
             catch (Exception ex)
             {
-                XqlLog.Warn("CommitSmart failed: " + ex.Message);
+                XqlLog.Warn("Sync failed: " + ex.Message);
+                if (!isAutoTrigger) MessageBox.Show("Sync 실패: " + ex.Message, "XQLite");
             }
             finally
             {
-                // UI에서 링 내려주기
-                try
+                // [Req 2, 3] Sync 성공 시 타이머 가동
+                if (success)
                 {
-                    await OnExcelThreadAsync(() =>
-                    {
-                        XqlSyncProgressForm.HideSingleton();
-                        return 0;
-                    }).ConfigureAwait(false);
+                    _sync.Start();
                 }
-                catch
+
+                if (!isAutoTrigger)
                 {
-                    // 무시
+                    await OnExcelThreadAsync(() => { XqlSyncProgressForm.HideSingleton(); return 0; }).ConfigureAwait(false);
                 }
             }
-        }
-
-        public async void Cmd_PullOnly()
-        {
-            try { await _sync.PullSince(null); }
-            catch (Exception ex) { XqlLog.Warn("PullOnly failed: " + ex.Message); }
         }
 
         public void Cmd_RecoverFromExcel() { var _ = _backup.RecoverFromExcel(); }
@@ -469,12 +466,22 @@ namespace XQLite.AddIn
 
                     // 워크북이 막 열려서 화면에 올라온 첫 순간에는
                     // SheetActivate 이벤트가 안 들어올 수 있으므로,
-                    // 여기서 ActiveSheet 기준으로 초기 Pull 을 한 번 시도한다.
+                    // 여기서 메타헤더가 있는 ActiveSheet 기준으로 초기 Sync 을 한 번 시도한다.
                     try
                     {
                         var activeWs = wb.ActiveSheet as Excel.Worksheet;
                         if (activeWs != null)
-                            TryKickoffInitialPullForWorkbookAndSheet(activeWs);
+                        {
+                            if (XqlSheet.TryGetHeaderMarker(activeWs, out var hdr) && hdr != null)
+                            {
+                                var sm = XqlAddIn.Sheet?.GetOrCreateSheet(activeWs.Name);
+                                if (sm != null)
+                                {
+                                    // Fire and forget but on UI thread context if needed
+                                    _ = Cmd_SyncAsync(isAutoTrigger: true);
+                                }
+                            }
+                        }
                     }
                     catch { }
                 }
@@ -538,81 +545,13 @@ namespace XQLite.AddIn
 
             if (ws != null)
             {
-                // 시트가 실제로 화면에 활성화된 시점에서
-                // 이 워크북에 대해 한 번만 (딜레이 후) 초기 Pull을 수행한다.
-                TryKickoffInitialPullForWorkbookAndSheet(ws);
+                _ = Cmd_SyncAsync();
             }
 
             // 리본에 씽크 버튼 재평가를 요청합니다.
             try { RequestReevalSync?.Invoke(); } catch { }
         }
 
-        /// <summary>
-        /// 특정 워크북/시트에 대해, 프로세스 생애 동안 단 한 번만
-        /// (약간의 딜레이 후, 아직도 같은 워크북/시트일 때만) PullSince(null)을 비동기로 호출.
-        /// </summary>
-        private void TryKickoffInitialPullForWorkbookAndSheet(Excel.Worksheet wsAtActivate)
-        {
-            try
-            {
-                // 워크북 추출
-                using var wbW = SmartCom<Excel.Workbook>.Wrap(wsAtActivate.Parent as Excel.Workbook);
-                var wb = wbW?.Value;
-                if (wb == null) return;
-
-                var full = wb.FullName;
-                if (string.IsNullOrEmpty(full)) return;
-
-                var proj = XqlConfig.Project ?? "default";
-                var wbKey = $"{proj}::{full}";
-
-                lock (_initialPullLock)
-                {
-                    if (_initialPullDoneForWorkbook.Contains(wbKey))
-                        return;
-
-                    _initialPullDoneForWorkbook.Add(wbKey);
-                }
-
-                // 호출 시점의 시트 이름 캡처
-                var sheetNameAtActivate = wsAtActivate.Name;
-
-                // 딜레이 후, 여전히 같은 워크북/시트 위에 있을 때만 초기 Pull 실행
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await Task.Delay(300).ConfigureAwait(false);
-
-                        bool stillSameSheet = await OnExcelThreadAsync(() =>
-                        {
-                            using var wbW2 = SmartCom<Excel.Workbook>.Wrap(XqlAddIn.App!.ActiveWorkbook);
-                            var wb2 = wbW2?.Value;
-                            if (wb2 == null) return false;
-                            if (!string.Equals(wb2.FullName, full, StringComparison.OrdinalIgnoreCase))
-                                return false;
-
-                            using var wsActiveW = SmartCom<Excel.Worksheet>.Wrap(XqlAddIn.App!.ActiveSheet as Excel.Worksheet);
-                            var wsActive = wsActiveW?.Value;
-                            if (wsActive == null) return false;
-
-                            return string.Equals(wsActive.Name, sheetNameAtActivate, StringComparison.OrdinalIgnoreCase);
-                        }).ConfigureAwait(false);
-
-                        if (!stillSameSheet) return;
-
-                        await _sync.PullSince(null).ConfigureAwait(false);
-                    }
-                    catch (Exception ex)
-                    {
-                        XqlLog.Warn("InitialPull (delayed) failed: " + ex.Message);
-                    }
-                });
-            }
-            catch
-            {
-            }
-        }
 
         private void App_WorkbookNewSheet(Excel.Workbook Wb, object Sh)
         {
@@ -1102,7 +1041,7 @@ namespace XQLite.AddIn
             bool likelySame =
                 meta.Columns.Values.Any(ct =>
                     !string.IsNullOrWhiteSpace(ct.Name) &&
-                    ct.Name.Equals(from, StringComparison.OrdinalIgnoreCase));
+                    ct.Name!.Equals(from, StringComparison.OrdinalIgnoreCase));
 
             if (!likelySame)
             {

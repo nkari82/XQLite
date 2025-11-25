@@ -1437,7 +1437,7 @@ namespace XQLite.AddIn
                 // 3) 이름관리자 헤더마커도 최신 시트명으로 재설정(안전)
                 if (ws?.Value != null && TryGetHeaderMarker(ws.Value, out var hdr))
                 {
-                    try { SetHeaderMarker(ws.Value, hdr); } catch { }
+                    try { SetHeaderMarker(ws.Value, hdr!); } catch { }
                 }
             }
             catch (Exception ex)

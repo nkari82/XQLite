@@ -59,35 +59,41 @@ namespace XQLite.AddIn
             _pullTimer = new Timer(OnPullTimer, null, Timeout.Infinite, Timeout.Infinite);
         }
 
+        /// <summary>
+        /// Sync 성공 시 호출되어 주기적 Push/Pull 타이머를 가동함.
+        /// </summary>
         public void Start()
         {
             if (_disposed || _started) return;
-            _started = true;
+            lock (_gate)
+            {
+                if (_started) return;
+                _started = true;
 
-            _cts = new CancellationTokenSource();
+                _cts = new CancellationTokenSource();
 
-            // 서버 구독 시작 (subscription 기반 서버 푸시 처리)
-            _backend.StartSubscription(OnServerEvent, MaxRowVersion);
+                _pushTimer?.Change(_pushIntervalMs, _pushIntervalMs);
+                _pullTimer?.Change(_pullIntervalMs, _pullIntervalMs);
 
-            // 주기적인 Push/Pull 타이머 시작
-            _pushTimer?.Change(_pushIntervalMs, _pushIntervalMs);
-            _pullTimer?.Change(_pullIntervalMs, _pullIntervalMs);
-
-            // ❌ 여기서 초기 PullSince(0)를 직접 호출하지 않는다.
-            //    최초 풀은 "시트가 실제로 활성화될 때" XqlExcelInterop.App_SheetActivate 에서 1회 트리거한다.
+                // 서버 구독 시작 (실시간 이벤트 수신 대기)
+                _backend.StartSubscription(OnServerEvent, MaxRowVersion);
+            }
         }
 
         public void Stop()
         {
             if (!_started) return;
-            _started = false;
+            lock (_gate)
+            {
+                _started = false;
+                try { _cts.Cancel(); } catch { }
 
-            try { _cts.Cancel(); } catch { }
+                // 타이머 정지
+                try { _pushTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+                try { _pullTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
 
-            try { _pushTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
-            try { _pullTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
-
-            try { _backend.StopSubscription(); } catch { }
+                try { _backend.StopSubscription(); } catch { }
+            }
         }
 
         public void Dispose()
@@ -427,6 +433,7 @@ namespace XQLite.AddIn
         private readonly System.Threading.Timer? _pushTimer = null;
         private readonly System.Threading.Timer? _pullTimer = null;
 
+        private object _gate = new object();
         private volatile bool _started;
         private volatile bool _disposed;
 

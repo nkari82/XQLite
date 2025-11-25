@@ -244,7 +244,7 @@ namespace XQLite.AddIn
         // ▼ 새로운 Sync 버튼 동작: 기존 Cmd_CommitSync (Commit+Pull) 호출
         public void OnSync(IRibbonControl _)
         {
-            try { XqlAddIn.ExcelInterop?.Cmd_CommitSync(); }
+            try { XqlAddIn.ExcelInterop?.Cmd_Sync(); }
             catch (Exception ex) { MessageBox.Show("Sync 실패: " + ex.Message, "XQLite"); }
             finally { SafeReevalSync(); }
         }
