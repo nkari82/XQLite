@@ -6,13 +6,15 @@
 using GraphQL;
 using GraphQL.Client.Http;
 using GraphQL.Client.Serializer.Newtonsoft;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using Newtonsoft.Json.Serialization;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reactive.Linq; // Subscribe(Action,Action,Action) 확장 사용
 using System.Threading;
 using System.Threading.Tasks;
-using System.Reactive.Linq; // Subscribe(Action,Action,Action) 확장 사용
 using static XQLite.AddIn.XqlCommon;
 
 namespace XQLite.AddIn
@@ -258,9 +260,27 @@ namespace XQLite.AddIn
             // project 헤더 고정
             var prj = string.IsNullOrWhiteSpace(project) ? "default" : project!.Trim();
 
+            var settings = new JsonSerializerSettings
+            {
+                ContractResolver = new DefaultContractResolver
+                {
+                    NamingStrategy = new CamelCaseNamingStrategy
+                    {
+                        // 핵심: Dictionary 키는 절대 변형하지 않음
+                        ProcessDictionaryKeys = false,
+
+                        // 다른 기능도 모두 허용
+                        OverrideSpecifiedNames = false,
+                        ProcessExtensionDataNames = false
+                    }
+                }
+            };
+
+            var jsonSerializer = new NewtonsoftJsonSerializer(settings);
+
             _http = new GraphQLHttpClient(
                 new GraphQLHttpClientOptions { EndPoint = httpUri },
-                new NewtonsoftJsonSerializer()
+                jsonSerializer
             );
 
             _ws = new GraphQLHttpClient(
@@ -275,7 +295,7 @@ namespace XQLite.AddIn
                             o.SetRequestHeader("x-api-key", apiKey);
                     }
                 },
-                new NewtonsoftJsonSerializer()
+                jsonSerializer
             );
 
             if (!string.IsNullOrWhiteSpace(apiKey))
