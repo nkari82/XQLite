@@ -1021,7 +1021,37 @@ namespace XQLite.AddIn
             return ValidationResult.Ok();
         }
 
-        internal static string HeaderNameOf(string sheetName) => $"_XQL_HDR_{sheetName}";
+        internal static string HeaderNameOf(string sheetName)
+        {
+            if (string.IsNullOrWhiteSpace(sheetName))
+                sheetName = "Sheet";
+
+            var sb = new System.Text.StringBuilder("_XQL_HDR_");
+
+            foreach (var ch in sheetName)
+            {
+                if (char.IsLetterOrDigit(ch) || ch == '_' || ch == '.')
+                {
+                    sb.Append(ch);
+                }
+                else if (char.IsWhiteSpace(ch))
+                {
+                    sb.Append('_');
+                }
+                else
+                {
+                    // 괄호, 하이픈, 기타 특수문자 등은 전부 언더바로 치환
+                    sb.Append('_');
+                }
+            }
+
+            // Name 은 숫자로 시작하면 안되므로, 보호용 접두사 한 번 더
+            var key = sb.ToString();
+            if (!char.IsLetter(key[0]) && key[0] != '_')
+                key = "_H_" + key;
+
+            return key;
+        }
 
         // === 안전한 RefersTo 해석기 (RefersToRange 접근 회피) ===
         private static bool TryResolveRefersTo(Excel.Workbook wb, string refersTo, out Excel.Range? range)
