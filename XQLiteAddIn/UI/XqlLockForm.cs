@@ -200,7 +200,9 @@ namespace XQLite.AddIn
                 var lo = rng.ListObject ?? XqlSheet.FindListObjectContaining(ws, rng);
                 if (lo?.HeaderRowRange == null) return null;
 
-                var (header, headers) = XqlSheet.GetHeaderAndNames(ws);
+                if (!XqlSheet.TryGetHeaderMarker(ws!, out var header, out var headers))
+                    return null;
+
                 int colIndex = rng.Column - lo.HeaderRowRange.Column; // 0-base
                 if (colIndex < 0 || colIndex >= headers.Count) return null;
 

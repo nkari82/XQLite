@@ -302,10 +302,9 @@ namespace XQLite.AddIn
 
                         if (!hasHeader)
                         {
-                            var hdr = XqlSheet.GetHeaderRange(wsW.Value!);
-                            if (hdr != null)
+                            if (XqlSheet.TryGetHeaderMarker(wsW.Value!, out var hdr))
                             {
-                                hRow = hdr.Row;
+                                hRow = hdr!.Row;
                                 hCol = hdr.Column;
                                 hCols = hdr.Columns.Count;
                                 tableName = XqlTableNameMap.Map(sheetName, sheetName);
@@ -444,10 +443,9 @@ namespace XQLite.AddIn
 
                         if (!hasHeader)
                         {
-                            var hdr = XqlSheet.GetHeaderRange(wsW.Value!);
-                            if (hdr != null)
+                            if (XqlSheet.TryGetHeaderMarker(wsW.Value, out var hdr))
                             {
-                                hRow = hdr.Row;
+                                hRow = hdr!.Row;
                                 hCol = hdr.Column;
                                 hCols = hdr.Columns.Count;
                                 tableName = XqlTableNameMap.Map(sheetName, sheetName);

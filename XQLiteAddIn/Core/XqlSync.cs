@@ -326,10 +326,9 @@ namespace XQLite.AddIn
                     var key = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn!;
                     bool needs = XqlSheet.NeedsBootstrap(wsW.Value);
 
-                    bool managed = XqlSheet.TryGetHeaderMarker(wsW.Value, out _);
+                    bool managed = XqlSheet.TryGetHeaderMarker(wsW.Value, out var hdr, out var names0);
                     if (!managed)
                     {
-                        var (hdr, names0) = XqlSheet.GetHeaderAndNames(wsW.Value);
                         managed = hdr != null && (names0?.Count ?? 0) > 0 && !XqlSheet.IsFallbackLetterHeader(hdr);
                     }
 
@@ -1049,8 +1048,8 @@ namespace XQLite.AddIn
 
                     if (wsW?.Value == null) return 0;
 
-                    var (hdrRange, names0) = XqlSheet.GetHeaderAndNames(wsW.Value);
-                    using var hdr = SmartCom<Excel.Range>.Wrap(hdrRange ?? XqlSheet.GetHeaderRange(wsW.Value));
+                    XqlSheet.TryGetHeaderMarker(wsW.Value, out var hdrRange, out var names0);
+                    using var hdr = SmartCom<Excel.Range>.Wrap(hdrRange ?? null);
                     if (hdr?.Value == null) return 0;
 
                     bool same = names0.Count == ordered.Count &&
@@ -1117,8 +1116,8 @@ namespace XQLite.AddIn
 
                 using var batch = new ExcelBatchScope();
 
-                var (hdrRange, _) = XqlSheet.GetHeaderAndNames(wsW.Value);
-                using var hdr = SmartCom<Excel.Range>.Wrap(hdrRange ?? XqlSheet.GetHeaderRange(wsW.Value));
+                XqlSheet.TryGetHeaderMarker(wsW.Value, out var hdrRange);
+                using var hdr = SmartCom<Excel.Range>.Wrap(hdrRange ?? null);
                 if (hdr?.Value == null) return 0;
 
                 int firstDataRow = hdr.Value.Row + 1;

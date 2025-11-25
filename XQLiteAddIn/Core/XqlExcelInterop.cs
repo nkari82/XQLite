@@ -761,7 +761,7 @@ namespace XQLite.AddIn
         private static (Excel.Range? header, Excel.Range? data, Excel.ListObject? lo) ResolveHeaderAndData(Excel.Worksheet sh)
         {
             var header = XqlSheetView.ResolveHeader(sh, null, XqlAddIn.Sheet!)
-                         ?? (XqlSheet.TryGetHeaderMarker(sh, out var mk) ? mk : XqlSheet.GetHeaderRange(sh));
+                         ?? (XqlSheet.TryGetHeaderMarker(sh, out var mk) ? mk : null);
             if (header == null) return (null, null, null);
 
             var lo = XqlSheet.FindListObjectContaining(sh, header);
@@ -796,8 +796,12 @@ namespace XQLite.AddIn
 
                 var sm = _sheet.GetOrCreateSheet(ws.Value.Name);
 
-                var (hdr, names0) = XqlSheet.GetHeaderAndNames(ws.Value);
-                using var header = SmartCom<Excel.Range>.Wrap(hdr);
+                if (!XqlSheet.TryGetHeaderMarker(ws.Value, out var hdrRange, out var names0))
+                    return result;
+
+                if (hdrRange == null || names0 == null) return result;
+
+                using var header = SmartCom<Excel.Range>.Wrap(hdrRange);
                 if (header?.Value == null || names0 is not { Count: > 0 }) return result;
 
                 var normalizedHeader = NormalizeHeaderNamesWithLetters(header.Value, names0);

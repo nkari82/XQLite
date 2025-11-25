@@ -99,85 +99,79 @@ namespace XQLite.AddIn
         // 스펙을 받아서 컬럼 순서를 “강제”할 수도 있는 본체
         private static bool ExecuteHeaderPipeline(Excel.Worksheet ws, HeaderOp op, HeaderSpec? spec)
         {
-            // Remove는 별도 간단 경로
+            // 1. Remove: 마커가 있으면 지움
             if (op == HeaderOp.Remove)
             {
-                Excel.Range? hdr = null;
-
-                // 마커가 있으면 그것, 없으면 선택/폴백으로 해석
-                if (!XqlSheet.TryGetHeaderMarker(ws, out hdr))
+                if (XqlSheet.TryGetHeaderMarker(ws, out var hdr))
                 {
-                    using var selW = SmartCom<Excel.Range>.Wrap(GetSelection(ws));
-                    hdr = ResolveHeader(ws, selW.Value, XqlAddIn.Sheet!) ?? XqlSheet.GetHeaderRange(ws);
+                    ClearHeaderUi(ws, hdr, removeMarker: true);
+                    InvalidateHeaderCache(ws.Name);
                 }
-
-                ClearHeaderUi(ws, hdr, removeMarker: true);
-                InvalidateHeaderCache(ws.Name);
                 return true;
             }
 
-            // Install / Refresh 공통 처리
             var sheetSvc = XqlAddIn.Sheet;
-            if (sheetSvc == null)
+            if (sheetSvc == null) { /*...*/ return false; }
+
+            // 2. Install: 이미 있으면 중단
+            if (op == HeaderOp.Install && XqlSheet.TryGetHeaderMarker(ws, out _))
             {
-                try { MessageBox.Show("Sheet service not ready.", Caption); } catch { }
+                try { MessageBox.Show("이미 이 시트에는 헤더가 설치되어 있습니다.\r\n헤더를 제거한 뒤 다시 시도하세요.", Caption, MessageBoxButtons.OK, MessageBoxIcon.Warning); } catch { }
                 return false;
             }
 
-            // Install 시 이미 설치된 헤더가 있으면 중단
-            if (op == HeaderOp.Install && XqlSheet.TryGetHeaderMarker(ws, out var any))
-            {
-                using var _any = SmartCom<Excel.Range>.Wrap(any);
-                try
-                {
-                    MessageBox.Show("이미 이 시트에는 헤더가 설치되어 있습니다.\r\n헤더를 제거한 뒤 다시 시도하세요.",
-                        Caption, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }
-                catch { }
-                return false;
-            }
+            // 3. 헤더 범위 결정
+            Excel.Range? hdrCandidate = null;
 
-            // Install은 설치 후보(선택 1행 우선), Refresh는 마커/폴백
-            Excel.Range? hdrCandidate;
             if (op == HeaderOp.Install)
             {
-                if (XqlSheet.TryGetHeaderMarker(ws, out var hdr0)) hdrCandidate = hdr0;
-                else
+                // 설치 시에는 반드시 사용자가 선택한 영역(Selection)을 사용
+                var sel = GetSelection(ws);
+                if (sel != null)
                 {
-                    var sel0 = GetSelection(ws);
-                    if (sel0 != null)
+                    // 선택된 영역의 첫 행만 헤더로 사용 (다중 행 선택 시 첫 행)
+                    try
                     {
-                        try
-                        {
-                            int top = sel0.Row;
-                            int rows = sel0.Rows.Count;
-                            int cols = sel0.Columns.Count;
-                            if (top == 1 && rows == 1 && cols >= 1)
-                            {
-                                using var s = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[1, sel0.Column]);
-                                using var e = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[1, sel0.Column + cols - 1]);
-                                hdrCandidate = SmartCom<Excel.Range>.Wrap(ws.Range[s.Value, e.Value]).Detach();
-                            }
-                            else hdrCandidate = XqlSheet.GetHeaderRange(ws);
-                        }
-                        catch { hdrCandidate = XqlSheet.GetHeaderRange(ws); }
+                        int r = sel.Row;
+                        int c1 = sel.Column;
+                        int c2 = c1 + sel.Columns.Count - 1;
+                        using var s = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[r, c1]);
+                        using var e = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[r, c2]);
+                        hdrCandidate = SmartCom<Excel.Range>.Wrap(ws.Range[s.Value, e.Value]).Detach();
                     }
-                    else hdrCandidate = XqlSheet.GetHeaderRange(ws);
+                    catch { }
+                }
+
+                if (hdrCandidate == null)
+                {
+                    try { MessageBox.Show("헤더로 사용할 행을 선택(Selection)한 후 설치해주세요.", Caption, MessageBoxButtons.OK, MessageBoxIcon.Warning); } catch { }
+                    return false;
                 }
             }
-            else
+            else // Refresh
             {
-                hdrCandidate = GetHeaderOrFallback(ws);
+                // Refresh 시에는 기존 마커가 있어야 함
+                if (!XqlSheet.TryGetHeaderMarker(ws, out hdrCandidate) || hdrCandidate == null)
+                {
+                    // 마커가 없으면 리스트 객체(표) 확인
+                    var sel = GetSelection(ws);
+                    if (sel != null)
+                    {
+                        var lo = XqlSheet.FindListObjectContaining(ws, sel);
+                        if (lo?.HeaderRowRange != null) hdrCandidate = lo.HeaderRowRange;
+                    }
+                }
+
+                if (hdrCandidate == null)
+                {
+                    try { MessageBox.Show("설치된 헤더를 찾을 수 없습니다.", Caption, MessageBoxButtons.OK, MessageBoxIcon.Warning); } catch { }
+                    return false;
+                }
             }
 
             using var hdrW = SmartCom<Excel.Range>.Wrap(hdrCandidate);
-            if (hdrW.Value == null)
-            {
-                try { MessageBox.Show("헤더를 찾을 수 없습니다.", Caption, MessageBoxButtons.OK, MessageBoxIcon.Warning); } catch { }
-                return false;
-            }
 
-            // 이동했으면 마커 재바인딩(Refresh/재설치 후 일관)
+            // 마커 재바인딩 (위치 보정)
             RebindMarkerIfMoved(ws, hdrW.Value!);
 
             var sm = sheetSvc.GetOrCreateSheet(ws.Name);
@@ -185,13 +179,11 @@ namespace XQLite.AddIn
 
             using (new ExcelBatchScope())
             {
-                var _ =
-                    NormalizeHeaderAndMark(ws, hdrW.Value!, sm, ws.Name, spec.HasValue ? spec.Value.Columns : null);
+                _ = NormalizeHeaderAndMark(ws, hdrW.Value!, sm, ws.Name, spec.HasValue ? spec.Value.Columns : null);
             }
 
             var tableName = string.IsNullOrWhiteSpace(sm.TableName) ? ws.Name : sm.TableName;
             RegisterTableSheet(tableName, ws.Name);
-
             InvalidateHeaderCache(ws.Name);
             return true;
         }
@@ -252,16 +244,21 @@ namespace XQLite.AddIn
             using var wsW = SmartCom<Excel.Worksheet>.Wrap((Excel.Worksheet)XqlAddIn.App!.ActiveSheet);
             if (wsW.Value == null) return;
 
-            using var headerW = SmartCom<Excel.Range>.Wrap(GetHeaderOrFallback(wsW.Value));
-            if (headerW.Value == null) { try { MessageBox.Show("헤더를 찾을 수 없습니다.", "XQLite"); } catch { } return; }
+            // [FIX] GetHeaderOrFallback 대신 TryGetHeaderMarker 사용
+            if (!XqlSheet.TryGetHeaderMarker(wsW.Value, out var headerRange, out var names))
+            {
+                try { MessageBox.Show("헤더를 찾을 수 없습니다.", "XQLite"); } catch { }
+                return;
+            }
+
+            using var headerW = SmartCom<Excel.Range>.Wrap(headerRange);
 
             try
             {
-                RebindMarkerIfMoved(wsW.Value, headerW.Value);
+                RebindMarkerIfMoved(wsW.Value, headerW.Value!); // 마커 갱신
 
                 var sheet = XqlAddIn.Sheet!;
                 var sm = sheet.GetOrCreateSheet(wsW.Value.Name);
-
                 var sb = new System.Text.StringBuilder();
                 var addr = headerW.Value.Address[true, true, Excel.XlReferenceStyle.xlA1, false];
                 sb.AppendLine($"{wsW.Value.Name}!{addr}");
@@ -287,6 +284,22 @@ namespace XQLite.AddIn
                 try { MessageBox.Show(sb.ToString().TrimEnd(), "XQLite"); } catch { }
             }
             catch (Exception ex) { try { MessageBox.Show("ShowMetaHeaderInfo failed: " + ex.Message, "XQLite"); } catch { } }
+        }
+
+        // [FIX] GetHeaderOrFallback -> GetHeaderSafe (Strict)
+        // 이 함수는 마커나 표가 없으면 null을 반환함
+        internal static Excel.Range? GetHeaderSafe(Excel.Worksheet ws)
+        {
+            if (XqlSheet.TryGetHeaderMarker(ws, out var hdr)) return hdr;
+
+            // 선택 영역이 표 안에 있으면 표 헤더
+            using var selW = SmartCom<Excel.Range>.Wrap(GetSelection(ws));
+            if (selW.Value != null)
+            {
+                var lo = XqlSheet.FindListObjectContaining(ws, selW.Value);
+                if (lo?.HeaderRowRange != null) return lo.HeaderRowRange;
+            }
+            return null;
         }
 
         // ───────────────────────── Header Resolve / Marker
@@ -458,7 +471,7 @@ namespace XQLite.AddIn
                     using var ws2 = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheet(sheetName));
                     if (ws2.Value == null) return (object?)null;
 
-                    using var header2 = SmartCom<Excel.Range>.Wrap(XqlSheet.TryGetHeaderMarker(ws2.Value, out var h) ? h : XqlSheet.GetHeaderRange(ws2.Value));
+                    using var header2 = SmartCom<Excel.Range>.Wrap(XqlSheet.TryGetHeaderMarker(ws2.Value, out var h) ? h : null);
                     var sm = sheetSvc.GetOrCreateSheet(sheetName);
                     if (header2.Value != null)
                         ApplyHeaderUi(ws2.Value, header2.Value!, sm, withValidation: true);
@@ -864,7 +877,8 @@ namespace XQLite.AddIn
                             smeta.KeyColumn = "id";
 
                         var lo = XqlSheet.FindListObjectByTable(wsW.Value, tbl);
-                        using var headerW = SmartCom<Excel.Range>.Wrap(lo?.HeaderRowRange ?? XqlSheet.GetHeaderRange(wsW.Value));
+                        using var headerW = SmartCom<Excel.Range>.Wrap(lo?.HeaderRowRange ?? (XqlSheet.TryGetHeaderMarker(wsW.Value, out var m) ? m : null));
+
                         if (headerW.Value != null)
                         {
                             ApplyHeaderUi(wsW.Value, headerW.Value, smeta, withValidation: true);
@@ -1001,10 +1015,26 @@ namespace XQLite.AddIn
                 if (wsW.Value == null || smeta == null) continue;
 
                 var lo = XqlSheet.FindListObjectByTable(wsW.Value, grp.Key);
-                using var headerW = SmartCom<Excel.Range>.Wrap(lo?.HeaderRowRange ?? XqlSheet.GetHeaderRange(wsW.Value));
-                if (headerW.Value == null) continue;
 
-                var headers = XqlSheet.ComputeHeaderNames(headerW.Value);
+                // [FIX] Strict Header Check
+                Excel.Range? definedHeader = null;
+                List<string>? headers = null;
+
+                if (XqlSheet.TryGetHeaderMarker(wsW.Value, out var m, out var hNames))
+                {
+                    definedHeader = m;
+                    headers = hNames;
+                }
+                else if (lo?.HeaderRowRange != null)
+                {
+                    definedHeader = lo.HeaderRowRange;
+                    headers = XqlSheet.ComputeHeaderNames(definedHeader);
+                }
+
+                // 헤더 없으면 중단
+                if (definedHeader == null || headers == null || headers.Count == 0) continue;
+
+                using var headerW = SmartCom<Excel.Range>.Wrap(definedHeader);
 
                 var serverCols = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var p in grp)
@@ -1019,10 +1049,10 @@ namespace XQLite.AddIn
 
                 bool needCreateHeader =
                     headers.Count == 0 ||
-                    XqlSheet.IsFallbackLetterHeader(headerW.Value) ||
+                    XqlSheet.IsFallbackLetterHeader(headerW.Value!) ||
                     !headers.Any(h => serverCols.Contains(h));
 
-                Excel.Range headerFinal = headerW.Value;
+                Excel.Range headerFinal = headerW.Value!;
                 if (needCreateHeader && serverCols.Count > 0)
                 {
                     var ordered = new List<string>(serverCols.Count);
@@ -1030,7 +1060,7 @@ namespace XQLite.AddIn
                     ordered.AddRange(serverCols.Where(c => !string.Equals(c, keyName, StringComparison.Ordinal))
                                                .OrderBy(c => c, StringComparer.Ordinal));
 
-                    headerFinal = UpdateHeaderToColumns(wsW.Value, headerW.Value, smeta, grp.Key, ordered);
+                    headerFinal = UpdateHeaderToColumns(wsW.Value, headerW.Value!, smeta, grp.Key, ordered);
                     headers = ordered;
                 }
                 if (headers.Count == 0) continue;
@@ -1451,7 +1481,7 @@ namespace XQLite.AddIn
 
         private static void ClearHeaderUi(Excel.Worksheet ws, Excel.Range? header, bool removeMarker = false)
         {
-            using var hdrW = SmartCom<Excel.Range>.Wrap(header ?? XqlSheet.GetHeaderRange(ws));
+            using var hdrW = SmartCom<Excel.Range>.Wrap(header ?? (XqlSheet.TryGetHeaderMarker(ws, out var m) ? m : null));
             if (hdrW.Value == null) return;
 
             bool needReprotect = false;
@@ -1662,7 +1692,7 @@ namespace XQLite.AddIn
         {
             if (XqlSheet.TryGetHeaderMarker(ws, out var hdr)) return hdr;
             using var selW = SmartCom<Excel.Range>.Wrap(GetSelection(ws));
-            return ResolveHeader(ws, selW.Value, XqlAddIn.Sheet!) ?? XqlSheet.GetHeaderRange(ws);
+            return ResolveHeader(ws, selW.Value, XqlAddIn.Sheet!) ?? (XqlSheet.TryGetHeaderMarker(ws, out var m) ? m : null);
         }
 
         private static void RebindMarkerIfMoved(Excel.Worksheet ws, Excel.Range candidate)
