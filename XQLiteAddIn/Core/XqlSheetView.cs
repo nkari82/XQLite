@@ -1,4 +1,5 @@
-﻿using ExcelDna.Integration;
+﻿//#define FIXME1
+using ExcelDna.Integration;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -1007,90 +1008,222 @@ namespace XQLite.AddIn
             return (newHeaderW.Detach()!, newNames);
         }
 
+        // XqlSheetView.cs 안에 있는 기존 InternalApplyCore 전체를 이걸로 교체
+
         private static void InternalApplyCore(IReadOnlyList<RowPatch> patches)
         {
-            foreach (var grp in patches.GroupBy(p => p.Table, StringComparer.Ordinal))
+            if (patches == null || patches.Count == 0) return;
+
+            // 여기서는 ExcelBatchScope를 만들지 않는다.
+            // 이미 ApplyPlanAndPatches 쪽에서 ExcelBatchScope로 감싸고 들어오는 경로가 있고,
+            // 다른 경로에서도 필요하면 바깥에서 감싸는 게 더 안전하다.
+
+            // 1) 테이블별로 그룹
+            foreach (var grp in patches.GroupBy(p => p.Table, StringComparer.OrdinalIgnoreCase))
             {
-                using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheetByTable(grp.Key, out var smeta));
-                if (wsW.Value == null || smeta == null) continue;
+                var tableName = grp.Key;
+                if (string.IsNullOrWhiteSpace(tableName)) continue;
 
-                var lo = XqlSheet.FindListObjectByTable(wsW.Value, grp.Key);
+                // 2) 워크시트 찾기 + 메타
+                using var wsW = SmartCom<Excel.Worksheet>.Wrap(
+                    XqlSheet.FindWorksheetByTable(tableName, out var smeta)
+                    ?? XqlSheet.FindWorksheet(tableName));
 
-                // [FIX] Strict Header Check
-                Excel.Range? definedHeader = null;
-                List<string>? headers = null;
+                var ws = wsW?.Value;
+                if (ws == null || smeta == null) continue;
 
-                if (XqlSheet.TryGetHeaderMarker(wsW.Value, out var m, out var hNames))
-                {
-                    definedHeader = m;
-                    headers = hNames;
-                }
-                else if (lo?.HeaderRowRange != null)
-                {
-                    definedHeader = lo.HeaderRowRange;
-                    headers = XqlSheet.ComputeHeaderNames(definedHeader);
-                }
+                // 3) 헤더 해석 (메타헤더 > ListObject 헤더)
+                if (!XqlSheet.TryGetHeaderMarker(ws, out var headerRange, out var headerNames))
+                    continue;
 
-                // 헤더 없으면 중단
-                if (definedHeader == null || headers == null || headers.Count == 0) continue;
+                using var headerW = SmartCom<Excel.Range>.Wrap(headerRange);
+                var header = headerW?.Value;
+                if (header == null || headerNames == null || headerNames.Count == 0)
+                    continue;
 
-                using var headerW = SmartCom<Excel.Range>.Wrap(definedHeader);
+                var keyName = string.IsNullOrWhiteSpace(smeta.KeyColumn) ? "id" : smeta.KeyColumn!;
 
-                var serverCols = new HashSet<string>(StringComparer.Ordinal);
+                // 3-1) 패치에서 실제로 사용되는 서버 컬럼 집합
+                var serverCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var p in grp)
                 {
                     if (p.Deleted || p.Cells == null) continue;
                     foreach (var k in p.Cells.Keys)
+                    {
                         if (!string.IsNullOrWhiteSpace(k))
                             serverCols.Add(k);
+                    }
                 }
-                var keyName = string.IsNullOrWhiteSpace(smeta.KeyColumn) ? "id" : smeta.KeyColumn!;
                 serverCols.Add(keyName);
 
+                // 3-2) 필요 시 헤더를 서버 컬럼 기준으로 재구성
+                //  - 기존 헤더가 폴백(A,B,C...) 이거나
+                //  - 서버 컬럼과 전혀 겹치지 않는 경우에만 재작성
                 bool needCreateHeader =
-                    headers.Count == 0 ||
-                    XqlSheet.IsFallbackLetterHeader(headerW.Value!) ||
-                    !headers.Any(h => serverCols.Contains(h));
+                    headerNames.Count == 0 ||
+                    XqlSheet.IsFallbackLetterHeader(header) ||
+                    !headerNames.Any(h => serverCols.Contains(h));
 
-                Excel.Range headerFinal = headerW.Value!;
+                Excel.Range effectiveHeader = header;
+                var effectiveNames = headerNames;
+
                 if (needCreateHeader && serverCols.Count > 0)
                 {
                     var ordered = new List<string>(serverCols.Count);
-                    if (serverCols.Contains(keyName)) ordered.Add(keyName);
-                    ordered.AddRange(serverCols.Where(c => !string.Equals(c, keyName, StringComparison.Ordinal))
-                                               .OrderBy(c => c, StringComparer.Ordinal));
+                    if (serverCols.Contains(keyName))
+                        ordered.Add(keyName);
 
-                    headerFinal = UpdateHeaderToColumns(wsW.Value, headerW.Value!, smeta, grp.Key, ordered);
-                    headers = ordered;
+                    ordered.AddRange(
+                        serverCols
+                            .Where(c => !string.Equals(c, keyName, StringComparison.OrdinalIgnoreCase))
+                            .OrderBy(c => c, StringComparer.OrdinalIgnoreCase)
+                    );
+
+                    effectiveHeader = UpdateHeaderToColumns(ws, header, smeta, tableName, ordered);
+                    effectiveNames = ordered;
                 }
-                if (headers.Count == 0) continue;
 
-                try { XqlAddIn.Sheet!.EnsureColumns(wsW.Value.Name, serverCols.ToArray()); } catch { }
+                if (effectiveNames.Count == 0)
+                    continue;
 
-                int keyIdx1 = XqlSheet.FindKeyColumnIndex(headers, smeta.KeyColumn);
-                int keyAbsCol = headerFinal.Column + keyIdx1 - 1;
-                int firstDataRow = headerFinal.Row + 1;
-
-                foreach (var patch in grp)
+                // 메타에도 컬럼 등록(컬럼 DROP 보호 로직 등에서 사용)
+                try
                 {
+                    XqlAddIn.Sheet!.EnsureColumns(ws.Name, serverCols.ToArray());
+                }
+                catch { }
+
+                // 4) 헤더 이름 -> 절대 열 인덱스 매핑
+                var colMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < effectiveNames.Count; i++)
+                {
+                    var name = (effectiveNames[i] ?? string.Empty).Trim();
+                    if (name.Length == 0) continue;
+                    colMap[name] = effectiveHeader.Column + i;
+                }
+
+                // 5) 키 컬럼 절대 인덱스
+                int keyIdx1 = XqlSheet.FindKeyColumnIndex(effectiveNames, keyName);
+                if (keyIdx1 <= 0) keyIdx1 = 1;
+                int keyAbsCol = effectiveHeader.Column + keyIdx1 - 1;
+
+                int headerRow = effectiveHeader.Row;
+                int firstDataRow = headerRow + 1;
+                int lastDataRow = XqlCommon.GetLastDataRowUnified(ws, effectiveHeader, firstDataRow, effectiveNames.Count);
+
+                // 6) 시트에 이미 있는 (row_key -> 엑셀 행번호) 맵을 한 번만 스캔해서 만든다.
+                var rowMap = new Dictionary<string, int>(StringComparer.Ordinal);
+                if (lastDataRow >= firstDataRow)
+                {
+                    Excel.Range? keyRange = null;
                     try
                     {
-                        int? row = XqlSheet.FindRowByKey(wsW.Value, firstDataRow, keyAbsCol, patch.RowKey);
-                        if (patch.Deleted)
+                        keyRange = ws.Range[
+                            ws.Cells[firstDataRow, keyAbsCol],
+                            ws.Cells[lastDataRow, keyAbsCol]
+                        ];
+
+                        var values = keyRange.Value2 as object[,];
+                        if (values != null)
                         {
-                            if (row.HasValue) SafeDeleteRow(wsW.Value, row.Value);
-                            continue;
+                            int rowCount = values.GetLength(0);
+                            for (int i = 1; i <= rowCount; i++)
+                            {
+                                var raw = values[i, 1];
+                                var rowKey = XqlCommon.Canonicalize(raw);
+                                if (string.IsNullOrWhiteSpace(rowKey)) continue;
+
+                                int excelRow = firstDataRow + i - 1;
+                                if (!rowMap.ContainsKey(rowKey))
+                                    rowMap[rowKey] = excelRow;
+                            }
                         }
-                        if (!row.HasValue) row = AppendNewRow(wsW.Value, firstDataRow, lo);
-
-                        ApplyCells(wsW.Value, row!.Value, headerFinal, headers, smeta, patch.Cells, (string)patch.RowKey);
+                        else
+                        {
+                            // 단일 셀 케이스 폴백
+                            var rowKey = XqlCommon.Canonicalize(keyRange.Value2);
+                            if (!string.IsNullOrWhiteSpace(rowKey))
+                                rowMap[rowKey!] = firstDataRow;
+                        }
                     }
-                    catch { /* per-row 안전 */ }
-
-#if true // #FIXME infinity loop
-                    try { ApplyHeaderUi(wsW.Value, headerFinal, smeta, withValidation: true); } catch { }
-#endif
+                    catch { }
+                    finally
+                    {
+                        if (keyRange != null) XqlCommon.ReleaseCom(keyRange);
+                    }
                 }
+
+                // 7) 같은 row_key 에 대해 마지막 패치만 적용 (서버에서 시간순으로 오지만 안전하게 last-wins)
+                var perRow = new Dictionary<string, RowPatch>(StringComparer.Ordinal);
+                foreach (var p in grp)
+                {
+                    var rowKey = (p.RowKey as string ?? string.Empty).Trim();
+                    if (rowKey.Length == 0) continue;
+                    perRow[rowKey] = p;
+                }
+
+                // 8) 행 단위로 실제 적용
+                foreach (var kv in perRow)
+                {
+                    var rowKey = kv.Key;
+                    var patch = kv.Value;
+
+                    // 8-1) 삭제 패치
+                    if (patch.Deleted)
+                    {
+                        if (rowMap.TryGetValue(rowKey, out var rowIdx))
+                        {
+                            try
+                            {
+                                var rowRange = ws.Range[
+                                    ws.Cells[rowIdx, effectiveHeader.Column],
+                                    ws.Cells[rowIdx, effectiveHeader.Column + effectiveNames.Count - 1]
+                                ];
+                                rowRange.ClearContents();
+                                XqlCommon.ReleaseCom(rowRange);
+                            }
+                            catch { }
+                        }
+                        continue;
+                    }
+
+                    // 8-2) 값이 하나도 없는 패치는 무시 (쓰레기 행 생성 방지)
+                    if (patch.Cells == null || patch.Cells.Count == 0)
+                        continue;
+
+                    bool hasNonEmptyValue = patch.Cells.Any(c =>
+                    {
+                        var v = c.Value;
+                        if (v == null) return false;
+                        if (v is string s && s.Length == 0) return false;
+                        return true;
+                    });
+                    if (!hasNonEmptyValue)
+                        continue;
+
+                    // 8-3) 해당 row_key 의 엑셀 행 찾기 / 없으면 테이블 끝에 새 행 추가
+                    if (!rowMap.TryGetValue(rowKey, out var targetRow))
+                    {
+                        targetRow = ++lastDataRow;
+                        rowMap[rowKey] = targetRow;
+
+                        // 키 셀 먼저 써준다.
+                        try
+                        {
+                            using var keyCell = SmartCom<Excel.Range>.Acquire(
+                                () => (Excel.Range)ws.Cells[targetRow, keyAbsCol]);
+                            keyCell.Value!.Value2 = rowKey;
+                        }
+                        catch { }
+                    }
+
+                    // 8-4) 컬럼별 값 적용
+                    ApplyCells(ws, effectiveHeader, effectiveNames, colMap, targetRow, keyAbsCol, keyName, patch.Cells);
+                }
+
+                // ⚠ 여기에서 더 이상 ApplyHeaderUi 를 호출하지 않는다.
+                //   - 스키마/헤더 관련 UI/Validation 은 ApplyPlanAndPatches(plan, patches) 쪽에서
+                //     "플랜이 있는 경우"에만 딱 한 번 적용한다.
             }
         }
 
@@ -1175,94 +1308,42 @@ namespace XQLite.AddIn
             return Math.Max(firstDataRow, last + 1);
         }
 
-        private static void ApplyCells(Excel.Worksheet ws, int row, Excel.Range header,
-                                       List<string> headers, XqlSheet.Meta meta, Dictionary<string, object?> cells,
-                                       string? rowKey)
+        private static void ApplyCells(
+            Excel.Worksheet ws,
+            Excel.Range header,
+            IList<string> headerNames,
+            Dictionary<string, int> colMap,
+            int rowIndex,
+            int keyAbsCol,
+            string keyName,
+            IReadOnlyDictionary<string, object?> cells)
         {
-            // 0) PK(id) 셀 선기입: rowKey 우선, 없으면 cells[key] 사용
-            try
+            if (cells == null || cells.Count == 0) return;
+
+            foreach (var kv in cells)
             {
-                string keyName = string.IsNullOrWhiteSpace(meta.KeyColumn) ? "id" : meta.KeyColumn!;
-                int keyIdx1 = XqlSheet.FindKeyColumnIndex(headers, keyName);
-                if (keyIdx1 > 0)
-                {
-                    int keyAbsCol = header.Column + keyIdx1 - 1;
-                    using var keyRg = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row, keyAbsCol]);
-                    if (keyRg.Value != null)
-                    {
-                        var cur = keyRg.Value.Value2;
-                        bool empty = cur == null || (cur is string s && string.IsNullOrWhiteSpace(s));
-                        object? v = rowKey;
-                        if (v == null && cells != null && cells.TryGetValue(keyName, out var fromCells)) v = fromCells;
+                var colName = (kv.Key ?? string.Empty).Trim();
+                if (colName.Length == 0) continue;
 
-                        if (empty && v != null)
-                        {
-                            // 숫자/날짜 등 형식 대응
-                            switch (v)
-                            {
-                                case bool b: keyRg.Value.Value2 = b; break;
-                                case long l: keyRg.Value.Value2 = (double)l; break;
-                                case int i: keyRg.Value.Value2 = (double)i; break;
-                                case double d: keyRg.Value.Value2 = d; break;
-                                case float f: keyRg.Value.Value2 = (double)f; break;
-                                case decimal m: keyRg.Value.Value2 = (double)m; break;
-                                case DateTime dt: keyRg.Value.Value2 = dt.ToOADate(); break;
-                                default: keyRg.Value.Value2 = Convert.ToString(v, CultureInfo.InvariantCulture); break;
-                            }
-                            XqlSheetView.MarkTouchedCell(keyRg.Value);
-                        }
-                    }
-                }
-            }
-            catch { /* ignore */ }
+                // 키 컬럼은 서버가 관리하므로 여기서는 건드리지 않는다.
+                if (colName.Equals(keyName, StringComparison.OrdinalIgnoreCase))
+                    continue;
 
-            // 1) 기존 로직: 나머지 칼럼 채우기
-            for (int c = 0; c < headers.Count; c++)
-            {
-                var colName = headers[c];
-                if (string.IsNullOrWhiteSpace(colName)) continue;
-
-                if (!meta.Columns.ContainsKey(colName))
-                {
-                    try
-                    {
-                        meta.SetColumn(colName, new XqlSheet.ColumnType
-                        {
-                            Kind = XqlSheet.ColumnKind.Text,
-                            Nullable = true
-                        });
-                    }
-                    catch { }
-                }
-
-                if (!cells!.TryGetValue(colName, out var val)) continue;
-
-                using var rg = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row, header.Column + c]);
-                if (rg.Value == null) continue;
+                if (!colMap.TryGetValue(colName, out var absCol))
+                    continue; // 현재 헤더에 없는 컬럼이면 스킵
 
                 try
                 {
-                    if (val == null) { rg.Value.Value2 = null; XqlSheetView.MarkTouchedCell(rg.Value); continue; }
+                    using var c = SmartCom<Excel.Range>.Acquire(
+                        () => (Excel.Range)ws.Cells[rowIndex, absCol]);
 
-                    switch (val)
-                    {
-                        case bool b: rg.Value.Value2 = b; break;
-                        case long l: rg.Value.Value2 = (double)l; break;
-                        case int i: rg.Value.Value2 = (double)i; break;
-                        case double d: rg.Value.Value2 = d; break;
-                        case float f: rg.Value.Value2 = (double)f; break;
-                        case decimal m: rg.Value.Value2 = (double)m; break;
-                        case DateTime dt: rg.Value.Value2 = dt.ToOADate(); break;
-                        default:
-                            rg.Value.Value2 = Convert.ToString(val, CultureInfo.InvariantCulture);
-                            break;
-                    }
-                    XqlSheetView.MarkTouchedCell(rg.Value);
+                    var v = kv.Value;
+                    if (v is DateTime dt)
+                        c.Value!.Value2 = dt;
+                    else
+                        c.Value!.Value2 = v ?? null;
                 }
-                catch (Exception ex)
-                {
-                    XqlLog.Error($"패치 적용 실패: {ex.Message}", ws.Name, rg.Value?.Address[false, false] ?? "");
-                }
+                catch { }
             }
         }
 
@@ -1676,7 +1757,7 @@ namespace XQLite.AddIn
             }
             finally
             {
-#if true // #FIXME infinity loop
+#if FIXME1 // #FIXME infinity loop
                 if (needReprotect && ws != null)
                     try
                     {
