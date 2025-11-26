@@ -1087,7 +1087,9 @@ namespace XQLite.AddIn
                     }
                     catch { /* per-row 안전 */ }
 
+#if true // #FIXME infinity loop
                     try { ApplyHeaderUi(wsW.Value, headerFinal, smeta, withValidation: true); } catch { }
+#endif
                 }
             }
         }
@@ -1674,6 +1676,7 @@ namespace XQLite.AddIn
             }
             finally
             {
+#if true // #FIXME infinity loop
                 if (needReprotect && ws != null)
                     try
                     {
@@ -1685,6 +1688,7 @@ namespace XQLite.AddIn
                             EnsureSheetProtectedUiOnly(ws);
                     }
                     catch { }
+#endif
             }
         }
 
