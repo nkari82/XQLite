@@ -26,10 +26,6 @@ namespace XQLite.AddIn
     internal sealed class XqlSync : IDisposable
     {
         // ========= Public (필드/속성/이벤트/생명주기/API) =========
-
-        public bool HasPendingEdits => !_pendingQueue.IsEmpty;
-        public int PendingCount => _pendingQueue.Count;
-
         public bool IsPulling => Volatile.Read(ref _pulling) == 1;
 
         /// <summary>Pull 시작/종료 알림(true=start, false=end)</summary>
@@ -38,8 +34,6 @@ namespace XQLite.AddIn
         public long MaxRowVersion => Interlocked.Read(ref _maxRowVersionGlobal);
 
         private long _lastGapPullSince = 0;
-
-        private readonly Dictionary<string, string?> _lastCommittedCellValue = new(StringComparer.Ordinal);
 
         private const int PENDING_JSON_MAX_BYTES = 2 * 1024 * 1024;
 
@@ -235,9 +229,6 @@ namespace XQLite.AddIn
             try { await FlushPendingsCore(processTableOpsFirst).ConfigureAwait(false); }
             finally { _pushSem.Release(); }
         }
-
-        /// <summary>이전 API 호환용 (SetCell 전용 플러시). 내부적으로 통합 플러시를 호출.</summary>
-        public void FlushUpsertsNow() => _ = FlushAllPendingsNowAsync(processTableOpsFirst: false);
 
         // ========= Pull (기존 로직 유지) =========
 
@@ -490,8 +481,6 @@ namespace XQLite.AddIn
         }
 
         private void SetLastSentValue(string key, string? val) => RememberPushed(key, val);
-
-        public bool TryDequeueConflict(out Conflict c) => _conflicts.TryDequeue(out c);
 
         public void InitPersistentState(string workbookFullName, string? project = null)
         {
@@ -769,21 +758,6 @@ namespace XQLite.AddIn
         {
             _conflicts.Enqueue(c);
             while (_conflicts.Count > CONFLICT_MAX) _conflicts.TryDequeue(out _);
-        }
-
-        private async Task<PullResult?> PullCore(long? sinceOverride = null)
-        {
-            if (!_started || _disposed) return null;
-            try
-            {
-                await PullSince(sinceOverride).ConfigureAwait(false);
-                return null;
-            }
-            catch (Exception ex)
-            {
-                PushConflict(Conflict.System("pull", ex.Message));
-                return null;
-            }
         }
 
         private async Task<int> FlushPendingsCore(bool processTableOpsFirst)
@@ -1097,11 +1071,6 @@ namespace XQLite.AddIn
                 if (hit != null) return hit;
             }
             return null;
-        }
-
-        public async Task FlushUpsertsNow(bool force = false)
-        {
-            await FlushAllPendingsNowAsync(processTableOpsFirst: false).ConfigureAwait(false);
         }
 
         private async Task ApplySnapshotToSheetAsync(string sheetName, string table, List<string> header, List<RowPatch> rows)

@@ -38,9 +38,6 @@ namespace XQLite.AddIn
         // sheetName → 마지막 잠금 스냅샷 서명(ResourceKey+Owner 기준)
         private static readonly Dictionary<string, string> _lastLockSignaturesBySheet
             = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-        private const string LockCommentPrefix = "[XQLock]";
-
         // ───────────────────────── 공통 파이프라인
         private enum HeaderOp { Install, Refresh, Remove }
 
@@ -287,22 +284,6 @@ namespace XQLite.AddIn
             catch (Exception ex) { try { MessageBox.Show("ShowMetaHeaderInfo failed: " + ex.Message, "XQLite"); } catch { } }
         }
 
-        // [FIX] GetHeaderOrFallback -> GetHeaderSafe (Strict)
-        // 이 함수는 마커나 표가 없으면 null을 반환함
-        internal static Excel.Range? GetHeaderSafe(Excel.Worksheet ws)
-        {
-            if (XqlSheet.TryGetHeaderMarker(ws, out var hdr)) return hdr;
-
-            // 선택 영역이 표 안에 있으면 표 헤더
-            using var selW = SmartCom<Excel.Range>.Wrap(GetSelection(ws));
-            if (selW.Value != null)
-            {
-                var lo = XqlSheet.FindListObjectContaining(ws, selW.Value);
-                if (lo?.HeaderRowRange != null) return lo.HeaderRowRange;
-            }
-            return null;
-        }
-
         // ───────────────────────── Header Resolve / Marker
         internal static Excel.Range? ResolveHeader(Excel.Worksheet ws, Excel.Range? sel, XqlSheet sheet)
         {
@@ -318,61 +299,6 @@ namespace XQLite.AddIn
                 return SmartCom<Excel.Range>.Wrap(ws.Range[s.Value, e.Value]).Detach();
             }
             return null;
-        }
-
-        internal static bool TryGetSelectedHeaderNameOrWarn(
-            Excel.Worksheet ws, out string? colName, string title = "XQLite")
-        {
-            colName = null;
-            if (!TryGetHeaderSelectedColumn(ws, out _, out var name))
-            {
-                try
-                {
-                    MessageBox.Show(
-                        "컬럼 타입은 '헤더의 한 셀'을 선택한 상태에서만 변경할 수 있습니다.\r\n" +
-                        "헤더(1행)에서 해당 컬럼명을 클릭하고 다시 시도하세요.",
-                        title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }
-                catch { /* ignore */ }
-                return false;
-            }
-            colName = name;
-            return true;
-        }
-
-        private static bool TryGetHeaderSelectedColumn(Excel.Worksheet ws, out Excel.Range? headerCell, out string? colName)
-        {
-            headerCell = null; colName = null;
-            if (ws == null) return false;
-
-            var hdr = GetHeaderOrFallback(ws);
-            if (hdr == null) return false;
-
-            Excel.Range? sel = null;
-            try { sel = (Excel.Range)ws.Application.Selection; } catch { }
-            if (sel == null) return false;
-
-            var inter = XqlCommon.Intersect(ws, hdr, sel);
-            if (inter == null) return false;
-
-            int cells = 1;
-            try { cells = inter.Cells.Count; } catch { }
-            if (cells != 1) return false;
-
-            Excel.Range cell;
-            try { cell = (Excel.Range)inter.Cells[1, 1]; } catch { return false; }
-
-            string name = null!;
-            try { name = Convert.ToString(cell.Value2)?.Trim() ?? ""; } catch { }
-            if (string.IsNullOrEmpty(name))
-            {
-                try { name = XqlCommon.ColumnIndexToLetter(cell.Column); } catch { name = ""; }
-            }
-            if (string.IsNullOrEmpty(name)) return false;
-
-            headerCell = cell;
-            colName = name;
-            return true;
         }
 
         private static Excel.Range? GetSelection(Excel.Worksheet ws)
@@ -437,51 +363,6 @@ namespace XQLite.AddIn
             }
         }
 
-        internal static void RefreshTooltipsIfHeaderEdited(Excel.Worksheet ws, Excel.Range target)
-        {
-            if (ws == null || target == null) return;
-            var sheetSvc = XqlAddIn.Sheet; if (sheetSvc == null) return;
-
-            Excel.Range? marker = null;
-            bool isHeaderEdit = false;
-            string sheetName = ws.Name;
-
-            try
-            {
-                if (XqlSheet.TryGetHeaderMarker(ws, out marker))
-                {
-                    using var inter = SmartCom<Excel.Range>.Wrap(ws.Application.Intersect(marker, target));
-                    isHeaderEdit = inter.Value != null;
-                }
-
-                if (!isHeaderEdit)
-                {
-                    var lo = XqlSheet.FindListObjectContaining(ws, target);
-                    var hdr = lo?.HeaderRowRange;
-                    if (hdr != null)
-                    {
-                        using var hit = SmartCom<Excel.Range>.Wrap(XqlCommon.Intersect(ws, hdr, target));
-                        isHeaderEdit = hit.Value != null;
-                    }
-                }
-
-                if (!isHeaderEdit) return;
-
-                _ = XqlCommon.OnExcelThreadAsync(() =>
-                {
-                    using var ws2 = SmartCom<Excel.Worksheet>.Wrap(XqlSheet.FindWorksheet(sheetName));
-                    if (ws2.Value == null) return (object?)null;
-
-                    using var header2 = SmartCom<Excel.Range>.Wrap(XqlSheet.TryGetHeaderMarker(ws2.Value, out var h) ? h : null);
-                    var sm = sheetSvc.GetOrCreateSheet(sheetName);
-                    if (header2.Value != null)
-                        ApplyHeaderUi(ws2.Value, header2.Value!, sm, withValidation: true);
-                    return (object?)null;
-                });
-            }
-            finally { /* marker는 TryGetHeaderMarker 반환이므로 여기서 해제 금지 */ }
-        }
-
         internal static void ApplyDataValidationForHeader(Excel.Worksheet ws, Excel.Range header, XqlSheet.Meta sm)
         {
             if (ws == null || header == null || sm == null) return;
@@ -544,31 +425,6 @@ namespace XQLite.AddIn
             }
 
             ApplyProtectionForHeaderAndIdOnly(ws, header, sm);
-        }
-
-        // ─────────────────────────────────────────────────────────────────
-        internal static void MarkTouchedCell(Excel.Range rg)
-        {
-            if (rg == null) return;
-            try
-            {
-                var interior = rg.Interior;
-                interior.Pattern = Excel.XlPattern.xlPatternSolid;
-                interior.Color = 0x00CCFFCC;
-            }
-            catch { /* ignore */ }
-        }
-
-        internal static void MarkInvalidCell(Excel.Range rg)
-        {
-            if (rg == null) return;
-            try
-            {
-                var interior = rg.Interior;
-                interior.Pattern = Excel.XlPattern.xlPatternSolid;
-                interior.Color = 0x00CCCCFF;
-            }
-            catch { /* ignore */ }
         }
 
         internal static void TryClearInvalidMark(Excel.Range rg) => TryClearColor(rg, 0x00CCCCFF);
@@ -928,7 +784,6 @@ namespace XQLite.AddIn
             catch { return null; }
         }
 
-        // XqlSheetView 내부, private helpers 영역
         private static (Excel.Range header, List<string> names) NormalizeHeaderAndMark(
             Excel.Worksheet ws, Excel.Range currentHeader, XqlSheet.Meta smeta,
             string tableName, IList<string>? specColumnsOrNull)
@@ -1007,8 +862,6 @@ namespace XQLite.AddIn
             var newNames = BuildHeaderNames(newHeaderW.Value!);
             return (newHeaderW.Detach()!, newNames);
         }
-
-        // XqlSheetView.cs 안에 있는 기존 InternalApplyCore 전체를 이걸로 교체
 
         private static void InternalApplyCore(IReadOnlyList<RowPatch> patches)
         {
@@ -1286,28 +1139,6 @@ namespace XQLite.AddIn
             return newHeader.Detach()!;
         }
 
-        private static int AppendNewRow(Excel.Worksheet ws, int firstDataRow, Excel.ListObject? lo)
-        {
-            if (lo != null)
-            {
-                try
-                {
-                    var lr = lo.ListRows.Add();
-                    var body = lo.DataBodyRange;
-                    if (body != null)
-                    {
-                        int row = body.Row + body.Rows.Count - 1;
-                        return row;
-                    }
-                }
-                catch { /* 폴백 */ }
-            }
-
-            XqlSheet.TryGetUsedBounds(ws, out var fr, out var fc, out var lr2, out var lc2);
-            int last = lr2;
-            return Math.Max(firstDataRow, last + 1);
-        }
-
         private static void ApplyCells(
             Excel.Worksheet ws,
             Excel.Range header,
@@ -1346,13 +1177,6 @@ namespace XQLite.AddIn
                 catch { }
             }
         }
-
-        private static void SafeDeleteRow(Excel.Worksheet ws, int row)
-        {
-            try { ((Excel.Range)ws.Rows[row]).Delete(); }
-            catch { }
-        }
-
         private static Excel.Worksheet FindOrCreateSheet(Excel.Workbook wb, string name)
         {
             foreach (Excel.Worksheet s in wb.Worksheets)
@@ -1808,39 +1632,6 @@ namespace XQLite.AddIn
             }
         }
 
-        /// <summary>
-        /// (단순화) ID 컬럼은 Validation을 만들지 않음. 기존 Validation은 제거하고 잠금만 유지.
-        /// </summary>
-        internal static void ApplyIdBlockedValidation(Excel.Range rng)
-        {
-            if (rng == null) return;
-            try { rng.Validation?.Delete(); } catch { }
-            try
-            {
-                var ws = rng.Worksheet as Excel.Worksheet;
-                if (ws != null && ws.ProtectContents)
-                {
-                    try { ws.Unprotect(Type.Missing); } catch { }
-                }
-            }
-            catch { }
-            try { rng.Locked = true; } catch { }
-            try
-            {
-                var ws = rng.Worksheet as Excel.Worksheet;
-                if (ws != null)
-                {
-                    using var headerW = SmartCom<Excel.Range>.Wrap(GetHeaderOrFallback(ws));
-                    var sm = XqlAddIn.Sheet?.GetOrCreateSheet(ws.Name);
-                    if (headerW.Value != null && sm != null)
-                        ApplyProtectionForHeaderAndIdOnly(ws, headerW.Value, sm);
-                    else
-                        EnsureSheetProtectedUiOnly(ws);
-                }
-            }
-            catch { }
-        }
-
         private static void EnsureSheetProtectedUiOnly(Excel.Worksheet ws, bool allowSelectLocked = true)
         {
             try { ws.Unprotect(Type.Missing); } catch { }
@@ -1959,9 +1750,6 @@ namespace XQLite.AddIn
         internal static bool TryGetCachedSheetForTable(string table, out string sheetName)
             => _tableToSheet.TryGetValue(table, out sheetName!);
 
-        internal static bool TryGetSheetNameByTable(string table, out string sheetName)
-            => _tableToSheet.TryGetValue(table, out sheetName!);
-
         // 헤더 캐시는 제거됨 — 호환성용 no-op
         internal static void InvalidateHeaderCache(string sheetName) { /* no-op */ }
 
@@ -1975,25 +1763,6 @@ namespace XQLite.AddIn
         {
             if (string.IsNullOrWhiteSpace(table)) return;
             _tableToSheet.TryRemove(table, out _);
-        }
-
-        private static void ClearLockCommentIfAny(Excel.Range cell)
-        {
-            try
-            {
-                var c = cell.Comment;
-                if (c == null) return;
-
-                string text = c.Text() ?? "";
-                if (text.StartsWith(LockCommentPrefix, StringComparison.Ordinal))
-                {
-                    c.Delete();
-                }
-            }
-            catch
-            {
-                // non-fatal
-            }
         }
 
         /// <summary>
