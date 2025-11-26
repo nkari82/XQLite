@@ -24,6 +24,7 @@ namespace XQLite.AddIn
         internal const string WS_PROP_META = "XQLITE_WS_META_V1";         // 시트 메타(JSON) — 워크시트 CustomProperties
         internal const string WS_PROP_TABLE = "XQLITE_SHEET_TABLE_V1";    // canonical table name (소유: XqlSheet)
         internal const string WS_PROP_GUID = "XQLITE_SHEET_GUID_V1";     // worksheet GUID    (소유: XqlSheet)
+        internal const string WS_PROP_HEADER_A1 = "XQLITE_HEADER_A1_V1";      // 헤더 A1 주소("$A$3:$Q$3")
 
         private bool _metaLoadedOnce;
 
@@ -118,37 +119,45 @@ namespace XQLite.AddIn
             return sm;
         }
 
-        /// <summary>모든 워크시트의 WS_PROP_META(JSON)를 읽어 Local 레지스트리에 로드.</summary>
+        // ======================================================================
+        // Workbook ←→ Local registry sync
+        // ======================================================================
         internal void LoadMetaFromWorkbook(Excel.Workbook wb)
         {
             try
             {
                 _sheets.Clear();
+
                 foreach (Excel.Worksheet ws in wb.Worksheets)
                 {
                     try
                     {
-                        if (!TryGetWsProp(ws, WS_PROP_META, out var js) || string.IsNullOrWhiteSpace(js))
+                        if (!TryGetWsProp(ws, WS_PROP_META, out var js) ||
+                            string.IsNullOrWhiteSpace(js))
                             continue;
 
-                        var md = JsonConvert.DeserializeObject<MetaDto.SheetMeta>(js) ?? new MetaDto.SheetMeta();
+                        var dto = JsonConvert.DeserializeObject<MetaDto.SheetMeta>(js) ?? new();
                         var m = new Meta
                         {
-                            TableName = md.TableName ?? "",
-                            KeyColumn = string.IsNullOrWhiteSpace(md.KeyColumn) ? "id" : md.KeyColumn!
+                            TableName = dto.TableName ?? "",
+                            KeyColumn = string.IsNullOrWhiteSpace(dto.KeyColumn) ? "id" : dto.KeyColumn
                         };
 
-                        if (md.Columns != null)
+                        if (dto.Columns != null)
                         {
-                            foreach (var kv in md.Columns)
+                            foreach (var kv in dto.Columns)
                             {
-                                if (string.IsNullOrWhiteSpace(kv.Key) || kv.Value == null) continue;
-                                m.SetColumn(kv.Key, new ColumnType { Kind = kv.Value.Kind, Nullable = kv.Value.Nullable });
+                                m.Columns[kv.Key] = new ColumnType
+                                {
+                                    Kind = kv.Value.Kind,
+                                    Nullable = kv.Value.Nullable
+                                };
                             }
                         }
+
                         _sheets[ws.Name] = m;
                     }
-                    catch { /* skip damaged sheet */ }
+                    catch { }
                 }
 
                 _metaLoadedOnce = true;
@@ -159,33 +168,29 @@ namespace XQLite.AddIn
             }
         }
 
-        /// <summary>현재 레지스트리를 각 워크시트 CustomProperties(WS_PROP_META)에 저장.</summary>
         internal void SaveMetaToWorkbook(Excel.Workbook wb)
         {
             try
             {
                 foreach (var (sheetName, meta) in _sheets)
                 {
-                    try
+                    foreach (Excel.Worksheet ws in wb.Worksheets)
                     {
-                        foreach (Excel.Worksheet ws in wb.Worksheets)
+                        if (!ws.Name.Equals(sheetName, StringComparison.Ordinal))
+                            continue;
+
+                        var dto = new MetaDto.SheetMeta
                         {
-                            if (ws.Name.Equals(sheetName, StringComparison.Ordinal))
-                            {
-                                var dto = new MetaDto.SheetMeta
-                                {
-                                    TableName = meta.TableName ?? "",
-                                    KeyColumn = string.IsNullOrWhiteSpace(meta.KeyColumn) ? "id" : meta.KeyColumn,
-                                    Columns = meta.Columns.ToDictionary(
-                                        c => c.Key,
-                                        c => new MetaDto.ColMeta { Kind = c.Value.Kind, Nullable = c.Value.Nullable })
-                                };
-                                SetWsProp(ws, WS_PROP_META, JsonConvert.SerializeObject(dto));
-                                break;
-                            }
-                        }
+                            TableName = meta.TableName,
+                            KeyColumn = meta.KeyColumn,
+                            Columns = meta.Columns.ToDictionary(
+                                c => c.Key,
+                                c => new MetaDto.ColMeta { Kind = c.Value.Kind, Nullable = c.Value.Nullable })
+                        };
+
+                        SetWsProp(ws, WS_PROP_META, JsonConvert.SerializeObject(dto));
+                        break;
                     }
-                    catch { /* sheet might be missing */ }
                 }
             }
             catch (Exception ex)
@@ -962,117 +967,58 @@ namespace XQLite.AddIn
             return ValidationResult.Ok();
         }
 
-        internal static string HeaderNameOf(string sheetName)
-        {
-            if (string.IsNullOrWhiteSpace(sheetName))
-                sheetName = "Sheet";
-
-            var sb = new System.Text.StringBuilder("_XQL_HDR_");
-
-            foreach (var ch in sheetName)
-            {
-                if (char.IsLetterOrDigit(ch) || ch == '_' || ch == '.')
-                {
-                    sb.Append(ch);
-                }
-                else if (char.IsWhiteSpace(ch))
-                {
-                    sb.Append('_');
-                }
-                else
-                {
-                    // 괄호, 하이픈, 기타 특수문자 등은 전부 언더바로 치환
-                    sb.Append('_');
-                }
-            }
-
-            // Name 은 숫자로 시작하면 안되므로, 보호용 접두사 한 번 더
-            var key = sb.ToString();
-            if (!char.IsLetter(key[0]) && key[0] != '_')
-                key = "_H_" + key;
-
-            return key;
-        }
+        internal static string HeaderNameOf(string sheetName) => $"_XQL_HDR_{sheetName}";
 
         // === 안전한 RefersTo 해석기 (RefersToRange 접근 회피) ===
-        private static bool TryResolveRefersTo(Excel.Workbook wb, string refersTo, out Excel.Range? range)
+        // ────────────────────────────────────────────────────────────────────────
+        // RefersTo 해석기 (sheet-less + sheet-qualified 모두 지원)
+        // ────────────────────────────────────────────────────────────────────────
+        internal static bool TryResolveRefersTo(
+            Excel.Worksheet ws,
+            string refers,
+            out Excel.Range? rg
+        )
         {
-            range = null;
-            try
+            rg = null;
+            if (string.IsNullOrWhiteSpace(refers)) return false;
+
+            string s = refers.Trim();
+            if (s.StartsWith("="))
+                s = s.Substring(1);
+
+            // ① sheet-less A1 주소
+            if (!s.Contains("!"))
             {
-                if (string.IsNullOrWhiteSpace(refersTo)) return false;
-                var s = refersTo.Trim();
-                if (s.StartsWith("=")) s = s.Substring(1);
-
-                // 함수/외부통합문서/3D참조 배제
-                if (s.IndexOf('(') >= 0) return false;
-                if (s.IndexOf('[') >= 0 || s.IndexOf(']') >= 0) return false;
-                var bang = s.LastIndexOf('!');
-                if (bang < 0)
+                try
                 {
-                    var defSheet = (wb.ActiveSheet as Excel.Worksheet)?.Name ?? "";
-                    if (string.IsNullOrWhiteSpace(defSheet)) return false;
-                    using var ws = SmartCom<Excel.Worksheet>.Wrap((Excel.Worksheet)wb.Worksheets[defSheet]);
-                    using var r = SmartCom<Excel.Range>.Wrap(ws.Value!.Range[s]);
-                    if (r.Value == null) return false;
-                    range = r.Detach();
-                    return true;
+                    using var r = SmartCom<Excel.Range>.Wrap(ws!.Range[s]);
+                    rg = r.Detach();
+                    return rg != null;
                 }
-
-                var sheetName = s.Substring(0, bang).Trim();
-                var addr = s.Substring(bang + 1).Trim();
-
-                if (sheetName.StartsWith("'") && sheetName.EndsWith("'"))
-                    sheetName = sheetName.Substring(1, sheetName.Length - 2).Replace("''", "'");
-
-                Excel.Worksheet? ws2 = null;
-                try { ws2 = (Excel.Worksheet)wb.Worksheets[sheetName]; }
                 catch { return false; }
-
-                using var rg = SmartCom<Excel.Range>.Wrap(ws2.Range[addr]);
-                if (rg.Value == null) return false;
-                range = rg.Detach();
-                return true;
             }
-            catch { return false; }
+
+            return false;
         }
 
-        internal static bool TryGetHeaderMarker(Excel.Worksheet ws, out Excel.Range? headerRange, out List<string> names)
+        /// <summary>
+        /// WS_PROP_HEADER_A1 값을 읽어 Range 를 생성.
+        /// </summary>
+        internal static bool TryGetHeaderMarker(Excel.Worksheet ws, out Excel.Range? header, out List<string> names)
         {
-            headerRange = null;
-            names = new List<string>();
+            header = null;
+            names = new();
+
+            if (!TryGetWsProp(ws, WS_PROP_HEADER_A1, out string addr)) return false;
+            if (string.IsNullOrWhiteSpace(addr)) return false;
 
             try
             {
-                var key = HeaderNameOf(ws.Name);
+                using var r = SmartCom<Excel.Range>.Wrap(ws.Range[addr]);
+                if (r.Value == null) return false;
 
-                using var wb = SmartCom<Excel.Workbook>.Wrap((Excel.Workbook)ws.Parent);
-                using var wbn = SmartCom<Excel.Names>.Wrap(wb.Value!.Names);
-
-                // 1. Workbook 레벨 이름 확인
-                Excel.Name? nm = TryFindName(wbn.Value!, key);
-
-                // 2. 없으면 Worksheet 레벨 이름 확인
-                if (nm == null)
-                {
-                    using var wsn = SmartCom<Excel.Names>.Wrap(ws.Names);
-                    nm = TryFindName(wsn.Value!, key);
-                }
-
-                if (nm == null) return false;
-
-                string? refers = null;
-                try { refers = (string?)nm.RefersTo; } catch { }
-
-                if (string.IsNullOrWhiteSpace(refers)) return false;
-
-                // 3. 참조 범위 해석
-                if (!TryResolveRefersTo(wb.Value!, refers!, out var rg) || rg == null) return false;
-
-                // 4. 헤더 범위 확정 및 이름 계산
-                headerRange = SmartCom<Excel.Range>.Wrap(rg).Detach();
-                names = ComputeHeaderNames(headerRange!);
-
+                header = r.Detach();
+                names = ComputeHeaderNames(header!);
                 return true;
             }
             catch
@@ -1081,72 +1027,37 @@ namespace XQLite.AddIn
             }
         }
 
-        internal static bool TryGetHeaderMarker(Excel.Worksheet ws, out Excel.Range? headerRange)
-        {
-            return TryGetHeaderMarker(ws, out headerRange, out _);
-        }
+        internal static bool TryGetHeaderMarker(Excel.Worksheet ws, out Excel.Range? header)
+            => TryGetHeaderMarker(ws, out header, out _);
 
+        // ────────────────────────────────────────────────────────────────────────
+        // 헤더 마커 생성 (Worksheet-level Name + sheet-less RefersTo)
+        // ────────────────────────────────────────────────────────────────────────
+        /// <summary>
+        /// 헤더 Range 주소("$A$3:$Q$3")를 WS_PROP_HEADER_A1 에 저장한다.
+        /// </summary>
         internal static void SetHeaderMarker(Excel.Worksheet ws, Excel.Range header)
         {
-            var key = HeaderNameOf(ws.Name);
+            if (ws == null || header == null) return;
 
-            using var wb = SmartCom<Excel.Workbook>.Wrap((Excel.Workbook)ws.Parent);
-            using var wbn = SmartCom<Excel.Names>.Wrap(wb.Value!.Names);
-            using var wsn = SmartCom<Excel.Names>.Wrap(ws.Names);
+            string addr = header.Address[
+                RowAbsolute: true,
+                ColumnAbsolute: true,
+                ReferenceStyle: Excel.XlReferenceStyle.xlA1,
+                External: false];
 
-            TryDeleteName(wsn.Value!, key);
-            TryDeleteName(wbn.Value!, key);
-
-            var sheetName = ws.Name.Replace("'", "''");
-            var addr = header.Address[true, true, Excel.XlReferenceStyle.xlA1, false];
-            var refersTo = $"='{sheetName}'!{addr}";
-
-            using var nm = SmartCom<Excel.Name>.Wrap(wbn.Value!.Add(Name: key, RefersTo: refersTo));
-            try { nm.Value!.Visible = false; } catch { }
+            SetWsProp(ws, WS_PROP_HEADER_A1, addr);
         }
 
         internal static void ClearHeaderMarker(Excel.Worksheet ws)
+            => SetWsProp(ws, WS_PROP_HEADER_A1, "");
+
+        private static void ClearHeaderMarkerByKey(Excel.Worksheet ws, string headerKey)
         {
             try
             {
-                var key = HeaderNameOf(ws.Name);
-                using var wb = SmartCom<Excel.Workbook>.Wrap((Excel.Workbook)ws.Parent);
-                using var wbn = SmartCom<Excel.Names>.Wrap(wb.Value!.Names);
                 using var wsn = SmartCom<Excel.Names>.Wrap(ws.Names);
-
-                TryDeleteName(wsn.Value!, key);
-                TryDeleteName(wbn.Value!, key);
-            }
-            catch { /* ignore */ }
-        }
-
-        // === 이름 키로 직접 접근(시트 리네임/삭제용)
-        private static bool TryGetHeaderMarkerByKey(Excel.Workbook wb, string headerKey, out Excel.Range headerRange)
-        {
-            headerRange = null!;
-            try
-            {
-                using var wbn = SmartCom<Excel.Names>.Wrap(wb.Names);
-                using var nmWB = SmartCom<Excel.Name>.Wrap(TryFindName(wbn.Value!, headerKey));
-                if (nmWB.Value == null) return false;
-
-                string refers = null!;
-                try { refers = (string)nmWB.Value.RefersTo; } catch { return false; }
-
-                if (!TryResolveRefersTo(wb, refers, out var rg) || rg == null) return false;
-
-                headerRange = SmartCom<Excel.Range>.Wrap(rg).Detach()!;
-                return true;
-            }
-            catch { return false; }
-        }
-
-        private static void ClearHeaderMarkerByKey(Excel.Workbook wb, string headerKey)
-        {
-            try
-            {
-                using var wbn = SmartCom<Excel.Names>.Wrap(wb.Names);
-                TryDeleteName(wbn.Value!, headerKey);
+                TryDeleteName(wsn.Value!, headerKey);
             }
             catch { }
         }
@@ -1329,7 +1240,7 @@ namespace XQLite.AddIn
             return true;
         }
 
-        internal bool HandleSheetDeleted(Excel.Workbook wb, string sheetName, Func<string, bool>? tryDropTable)
+        internal bool HandleSheetDeleted(Excel.Worksheet ws, string sheetName, Func<string, bool>? tryDropTable)
         {
             try
             {
@@ -1349,7 +1260,7 @@ namespace XQLite.AddIn
                 }
                 catch { /* ignore */ }
 
-                ClearHeaderMarkerByKey(wb, HeaderNameOf(sheetName));
+                ClearHeaderMarkerByKey(ws, HeaderNameOf(sheetName));
                 _sheets.Remove(sheetName);
 
                 return true;

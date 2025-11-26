@@ -587,13 +587,9 @@ namespace XQLite.AddIn
                 var sheetName = ws.Name ?? "";
                 if (sheetName.StartsWith(".", StringComparison.Ordinal)) return;
 
-                // 워크북 가져오기
-                Excel.Workbook? wb = null;
-                try { wb = ws.Parent as Excel.Workbook; } catch { }
-
                 // XqlSheet 쪽 공용 삭제 헬퍼 사용
                 XqlAddIn.Sheet?.HandleSheetDeleted(
-                    wb!,
+                    ws,
                     sheetName,
                     table =>
                     {
