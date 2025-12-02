@@ -214,24 +214,11 @@ namespace XQLite.AddIn
         // Sync 버튼 활성/비활성 동적 제어
         public bool Sync_GetEnabled(IRibbonControl _)
         {
-            // Pull 중일 땐 Sync 버튼 비활성
-            if (XqlAddIn.Sync?.IsPulling == true) return false;
-
             // ✅ 프로그레스 폼 떠 있을 땐 Sync 버튼 비활성
             if (_syncInProgress) return false;
 
             // 그 외에는 항상 활성
             return true;
-        }
-
-        // (레거시) Commit 버튼 콜백 시그니처 유지용 — 현재는 Sync 논리만 사용
-        public bool Commit_GetEnabled(IRibbonControl control) => Sync_GetEnabled(control);
-
-        // (레거시) Pull_GetEnabled는 더 이상 리본에서 사용되지 않지만 유지
-        public bool Pull_GetEnabled(IRibbonControl _)
-        {
-            var pulling = XqlAddIn.Sync?.IsPulling ?? false;
-            return !pulling;
         }
 
         // ───────────────────────── 동작(Commands) ─────────────────────────
