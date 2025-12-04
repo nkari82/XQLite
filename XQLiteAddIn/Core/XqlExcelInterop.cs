@@ -134,20 +134,20 @@ namespace XQLite.AddIn
 
         public async Task Cmd_SyncAsync(bool isAutoTrigger = false)
         {
-            // 0) 먼저 프로그레시브 링 띄우기 (Excel UI 스레드에서)
             // 0) UI 피드백 (수동일 때만 링 표시)
             if (!isAutoTrigger)
             {
-                await OnExcelThreadAsync(() => { XqlSyncProgressForm.ShowSingleton(); return 0; }).ConfigureAwait(false);
+                await OnExcelThreadAsync(() =>
+                {
+                    XqlSyncProgressForm.ShowSingleton();
+                    return 0;
+                }).ConfigureAwait(false);
             }
 
             bool success = false;
+
             try
             {
-                if (!isAutoTrigger) // 수동 클릭일 때만 수행 (자동 오픈 시에는 기존 시트만 처리)
-                {
-                }
-
                 var renamePairs = new List<(string oldTable, string newTable, string sheetName)>();
 
                 // (A) 워크북 전체 시트에서 테이블명/시트명 차이 감지
@@ -185,7 +185,7 @@ namespace XQLite.AddIn
                 // (B) 스키마 정합성 확보 (테이블 생성/추가/ALTER, DROP 은 매우 보수적으로)
                 await EnsureActiveSheetSchema().ConfigureAwait(false);
 
-                // (C) 신규행 스냅샷 (id 비어있는 행만 UpsertRows로 처리)
+                // (C) 현재 활성 시트 스냅샷 (+ desiredSchema)
                 var snapshot = await OnExcelThreadAsync(() =>
                 {
                     var ret = new
@@ -197,22 +197,33 @@ namespace XQLite.AddIn
                         KeyAbsCol = 0,
                         Rows = new List<Dictionary<string, object?>>(),
                         TempRowToExcelRow = new Dictionary<string, int>(StringComparer.Ordinal),
+                        DesiredSpec = new Dictionary<string, (string Type, bool NotNull, string? Check)>(StringComparer.OrdinalIgnoreCase),
                     };
 
+                    // 현재 활성 시트
                     using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlAddIn.App!.ActiveSheet as Excel.Worksheet);
-                    if (wsW?.Value == null) return ret;
+                    if (wsW?.Value == null)
+                        return ret;
 
+                    // 시트 메타 (없으면 생성)
                     var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);
-                    using var header = SmartCom<Excel.Range>.Wrap(XqlSheetView.GetHeaderOrFallback(wsW.Value));
-                    if (header?.Value == null) return ret;
 
+                    // 헤더 범위 (HeaderLayout + fallback 포함)
+                    using var header = SmartCom<Excel.Range>.Wrap(XqlSheetView.GetHeaderOrFallback(wsW.Value));
+                    if (header?.Value == null)
+                        return ret;
+
+                    // 헤더 텍스트 배열
                     var headers = XqlSheet.ComputeHeaderNames(header.Value);
+                    if (headers.Count == 0)
+                        return ret;
+
+                    // HeaderLayout 스캔 (멀티 세그/구멍 난 영역 대응)
                     XqlHeaderLayout? layout = null;
                     if (XqlHeaderLayoutScanner.TryFromHeaderRange(wsW.Value, header.Value, out var hl))
-                    {
                         layout = hl;
-                    }
 
+                    // 키 컬럼 이름/인덱스(1-base)
                     string keyName = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn!;
                     int keyIdx1 = XqlSheet.FindKeyColumnIndex(headers, keyName);
                     if (keyIdx1 <= 0) keyIdx1 = 1;
@@ -222,6 +233,10 @@ namespace XQLite.AddIn
 
                     string resolvedTable = ResolveTableNameLocal(wsW.Value, sm);
 
+                    // desiredSpec (컬럼 타입/NotNull 정보) 구성
+                    var desiredSpec = BuildDesiredColumnSpec(sm, headers);
+
+                    // 데이터 없으면 desiredSpec 만 채운 상태로 리턴
                     if (lastDataRow < firstDataRow)
                     {
                         return new
@@ -229,33 +244,33 @@ namespace XQLite.AddIn
                             SheetName = wsW.Value.Name,
                             TableName = resolvedTable,
                             KeyName = keyName,
-                            FirstDataRow = ret.FirstDataRow,
-                            KeyAbsCol = ret.KeyAbsCol,
-                            Rows = ret.Rows,
-                            TempRowToExcelRow = ret.TempRowToExcelRow,
+                            FirstDataRow = firstDataRow,
+                            KeyAbsCol = 0,
+                            Rows = new List<Dictionary<string, object?>>(),
+                            TempRowToExcelRow = new Dictionary<string, int>(StringComparer.Ordinal),
+                            DesiredSpec = desiredSpec,
                         };
                     }
 
                     var rows = new List<Dictionary<string, object?>>();
                     var map = new Dictionary<string, int>(StringComparer.Ordinal);
 
-                    // HeaderLayout 기반으로 키/컬럼의 실제 Excel 열 인덱스를 계산
+                    // HeaderLayout 기반으로 실제 PK 열 계산
                     int keyExcelCol;
                     if (layout != null && layout.TryMapLogicalToExcel(keyIdx1 - 1, out var keyColTmp))
-                    {
                         keyExcelCol = keyColTmp;
-                    }
                     else
-                    {
                         keyExcelCol = header.Value.Column + keyIdx1 - 1;
-                    }
 
+                    // 데이터 영역 스캔
                     for (int r = firstDataRow; r <= lastDataRow; r++)
                     {
                         object? idVal = GetCell(wsW.Value, r, keyExcelCol);
                         string idStr = XqlCommon.Canonicalize(idVal) ?? "";
 
                         var obj = new Dictionary<string, object?>(StringComparer.Ordinal);
+
+                        // 모든 헤더 컬럼 → 논리 컬럼 기준으로 순회
                         for (int i = 0; i < headers.Count; i++)
                         {
                             var col = headers[i];
@@ -277,10 +292,10 @@ namespace XQLite.AddIn
                             obj[col] = v is DateTime dt ? dt : v;
                         }
 
-                        // 신규행 + 기존행 모두 UpsertRows 대상으로 보낸다.
+                        // 신규 + 기존 행 모두 서버 Sync 대상
                         if (string.IsNullOrWhiteSpace(idStr))
                         {
-                            // 신규행: 임시 키(__row)로만 서버에 보낸 후, 서버가 NewId 배정
+                            // 신규행: __row 로만 식별, 서버가 NewId 배정
                             string clientRowKey = r.ToString();
                             obj["__row"] = clientRowKey;
                             map[clientRowKey] = r;
@@ -288,7 +303,7 @@ namespace XQLite.AddIn
                         }
                         else
                         {
-                            // 기존행: 명시적으로 PK 값을 포함시켜 UPDATE or INSERT
+                            // 기존행: PK 포함해서 UPDATE/INSERT
                             obj[keyName] = idVal is DateTime dtKey ? dtKey : idVal;
                             rows.Add(obj);
                         }
@@ -305,31 +320,133 @@ namespace XQLite.AddIn
                         KeyAbsCol = keyAbsCol,
                         Rows = rows,
                         TempRowToExcelRow = map,
+                        DesiredSpec = desiredSpec,
                     };
                 }).ConfigureAwait(false);
 
-                // (D) 신규행 UpsertRows
-                if (!string.IsNullOrEmpty(snapshot.SheetName) && snapshot.Rows.Count > 0)
+                // (D) 스키마 + 데이터 통합 SyncRows 호출
+                // (D) 스키마 + 데이터 통합 SyncRows 호출
+                if (!string.IsNullOrEmpty(snapshot.TableName) && XqlAddIn.Backend is IXqlBackend beSync)
                 {
-                    if (XqlAddIn.Backend is IXqlBackend beUpsert)
+                    // 1) desiredSchema payload 구성 (server index.ts 의 applyDesiredSchema와 호환)
+                    var desiredSchema = new
                     {
-                        var resp = await beUpsert.UpsertRows(snapshot.TableName, snapshot.Rows).ConfigureAwait(false);
-                        if (resp?.Errors is { Count: > 0 })
-                            XqlLog.Warn("Commit errors (upsertRows): " + string.Join("; ", resp.Errors));
+                        table = snapshot.TableName,
+                        columns = snapshot.DesiredSpec
+                            .Select(kvp => new
+                            {
+                                name = kvp.Key,
+                                type = kvp.Value.Type,
+                                notNull = kvp.Value.NotNull,
+                                pk = string.Equals(kvp.Key, snapshot.KeyName, StringComparison.OrdinalIgnoreCase),
+                            })
+                            .ToList(),
+                    };
 
-                        // ID 배정 결과를 Excel에 반영(id 컬럼만)
-                        if (resp?.Assigned is { Count: > 0 } && snapshot.TempRowToExcelRow.Count > 0)
+                    // 2) rowChanges (SyncRowChange) 변환
+                    var req = new SyncRequest
+                    {
+                        BaseSchemaHash = _sync.LastSchemaHash ?? string.Empty,
+                        DesiredSchema = desiredSchema,
+                    };
+
+                    foreach (var row in snapshot.Rows)
+                    {
+                        var change = new SyncRowChange
+                        {
+                            Table = snapshot.TableName,
+                            RowKey = "",
+                        };
+
+                        // PK → row_key
+                        if (row.TryGetValue(snapshot.KeyName, out var pkVal) && pkVal != null)
+                        {
+                            var rk = XqlCommon.Canonicalize(pkVal);
+                            if (!string.IsNullOrWhiteSpace(rk))
+                                change.RowKey = rk!;
+                        }
+
+                        // 나머지 컬럼들 → cells (PK 는 여기서 제거)
+                        foreach (var kv in row)
+                        {
+                            if (string.Equals(kv.Key, snapshot.KeyName, StringComparison.OrdinalIgnoreCase))
+                                continue;
+
+                            change.Cells[kv.Key] = kv.Value;
+                        }
+
+                        // 완전히 빈 패치는 보내지 않음
+                        if (change.RowKey.Length == 0 && change.Cells.Count == 0)
+                            continue;
+
+                        req.RowChanges.Add(change);
+                    }
+
+                    // 🔸 핵심:
+                    //  - rowChanges 가 0개여도, DesiredSpec(헤더 스키마)가 있으면 SyncRows 호출
+                    //  - row도 없고 스키마 정의도 없으면 진짜 할 일이 없으니 스킵
+                    bool hasSchemaSpec = snapshot.DesiredSpec.Count > 0;
+                    if (req.RowChanges.Count == 0 && !hasSchemaSpec)
+                    {
+                        // 아무 것도 보낼 게 없음 (완전 빈 시트 + 메타도 없음)
+                    }
+                    else
+                    {
+                        var resp = await beSync.SyncRows(req).ConfigureAwait(false);
+
+                        // schema_hash 업데이트
+                        if (!string.IsNullOrWhiteSpace(resp.SchemaHash))
+                        {
+                            _sync.UpdateSchemaHash(resp.SchemaHash);
+                        }
+
+                        if (resp.Errors is { Count: > 0 })
+                        {
+                            var msg = string.Join("; ", resp.Errors);
+                            XqlLog.Warn("Commit errors (sync): " + msg);
+
+                            // 스키마 해시 충돌 시, 풀 리셋 Pull + 이후 단계 중단
+                            if (resp.Errors.Any(e => e.IndexOf("SCHEMA_HASH_MISMATCH", StringComparison.OrdinalIgnoreCase) >= 0))
+                            {
+                                try
+                                {
+                                    await _sync.PullSince(0).ConfigureAwait(false);
+                                }
+                                catch (Exception ex)
+                                {
+                                    XqlLog.Warn("Full Pull after SCHEMA_HASH_MISMATCH failed: " + ex.Message);
+                                }
+
+                                if (!isAutoTrigger)
+                                {
+                                    MessageBox.Show(
+                                        "서버 쪽 DB 스키마가 변경되어, 최신 스키마로 다시 데이터를 받아왔습니다.\r\n" +
+                                        "변경된 스키마 기준으로 한 번 더 Sync를 실행해 주세요.",
+                                        "XQLite",
+                                        MessageBoxButtons.OK,
+                                        MessageBoxIcon.Information);
+                                }
+
+                                success = false;
+                                return; // ✅ 여기서 바로 종료 → rename/flush/pull 등 이후 단계는 실행하지 않음
+                            }
+                        }
+
+                        // 서버에서 배정한 ID를 Excel에 반영 (신규행)
+                        if (resp.Assigned is { Count: > 0 } && snapshot.TempRowToExcelRow.Count > 0)
                         {
                             await OnExcelThreadAsync(() =>
                             {
                                 using var wsW = SmartCom<Excel.Worksheet>.Wrap(
                                     XqlSheet.FindWorksheetByTable(snapshot.TableName, out _)
                                     ?? XqlSheet.FindWorksheet(snapshot.SheetName));
+
                                 if (wsW?.Value == null) return 0;
 
                                 var app = XqlAddIn.App;
                                 bool prevEnable = true;
                                 try { prevEnable = app!.EnableEvents; } catch { }
+
                                 try
                                 {
                                     _squelchSheetChange = true;
@@ -337,23 +454,32 @@ namespace XQLite.AddIn
 
                                     foreach (var a in resp.Assigned)
                                     {
-                                        if (a == null || string.IsNullOrWhiteSpace(a.NewId) || string.IsNullOrWhiteSpace(a.TempRowKey))
+                                        if (a == null ||
+                                            string.IsNullOrWhiteSpace(a.NewId) ||
+                                            string.IsNullOrWhiteSpace(a.TempRowKey))
                                             continue;
+
                                         if (!snapshot.TempRowToExcelRow.TryGetValue(a.TempRowKey!, out var rowIdx))
                                             continue;
 
                                         using var keyCell = SmartCom<Excel.Range>.Acquire(
-                                            () => (Excel.Range)wsW.Value!.Cells[rowIdx, snapshot.KeyAbsCol]);
+                                            () => (Excel.Range)wsW.Value.Cells[rowIdx, snapshot.KeyAbsCol]);
 
-                                        try { if (keyCell != null) keyCell.Value!.Value2 = a.NewId; }
-                                        catch { try { if (keyCell != null) keyCell.Value!.Value2 = a.NewId; } catch { } }
+                                        if (keyCell?.Value == null) continue;
+
+                                        try
+                                        {
+                                            keyCell.Value.Value2 = a.NewId;
+                                        }
+                                        catch { }
                                     }
                                 }
                                 finally
                                 {
-                                    try { app!.EnableEvents = prevEnable; } catch { }
                                     _squelchSheetChange = false;
+                                    try { app!.EnableEvents = prevEnable; } catch { }
                                 }
+
                                 return 0;
                             }).ConfigureAwait(false);
                         }
@@ -386,12 +512,23 @@ namespace XQLite.AddIn
                     }
                 }
 
-                // (F) 펜딩 셀 변경(기존 행 수정분) 즉시 플러시
-                await _sync.FlushAllPendingsNowAsync(processTableOpsFirst: true).ConfigureAwait(false);
+                // (F) 펜딩(컬럼/테이블/셀)을 서버로 flush + 이후 새 데이터 Pull
+                try
+                {
+                    await _sync.FlushAllPendingsNowAsync(processTableOpsFirst: true).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    XqlLog.Warn("FlushAllPendingsNowAsync failed: " + ex.Message);
+                }
 
-                // 최신 데이터 Pull (per-table max_row_version 기반 게이팅은 XqlSync 안에서 처리)
+                try
                 {
                     var _ = _sync.PullSince(null);
+                }
+                catch (Exception ex)
+                {
+                    XqlLog.Warn("PullSince after commit failed: " + ex.Message);
                 }
 
                 // Pull 이후 한 번 더 스키마 정합성 확인 (이때도 DROP 은 보수적으로 동작)
@@ -414,7 +551,11 @@ namespace XQLite.AddIn
 
                 if (!isAutoTrigger)
                 {
-                    await OnExcelThreadAsync(() => { XqlSyncProgressForm.HideSingleton(); return 0; }).ConfigureAwait(false);
+                    await OnExcelThreadAsync(() =>
+                    {
+                        XqlSyncProgressForm.HideSingleton();
+                        return 0;
+                    }).ConfigureAwait(false);
                 }
             }
         }
@@ -469,6 +610,7 @@ namespace XQLite.AddIn
             {
                 if (wb != null)
                 {
+                    // 기존: 워크북별 영속 상태 초기화
                     _sync.InitPersistentState(wb.FullName, XqlConfig.Project);
 
                     // 🔹 XQLite 시트들에 대해 UserInterfaceOnly 보호 재적용
@@ -492,22 +634,63 @@ namespace XQLite.AddIn
                         }
                     }
 
-                    // 워크북이 막 열려서 화면에 올라온 첫 순간에는
-                    // SheetActivate 이벤트가 안 들어올 수 있으므로,
-                    // 여기서 메타헤더가 있는 ActiveSheet 기준으로 초기 Sync 을 한 번 시도한다.
+                    // ───────────────────────────────────────
+                    // 워크북 단위 "초기 Pull" 최적화
+                    //
+                    // - key = project + workbookFullName
+                    // - 한 워크북당 한 번만 자동 Sync 시도
+                    // - ActiveSheet 에 XQLite 헤더가 있을 때만 수행
+                    // - isAutoTrigger=true 로 호출 → Progress 링 미표시
+                    // ───────────────────────────────────────
                     try
                     {
-                        var activeWs = wb.ActiveSheet as Excel.Worksheet;
-                        if (activeWs != null)
+                        string proj = XqlConfig.Project ?? "default";
+                        string path;
+                        try
                         {
-                            if (XqlSheet.TryGetHeaderMarker(activeWs, out var hdr) && hdr != null)
+                            path = wb.FullName;
+                            if (string.IsNullOrWhiteSpace(path))
+                                path = wb.Name ?? "";
+                        }
+                        catch
+                        {
+                            path = wb.Name ?? "";
+                        }
+
+                        string key = $"{proj}::{path}";
+                        bool shouldFire = false;
+
+                        lock (_initialPullLock)
+                        {
+                            if (!_initialPullDoneForWorkbook.Contains(key))
                             {
-                                var sm = XqlAddIn.Sheet?.GetOrCreateSheet(activeWs.Name);
-                                if (sm != null)
+                                _initialPullDoneForWorkbook.Add(key);
+                                shouldFire = true;
+                            }
+                        }
+
+                        if (shouldFire)
+                        {
+                            try
+                            {
+                                var activeWs = wb.ActiveSheet as Excel.Worksheet;
+                                if (activeWs != null)
                                 {
-                                    // Fire and forget but on UI thread context if needed
-                                    _ = Cmd_SyncAsync(isAutoTrigger: true);
+                                    if (XqlSheet.TryGetHeaderMarker(activeWs, out var hdr) && hdr != null)
+                                    {
+                                        var sm = XqlAddIn.Sheet?.GetOrCreateSheet(activeWs.Name);
+                                        if (sm != null)
+                                        {
+                                            // Workbook 이 막 열려서 올라온 첫 시트에 대해
+                                            // 한 번만 자동 Sync 수행 (헤더가 있는 경우에만)
+                                            _ = Cmd_SyncAsync(isAutoTrigger: true);
+                                        }
+                                    }
                                 }
+                            }
+                            catch
+                            {
+                                // 자동 Sync 실패는 조용히 무시 (사용자 수동 Sync 가능)
                             }
                         }
                     }

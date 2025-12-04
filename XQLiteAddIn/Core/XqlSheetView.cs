@@ -748,6 +748,7 @@ namespace XQLite.AddIn
         }
 
         // ───────────────────────── 통합 엔트리: 헤더(plan) + 행 패치(patches)
+        // ───────────────────────── 통합 엔트리: 헤더(plan) + 행 패치(patches)
         internal static void ApplyPlanAndPatches(IReadOnlyDictionary<string, List<string>>? plan, IReadOnlyList<RowPatch>? patches)
         {
             if ((plan == null || plan.Count == 0) && (patches == null || patches.Count == 0))

@@ -40,6 +40,20 @@ namespace XQLite.AddIn
         // Stop/Dispose 이후에는 모든 타이머/구독 콜백이 바로 빠져나가도록 하는 게이트
         private bool IsActive => _started && !_disposed && !_cts.IsCancellationRequested;
 
+        // 🔹 마지막으로 알고 있는 서버 schema_hash (InitPersistentState/TryFetchServerMeta에서 채워짐)
+        public string? LastSchemaHash => _state.LastSchemaHash;
+
+        /// <summary>
+        /// SyncRows 등에서 서버가 새로운 schema_hash 를 반환했을 때 호출하여
+        /// 로컬 영속 상태에 반영한다.
+        /// </summary>
+        internal void UpdateSchemaHash(string? hash)
+        {
+            _state.LastSchemaHash = hash;
+            _state.LastMetaUtc = DateTime.UtcNow;
+            PersistState();
+        }
+
         // 생성자
         public XqlSync(IXqlBackend backend, XqlSheet sheet, int pushIntervalMs = 2000, int pullIntervalMs = 10000)
         {
@@ -230,8 +244,6 @@ namespace XQLite.AddIn
             finally { _pushSem.Release(); }
         }
 
-        // ========= Pull (기존 로직 유지) =========
-
         /// <summary>Pull(증분/부트스트랩 공유 경로). 새 시트면 헤더/데이터 손대지 않음.</summary>
         public async Task PullSince(long? sinceOverride = null)
         {
@@ -302,6 +314,7 @@ namespace XQLite.AddIn
                     var filtered = FilterPatchesByTableVersion(pr?.Patches, pr?.MaxByTable, _maxRowVersionByTable, ApplyAlias);
                     if (filtered is { Count: > 0 })
                     {
+                        // ✅ plan(null) + patches만 전달 — 헤더/스키마는 XqlSheetView가 서버 스키마 조회 후 자체 정렬
                         XqlSheetView.ApplyPlanAndPatches(null, filtered);
                     }
 
@@ -1227,6 +1240,7 @@ namespace XQLite.AddIn
             }).ConfigureAwait(false);
         }
 
+        // ========= 구독 이벤트 =========
         // ========= 구독 이벤트 =========
         private async void OnServerEvent(ServerEvent ev)
         {
