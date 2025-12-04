@@ -8,18 +8,19 @@
 // - 새 시트 자동 헤더 설치 금지(서버 스키마 없고 allowCreate=false면 UI 미변경)
 // - per-table MaxRowVersion을 .xql_state에 JSON으로 저장/복구(재시작 후 유지)
 // - 🔥 버전 게이팅: per-table max_row_version이 증가하지 않으면 UI에 일절 접근하지 않음
+using Microsoft.Office.Interop.Excel;
 using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using Excel = Microsoft.Office.Interop.Excel;
 using static XQLite.AddIn.XqlCommon;
-using System.Diagnostics;
+using Excel = Microsoft.Office.Interop.Excel;
 
 namespace XQLite.AddIn
 {
@@ -956,7 +957,7 @@ namespace XQLite.AddIn
 
                     try
                     {
-                        resp = await _backend.UpsertCells(toSend, _cts.Token).ConfigureAwait(false);
+                        resp = await _backend.SyncRows(SyncRequest.From(toSend).AsDataOnly(), _cts.Token).ConfigureAwait(false);
 
                         if (resp?.Errors is { Count: > 0 })
                             foreach (var err in resp.Errors) PushConflict(Conflict.System("upsert", err));

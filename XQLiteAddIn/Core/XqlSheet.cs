@@ -823,7 +823,7 @@ namespace XQLite.AddIn
                     using var _hdr = SmartCom<Excel.Range>.Wrap(_lo.Value.HeaderRowRange);
                     headerRange = _hdr.Value;
                     // 현재 표 헤더 레이아웃으로 재해석 (멀티 세그먼트 포함)
-                    XqlHeaderLayoutScanner.TryFromHeaderRange(ws, headerRange, out layout);
+                    XqlHeaderLayoutScanner.TryFromHeaderRange(ws, headerRange!, out layout);
                     lo = _lo.Detach();
                 }
                 else
@@ -834,7 +834,7 @@ namespace XQLite.AddIn
 
                     using var _hdr = SmartCom<Excel.Range>.Wrap(hdr);
                     headerRange = _hdr.Value;
-                    XqlHeaderLayoutScanner.TryFromHeaderRange(ws, headerRange, out layout);
+                    XqlHeaderLayoutScanner.TryFromHeaderRange(ws, headerRange!, out layout);
                 }
 
                 if (headerRange == null)

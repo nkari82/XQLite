@@ -1157,8 +1157,8 @@ namespace XQLite.AddIn
                                 if (string.IsNullOrWhiteSpace(rowKey)) continue;
 
                                 int excelRow = firstDataRow + i - 1;
-                                if (!rowMap.ContainsKey(rowKey))
-                                    rowMap[rowKey] = excelRow;
+                                if (!rowMap.ContainsKey(rowKey!))
+                                    rowMap[rowKey!] = excelRow;
                             }
                         }
                         else

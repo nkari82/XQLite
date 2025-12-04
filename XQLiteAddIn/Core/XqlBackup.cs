@@ -113,7 +113,7 @@ namespace XQLite.AddIn
                         // 행들을 Cell 단위 편평화(서버 upsertCells 사용)
                         var (edits, tempMap) = RowsToCellEdits(table, sm, chunkRows);
 
-                        var res = await _backend.UpsertCells(edits).ConfigureAwait(false);
+                        var res = await _backend.SyncRows(SyncRequest.From(edits)).ConfigureAwait(false);
 
                         // 충돌 로그 적재
                         if (res?.Conflicts is { Count: > 0 })
