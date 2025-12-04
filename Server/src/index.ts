@@ -1007,6 +1007,11 @@ const typeDefs = /* GraphQL */ `
     locks(project: String): [Lock!]!
   }
 
+  enum SyncMode {
+    FULL      # Commit / 헤더 변경 + 데이터
+    DATA_ONLY # 셀 자동 저장 / 펜딩 플러시
+  }
+
   type Mutation {
     upsertCells(cells: [CellEditInput!]!, project: String): UpsertResult!
     upsertRows(table: String!, rows: [JSON!]!, project: String): UpsertResult!
@@ -1017,6 +1022,7 @@ const typeDefs = /* GraphQL */ `
       desiredSchema: JSON!
       rowChanges: [JSON!]!
       project: String
+      mode: SyncMode!
     ): UpsertResult!
 
     deleteRows(table: String!, keys: [String!]!, hard: Boolean, project: String): Ok!
@@ -1898,15 +1904,28 @@ const resolvers = {
       return { max_row_version: maxRow, max_by_table: maxByTable, errors: errors.length ? errors : null, conflicts: [], assigned };
     },
 
+    // ────────────────────────────────────────────
+    // 스키마 + 데이터 통합 Sync (단일 진입점)
+    //   - mode = FULL      : Commit 버튼 (스키마 + 데이터 + schema_hash 게이팅)
+    //   - mode = DATA_ONLY : 자동 셀 플러시 (데이터만, 스키마/해시 가벼운 모드)
+    // ────────────────────────────────────────────
     sync: (
       _: unknown,
-      args: { baseSchemaHash: string; desiredSchema: any; rowChanges: any[]; project?: string },
+      args: {
+        baseSchemaHash?: string | null;
+        desiredSchema?: any;
+        rowChanges: any[];
+        project?: string;
+        mode?: 'FULL' | 'DATA_ONLY';
+      },
       ctx: any,
     ) => {
       const bundle = bundleFrom(ctx, args.project);
       const currentHash = computeSchemaHash(bundle);
+      const mode = (args.mode ?? 'FULL') as 'FULL' | 'DATA_ONLY';
       const base = (args.baseSchemaHash ?? '').trim();
 
+      // READONLY 모드는 모든 쓰기 차단 (FULL / DATA_ONLY 공통)
       if (READONLY) {
         const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
         const max = (mv?.v ?? 0) | 0;
@@ -1921,7 +1940,10 @@ const resolvers = {
         };
       }
 
-      if (base && base !== currentHash) {
+      // 🔹 FULL 모드에서만 schema_hash 게이팅
+      //   - Commit 시에는 "내가 보고 있던 스키마 버전"이 맞는지 검증
+      //   - DATA_ONLY 모드는 baseSchemaHash 무시 (가볍게 데이터만 반영)
+      if (mode === 'FULL' && base && base !== currentHash) {
         const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
         const max = (mv?.v ?? 0) | 0;
         const maxByTable = computeMaxByTable(bundle);
@@ -1940,15 +1962,20 @@ const resolvers = {
       const assigned: Array<{ table: string; temp_row_key: string | null; new_id: string }> = [];
 
       const tx = bundle.db.transaction(() => {
-        try {
-          applyDesiredSchema(bundle, args.desiredSchema, errors);
-        } catch (e: any) {
-          errors.push(`schema_apply_failed:${e?.message ?? e}`);
-          logError('[sync/applyDesiredSchema]', e);
+        // 🔹 FULL 모드에서만 desiredSchema 적용
+        if (mode === 'FULL' && args.desiredSchema) {
+          try {
+            applyDesiredSchema(bundle, args.desiredSchema, errors);
+          } catch (e: any) {
+            errors.push(`schema_apply_failed:${e?.message ?? e}`);
+            logError('[sync/applyDesiredSchema]', e);
+          }
         }
 
         const changes = Array.isArray(args.rowChanges) ? args.rowChanges : [];
-        applyRowChangesSync(bundle, changes, assigned, conflicts, errors);
+        if (changes.length > 0) {
+          applyRowChangesSync(bundle, changes, assigned, conflicts, errors);
+        }
       });
 
       try {
@@ -1963,6 +1990,7 @@ const resolvers = {
       const maxByTable = computeMaxByTable(bundle);
       const finalSchemaHash = computeSchemaHash(bundle);
 
+      // 브로드캐스트는 FULL / DATA_ONLY 공통
       publishEvents(bundle, Math.max(0, max - BROADCAST_BACKSCAN)).catch((e) => {
         logError('[sync publish error]', e);
       });
@@ -1976,6 +2004,7 @@ const resolvers = {
         schema_hash: finalSchemaHash,
       };
     },
+
 
     rebuildRowState: (_: unknown, args: { table?: string; project?: string }, ctx: any) => {
       if (READONLY) return { ok: true };

@@ -59,9 +59,6 @@ namespace XQLite.AddIn
         // Presence list
         Task<PresenceItem[]?> FetchPresence(CancellationToken ct = default);
 
-        // Row batch upsert (행 JSON) — 서버가 PK 자동발급 가능
-        Task<UpsertResult> UpsertRows(string table, List<Dictionary<string, object?>> rows, CancellationToken ct = default);
-
         // 상태 하트비트
         Task<long> Ping(CancellationToken ct = default);
 
@@ -105,17 +102,6 @@ namespace XQLite.AddIn
                 max_by_table
                 patches { table row_key row_version deleted cells }
             }
-        }";
-
-        private const string MUT_UPSERT_CELLS = @"
-        mutation($cells:[CellEditInput!]!){
-          upsertCells(cells:$cells){
-            max_row_version
-            max_by_table
-            errors
-            conflicts { table row_key column message server_version local_version }
-            assigned { table temp_row_key new_id }
-          }
         }";
 
         private const string MUT_PRESENCE = @"
@@ -163,26 +149,17 @@ namespace XQLite.AddIn
           alterColumns(table:$t, alters:$alters){ ok }
         }";
 
-        private const string MUT_UPSERT_ROWS = @"
-        mutation($table:String!,$rows:[JSON!]!){
-          upsertRows(table:$table, rows:$rows){
-            max_row_version
-            max_by_table
-            errors
-            assigned { table temp_row_key new_id }
-          }
-        }";
-
         // 🔹 스키마 + 데이터 통합 Sync
         //   - baseSchemaHash : 클라이언트가 마지막으로 본 서버 스키마 해시
         //   - desiredSchema  : 엑셀 헤더 기반 스키마(JSON)
         //   - rowChanges     : 행 패치 목록(JSON, table/row_key/deleted/cells)
         private const string MUT_SYNC_ROWS = @"
-        mutation($base:String!,$desired:JSON!,$changes:[JSON!]!){
+        mutation($base:String!,$desired:JSON!,$changes:[JSON!]!,$mode:SyncMode!){
           sync(
             baseSchemaHash:$base,
             desiredSchema:$desired,
-            rowChanges:$changes
+            rowChanges:$changes,
+            mode:$mode
           ){
             max_row_version
             max_by_table
@@ -808,27 +785,6 @@ namespace XQLite.AddIn
             return arr.Where(p => p != null).ToArray();
         }
 
-        // 행 단위 업서트 (PK 미포함 → 서버 자동발급 가정, 반영은 Pull/Subscription으로 수신)
-        public async Task<UpsertResult> UpsertRows(string table, List<Dictionary<string, object?>> rows, CancellationToken ct = default)
-        {
-            var normRows = rows.Select(row =>
-            {
-                var obj = new Dictionary<string, object?>(StringComparer.Ordinal);
-                foreach (var kv in row)
-                    obj[kv.Key] = ValueToString(kv.Value);
-                return (object)obj;
-            }).ToList();
-
-            var req = new GraphQLRequest
-            {
-                Query = MUT_UPSERT_ROWS,
-                Variables = new { table, rows = normRows }
-            };
-
-            var resp = await SendMutationSafeAsync<JObject>(req, ct).ConfigureAwait(false);
-            return ParseUpsert(resp.Data);
-        }
-
         // V2 스냅샷(오브젝트 배열) → RowPatch 변환
         public async Task<List<RowPatch>> FetchRowsSnapshot(string table, CancellationToken ct = default)
         {
@@ -877,39 +833,97 @@ namespace XQLite.AddIn
             }
         }
 
+        // 셀 단위 업서트 → sync(mode:DATA_ONLY) 래핑
         public async Task<UpsertResult> UpsertCells(IEnumerable<EditCell> cells, CancellationToken ct = default)
         {
-            var payload = cells
-                .Where(c => c != null &&
-                            !string.IsNullOrWhiteSpace(c.Table) &&
-                            !string.IsNullOrWhiteSpace(c.Column))
-                .Select(c => new
-                {
-                    table = c.Table.Trim(),
-                    row_key = (ValueToString(c.RowKey) ?? "").Trim(),
-                    column = c.Column.Trim(),
-                    value = ValueToString(c.Value)
-                })
-                .ToArray();
-
-            if (payload.Length == 0)
+            if (cells == null)
+            {
                 return new UpsertResult
                 {
                     MaxRowVersion = 0,
                     Errors = null,
                     Conflicts = null,
                     Assigned = null,
-                    MaxByTable = null
+                    MaxByTable = null,
+                    SchemaHash = null
                 };
+            }
 
-            var req = new GraphQLRequest
+            // 1) 유효한 셀만 필터링 + 정규화
+            var flat = cells
+                .Where(c => c.Table != null && c.Column != null)
+                .Select(c => new
+                {
+                    Table = (c.Table ?? "").Trim(),
+                    RowKey = (ValueToString(c.RowKey) ?? "").Trim(),
+                    Column = (c.Column ?? "").Trim(),
+                    Value = c.Value
+                })
+                .Where(x => !string.IsNullOrWhiteSpace(x.Table) &&
+                            !string.IsNullOrWhiteSpace(x.Column))
+                .ToArray();
+
+            if (flat.Length == 0)
             {
-                Query = MUT_UPSERT_CELLS,
-                Variables = new { cells = payload }
+                return new UpsertResult
+                {
+                    MaxRowVersion = 0,
+                    Errors = null,
+                    Conflicts = null,
+                    Assigned = null,
+                    MaxByTable = null,
+                    SchemaHash = null
+                };
+            }
+
+            // 2) (table,row_key) 기준으로 묶어서 SyncRowChange 생성
+            var rowMap = new Dictionary<(string Table, string RowKey), SyncRowChange>();
+
+            foreach (var e in flat)
+            {
+                var key = (e.Table, e.RowKey);
+                if (!rowMap.TryGetValue(key, out var change))
+                {
+                    change = new SyncRowChange
+                    {
+                        Table = e.Table,
+                        RowKey = e.RowKey,
+                        Deleted = false,
+                        Cells = new Dictionary<string, object?>(StringComparer.Ordinal)
+                    };
+                    rowMap[key] = change;
+                }
+
+                change.Cells[e.Column] = e.Value;
+            }
+
+            var req = new SyncRequest
+            {
+                BaseSchemaHash = string.Empty,   // DATA_ONLY 모드에서는 서버에서 무시
+                DesiredSchema = null,
+                Mode = SyncMode.DataOnly
             };
 
-            var resp = await SendMutationSafeAsync<JObject>(req, ct).ConfigureAwait(false);
-            return ParseUpsert(resp.Data);
+            foreach (var ch in rowMap.Values)
+            {
+                if (ch.Cells != null && ch.Cells.Count > 0)
+                    req.RowChanges.Add(ch);
+            }
+
+            if (req.RowChanges.Count == 0)
+            {
+                return new UpsertResult
+                {
+                    MaxRowVersion = 0,
+                    Errors = null,
+                    Conflicts = null,
+                    Assigned = null,
+                    MaxByTable = null,
+                    SchemaHash = null
+                };
+            }
+
+            return await SyncRows(req, ct).ConfigureAwait(false);
         }
 
         public async Task<List<ColumnInfo>> GetTableColumns(string table, CancellationToken ct = default)
@@ -1194,6 +1208,7 @@ namespace XQLite.AddIn
         }
 
         // ── 스키마 + 데이터 통합 Sync (next.md 6번) ───────────────────────
+        // ── 스키마 + 데이터 통합 Sync (next.md 6번) ───────────────────────
         public async Task<UpsertResult> SyncRows(SyncRequest request, CancellationToken ct = default)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
@@ -1229,6 +1244,13 @@ namespace XQLite.AddIn
                 };
             }).ToList();
 
+            // SyncMode → GraphQL enum 문자열(FULL / DATA_ONLY)
+            var modeStr = request.Mode switch
+            {
+                SyncMode.DataOnly => "DATA_ONLY",
+                _ => "FULL"
+            };
+
             var req = new GraphQLRequest
             {
                 Query = MUT_SYNC_ROWS,
@@ -1236,7 +1258,8 @@ namespace XQLite.AddIn
                 {
                     @base = baseHash,
                     desired = request.DesiredSchema ?? new { },
-                    changes = normChanges
+                    changes = normChanges,
+                    mode = modeStr
                 }
             };
 
@@ -1369,6 +1392,13 @@ namespace XQLite.AddIn
         public LockDto[]? locks { get; set; }
     }
 
+    // SyncRows 호출 모드 (Commit/자동저장 공용)
+    internal enum SyncMode
+    {
+        Full,      // 스키마 + 데이터 (Commit 버튼 등)
+        DataOnly   // 데이터만 (자동 저장, Recover, UpsertCells/Rows 래핑)
+    }
+
 
     // 스키마 + 행 변경을 한 번에 보내기 위한 요청 DTO
     internal sealed class SyncRequest
@@ -1383,7 +1413,11 @@ namespace XQLite.AddIn
 
         // 행 변경 목록
         public List<SyncRowChange> RowChanges { get; } = new();
+
+        // Sync 호출 모드 (기본: Full)
+        public SyncMode Mode { get; set; } = SyncMode.Full;
     }
+
 
     internal sealed class SyncRowChange
     {
@@ -1394,5 +1428,4 @@ namespace XQLite.AddIn
         // 컬럼명 → 값 (C# 측에서는 object, 전송 시에는 ValueToString 으로 정규화)
         public Dictionary<string, object?> Cells { get; set; } = new(StringComparer.Ordinal);
     }
-
 }

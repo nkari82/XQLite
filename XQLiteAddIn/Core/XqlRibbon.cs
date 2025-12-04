@@ -297,8 +297,10 @@ namespace XQLite.AddIn
         // ───────────────────────── Backup / Recover / Diagnostics ─────────────────────────
         public void OnRecover(IRibbonControl _)
         {
+#if false
             try { XqlRecoverForm.ShowSingleton(); }
             catch (Exception ex) { MessageBox.Show("Recover UI failed: " + ex.Message, "XQLite"); }
+#endif
         }
 
         public void OnExport(IRibbonControl _)
