@@ -516,16 +516,23 @@ function applyDesiredSchema(bundle: DBBundle, rawDesired: any, errors: string[])
 
   function pushSpec(t: any) {
     if (!t) return;
+
     const table = (t.table ?? t.name ?? '').trim();
     const colsRaw = Array.isArray(t.columns) ? t.columns : [];
-    if (!table || colsRaw.length === 0) return;
-    const cols = colsRaw.map((c: any) => ({
+
+    // 🔧 타입 명시
+    type ColDesc = { name: string; type: string | null; pk: boolean; notNull: boolean };
+
+    const cols: ColDesc[] = colsRaw.map((c: any) => ({
       name: (c?.name ?? '').trim(),
       type: (c?.type ?? null),
       pk: !!c?.pk,
       notNull: !!c?.notNull,
     }));
+
+    // 🔧 이제 c는 ColDesc로 인식되어 c.name 오류 없음
     if (!cols.some(c => c.name)) return;
+
     specs.push({ table, columns: cols });
   }
 
