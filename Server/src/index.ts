@@ -505,6 +505,365 @@ function ensureColumns(bundle: DBBundle, table: string, columns: string[]) {
   tx();
 }
 
+// ────────── desiredSchema 적용 (Sync 용) ──────────
+
+function applyDesiredSchema(bundle: DBBundle, rawDesired: any, errors: string[]) {
+  if (!rawDesired) return;
+
+  type TableSpec = { table: string; columns: Array<{ name?: string; type?: string | null; pk?: boolean; notNull?: boolean }> };
+
+  const specs: TableSpec[] = [];
+
+  function pushSpec(t: any) {
+    if (!t) return;
+    const table = (t.table ?? t.name ?? '').trim();
+    const colsRaw = Array.isArray(t.columns) ? t.columns : [];
+    if (!table || colsRaw.length === 0) return;
+    const cols = colsRaw.map((c: any) => ({
+      name: (c?.name ?? '').trim(),
+      type: (c?.type ?? null),
+      pk: !!c?.pk,
+      notNull: !!c?.notNull,
+    }));
+    if (!cols.some(c => c.name)) return;
+    specs.push({ table, columns: cols });
+  }
+
+  if (Array.isArray(rawDesired?.tables)) {
+    for (const t of rawDesired.tables) pushSpec(t);
+  } else if (Array.isArray(rawDesired)) {
+    for (const t of rawDesired) pushSpec(t);
+  } else if (typeof rawDesired === 'object') {
+    if (rawDesired.table || rawDesired.name) {
+      pushSpec(rawDesired);
+    } else {
+      for (const [k, v] of Object.entries(rawDesired)) {
+        if (!v) continue;
+        pushSpec({ table: k, ...(v as any) });
+      }
+    }
+  }
+
+  for (const spec of specs) {
+    applyDesiredTableSpec(bundle, spec, errors);
+  }
+}
+
+function applyDesiredTableSpec(
+  bundle: DBBundle,
+  spec: { table: string; columns: Array<{ name?: string; type?: string | null; pk?: boolean; notNull?: boolean }> },
+  errors: string[],
+) {
+  const table = spec.table;
+  const desiredCols = spec.columns.filter(c => (c.name ?? '').trim().length > 0);
+  if (!table || desiredCols.length === 0) return;
+
+  const info0 = bundle.stmts.tableInfo(table);
+  if (info0.length === 0) {
+    // 테이블이 없으면 생성
+    const pkCol = desiredCols.find(c => c.pk) ?? desiredCols[0];
+    const pkName = (pkCol.name ?? '').trim();
+    const pkType = (pkCol.type ?? '').trim().toUpperCase();
+
+    const colDefs: string[] = [];
+    for (const c of desiredCols) {
+      const name = (c.name ?? '').trim();
+      if (!name) continue;
+      let t = (c.type ?? '').trim().toUpperCase();
+      if (!t) t = name.toLowerCase() === pkName.toLowerCase() ? 'INTEGER' : 'TEXT';
+      const notNull = c.notNull ? ' NOT NULL' : '';
+      const pk = name.toLowerCase() === pkName.toLowerCase() ? ' PRIMARY KEY' : '';
+      colDefs.push(`${escapeIdent(name)} ${t}${notNull}${pk}`);
+    }
+
+    if (colDefs.length === 0) return;
+    const sql = `CREATE TABLE IF NOT EXISTS ${escapeIdent(table)} ( ${colDefs.join(', ')} )`;
+
+    try {
+      bundle.db.exec(sql);
+    } catch (e: any) {
+      errors.push(`schema_create_failed:${table}:${e?.message ?? e}`);
+      logError('[sync/createTable]', e);
+    }
+    return;
+  }
+
+  // 이미 있는 테이블이면, 원하는 컬럼이 없을 때만 ADD COLUMN (DROP/타입변경은 여기서 하지 않음)
+  const existingLc = new Set(info0.map(c => (c.name ?? '').trim().toLowerCase()));
+
+  const toAdd = desiredCols
+    .map(c => (c.name ?? '').trim())
+    .filter(n => n.length > 0)
+    .filter(n => !existingLc.has(n.toLowerCase()))
+    .filter(n => !RESERVED_MAIN_LC.has(n.toLowerCase()));
+
+  if (toAdd.length === 0) return;
+
+  const tx = bundle.db.transaction(() => {
+    for (const name of toAdd) {
+      const desc = desiredCols.find(c => (c.name ?? '').trim().toLowerCase() === name.toLowerCase());
+      const t = (desc?.type ?? '').trim().toUpperCase() || 'TEXT';
+      const notNull = desc?.notNull ? ' NOT NULL' : '';
+      bundle.db.exec(
+        `ALTER TABLE ${escapeIdent(table)} ADD COLUMN ${escapeIdent(name)} ${t}${notNull}`,
+      );
+      existingLc.add(name.toLowerCase());
+    }
+  });
+
+  try { tx(); } catch (e: any) {
+    errors.push(`schema_add_columns_failed:${table}:${e?.message ?? e}`);
+    logError('[sync/addColumns]', e);
+  }
+}
+
+// ────────── rowChanges 적용 (Sync 용) ──────────
+
+function applyRowChangesSync(
+  bundle: DBBundle,
+  rawChanges: any[],
+  assigned: Array<{ table: string; temp_row_key: string | null; new_id: string }>,
+  conflicts: any[],
+  errors: string[],
+) {
+  if (!Array.isArray(rawChanges) || rawChanges.length === 0) return;
+
+  type Change = { table?: string; row_key?: any; deleted?: any; cells?: any };
+
+  const byTable = new Map<string, Change[]>();
+
+  for (const r of rawChanges as Change[]) {
+    const table = (r.table ?? '').trim();
+    if (!table) continue;
+    if (!byTable.has(table)) byTable.set(table, []);
+    byTable.get(table)!.push(r);
+  }
+
+  for (const [table, changes] of byTable.entries()) {
+    let info0 = bundle.stmts.tableInfo(table);
+    if (info0.length === 0) {
+      try {
+        bundle.db.exec(`CREATE TABLE IF NOT EXISTS ${escapeIdent(table)} ( id INTEGER PRIMARY KEY )`);
+        info0 = bundle.stmts.tableInfo(table);
+      } catch (e: any) {
+        errors.push(`sync_create_table_failed:${table}:${e?.message ?? e}`);
+        logError('[sync/autoCreate]', e);
+        continue;
+      }
+    }
+    if (info0.length === 0) continue;
+
+    const pk = info0.find(c => (c.pk | 0) > 0)?.name ?? 'id';
+    const pkType = (info0.find(c => (c.pk | 0) > 0)?.type || '').toUpperCase();
+
+    const nameMap = new Map<string, string>();
+    for (const c of info0) {
+      const n = (c.name ?? '').trim();
+      if (!n) continue;
+      nameMap.set(n.toLowerCase(), n);
+    }
+
+    for (const ch of changes) {
+      const rowKeyRaw = ch.row_key;
+      const isDelete = !!ch.deleted;
+
+      const cellsInput = (ch.cells && typeof ch.cells === 'object') ? ch.cells as Record<string, any> : {};
+      const kv: Record<string, any> = {};
+      const mappedCols: string[] = [];
+
+      for (const k of Object.keys(cellsInput)) {
+        if (k === '__row') continue;
+        const keyTrim = String(k).trim();
+        if (!keyTrim) continue;
+        if (keyTrim.toLowerCase() === pk.toLowerCase()) continue;
+        const real = nameMap.get(keyTrim.toLowerCase()) ?? keyTrim;
+        kv[real] = cellsInput[k];
+        mappedCols.push(real);
+      }
+
+      const cols = Array.from(new Set(mappedCols));
+      const hasAnyUserValue = cols.some(c => {
+        const v = kv[c];
+        return v != null && String(v).length > 0;
+      });
+
+      const tempRowKey = (typeof cellsInput['__row'] === 'string' && cellsInput['__row'].trim().length > 0)
+        ? String(cellsInput['__row']).trim()
+        : null;
+
+      // 삭제 패치
+      if (isDelete) {
+        const rowKeyStr = String(rowKeyRaw ?? '').trim();
+        if (!rowKeyStr) continue;
+
+        const id = coercePkValue(pkType, rowKeyStr);
+        const rv = nextRowVersion(bundle);
+        const ts = nowMs();
+
+        bundle.stmts.insertEvent.run({
+          row_version: rv,
+          ts,
+          table_name: table,
+          row_key: String(id),
+          deleted: 1,
+          cells: JSON.stringify({}),
+        });
+        bundle.stmts.rowStateUpsert.run({
+          table_name: table,
+          row_key: String(id),
+          row_version: rv,
+          ts,
+          deleted: 1,
+        });
+        bundle.stmts.auditInsert.run({
+          ts,
+          user: 'excel',
+          table_name: table,
+          row_key: String(id),
+          column: 'deleted',
+          old_value: '0',
+          new_value: '1',
+          row_version: rv,
+        });
+        continue;
+      }
+
+      const hasPk = (() => {
+        const s = String(rowKeyRaw ?? '').trim();
+        return s.length > 0;
+      })();
+
+      const rv = nextRowVersion(bundle);
+      const ts = nowMs();
+
+      if (!hasPk) {
+        if (!(pk === 'id' && (pkType === '' || pkType === 'INTEGER'))) {
+          errors.push(`sync: table ${table} has non-integer PK; cannot auto-assign for rows without PK`);
+          continue;
+        }
+
+        const infoIns = bundle.db
+          .prepare(`INSERT INTO ${escapeIdent(table)} DEFAULT VALUES`)
+          .run();
+        const newId = Number(infoIns.lastInsertRowid);
+
+        if (hasAnyUserValue && cols.length > 0) {
+          const param: any = { id: newId };
+          const setClauses: string[] = [];
+          cols.forEach((c, idx) => {
+            const pname = `p${idx}`;
+            setClauses.push(`${escapeIdent(c)}=@${pname}`);
+            param[pname] = kv[c];
+          });
+          const sets = setClauses.join(', ');
+          bundle.db
+            .prepare(`UPDATE ${escapeIdent(table)} SET ${sets} WHERE id=@id`)
+            .run(param);
+        }
+
+        bundle.stmts.auditInsert.run({
+          ts,
+          user: 'excel',
+          table_name: table,
+          row_key: String(newId),
+          column: hasAnyUserValue ? '(new)' : '(alloc)',
+          old_value: null,
+          new_value: null,
+          row_version: rv,
+        });
+        bundle.stmts.insertEvent.run({
+          row_version: rv,
+          ts,
+          table_name: table,
+          row_key: String(newId),
+          deleted: 0,
+          cells: JSON.stringify(hasAnyUserValue ? kv : {}),
+        });
+        bundle.stmts.rowStateUpsert.run({
+          table_name: table,
+          row_key: String(newId),
+          row_version: rv,
+          ts,
+          deleted: 0,
+        });
+
+        assigned.push({
+          table,
+          temp_row_key: tempRowKey,
+          new_id: String(newId),
+        });
+      } else {
+        const rowKeyStr = String(rowKeyRaw ?? '').trim();
+        const id = coercePkValue(pkType, rowKeyStr);
+        const before = bundle.stmts.selectRowByPk(table, pk, id) ?? null;
+
+        if (before) {
+          if (cols.length > 0) {
+            const param: any = { pk: id };
+            const setClauses: string[] = [];
+            cols.forEach((c, idx) => {
+              const pname = `p${idx}`;
+              setClauses.push(`${escapeIdent(c)}=@${pname}`);
+              param[pname] = kv[c];
+            });
+            const sets = setClauses.join(', ');
+            bundle.db
+              .prepare(`UPDATE ${escapeIdent(table)} SET ${sets} WHERE ${escapeIdent(pk)}=@pk`)
+              .run(param);
+          }
+        } else {
+          const allCols = [pk, ...cols];
+          if (allCols.length > 0) {
+            const param: any = {};
+            const colIdLc = pk.toLowerCase();
+            const placeholders: string[] = [];
+            allCols.forEach((c, idx) => {
+              const pname = `p${idx}`;
+              placeholders.push(`@${pname}`);
+              if (c.toLowerCase() === colIdLc) param[pname] = id;
+              else param[pname] = kv[c];
+            });
+            bundle.db
+              .prepare(`INSERT INTO ${escapeIdent(table)}(${allCols.map(escapeIdent).join(', ')}) VALUES(${placeholders.join(', ')})`)
+              .run(param);
+          }
+        }
+
+        for (const c of cols) {
+          const oldVal = before ? (before[c] != null ? String(before[c]) : null) : null;
+          const newVal = kv[c] != null ? String(kv[c]) : null;
+          bundle.stmts.auditInsert.run({
+            ts,
+            user: 'excel',
+            table_name: table,
+            row_key: String(id),
+            column: c,
+            old_value: oldVal,
+            new_value: newVal,
+            row_version: rv,
+          });
+        }
+
+        bundle.stmts.insertEvent.run({
+          row_version: rv,
+          ts,
+          table_name: table,
+          row_key: String(id),
+          deleted: 0,
+          cells: JSON.stringify(kv),
+        });
+        bundle.stmts.rowStateUpsert.run({
+          table_name: table,
+          row_key: String(id),
+          row_version: rv,
+          ts,
+          deleted: 0,
+        });
+      }
+    }
+  }
+}
+
 // ────────────────────────────────────────────────────────────
 // GraphQL Schema
 // ────────────────────────────────────────────────────────────
@@ -547,6 +906,7 @@ const typeDefs = /* GraphQL */ `
     errors: [String!]
     conflicts: [Conflict!]
     assigned: [AssignedId!]
+    schema_hash: String
   }
 
   type PresenceItem {
@@ -643,6 +1003,15 @@ const typeDefs = /* GraphQL */ `
   type Mutation {
     upsertCells(cells: [CellEditInput!]!, project: String): UpsertResult!
     upsertRows(table: String!, rows: [JSON!]!, project: String): UpsertResult!
+
+    # 스키마 + 데이터 통합 Sync
+    sync(
+      baseSchemaHash: String!
+      desiredSchema: JSON!
+      rowChanges: [JSON!]!
+      project: String
+    ): UpsertResult!
+
     deleteRows(table: String!, keys: [String!]!, hard: Boolean, project: String): Ok!
     createTable(table: String!, key: String!, project: String): Ok!
     addColumns(table: String!, columns: [ColumnDefInput!]!, project: String): Ok!
@@ -1520,6 +1889,85 @@ const resolvers = {
         console.error('[upsertRows publish error]', e?.message ?? e);
       });
       return { max_row_version: maxRow, max_by_table: maxByTable, errors: errors.length ? errors : null, conflicts: [], assigned };
+    },
+
+    sync: (
+      _: unknown,
+      args: { baseSchemaHash: string; desiredSchema: any; rowChanges: any[]; project?: string },
+      ctx: any,
+    ) => {
+      const bundle = bundleFrom(ctx, args.project);
+      const currentHash = computeSchemaHash(bundle);
+      const base = (args.baseSchemaHash ?? '').trim();
+
+      if (READONLY) {
+        const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
+        const max = (mv?.v ?? 0) | 0;
+        const maxByTable = computeMaxByTable(bundle);
+        return {
+          max_row_version: max,
+          max_by_table: maxByTable,
+          errors: ['READONLY'],
+          conflicts: [],
+          assigned: [],
+          schema_hash: currentHash,
+        };
+      }
+
+      if (base && base !== currentHash) {
+        const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
+        const max = (mv?.v ?? 0) | 0;
+        const maxByTable = computeMaxByTable(bundle);
+        return {
+          max_row_version: max,
+          max_by_table: maxByTable,
+          errors: ['SCHEMA_HASH_MISMATCH'],
+          conflicts: [],
+          assigned: [],
+          schema_hash: currentHash,
+        };
+      }
+
+      const errors: string[] = [];
+      const conflicts: any[] = [];
+      const assigned: Array<{ table: string; temp_row_key: string | null; new_id: string }> = [];
+
+      const tx = bundle.db.transaction(() => {
+        try {
+          applyDesiredSchema(bundle, args.desiredSchema, errors);
+        } catch (e: any) {
+          errors.push(`schema_apply_failed:${e?.message ?? e}`);
+          logError('[sync/applyDesiredSchema]', e);
+        }
+
+        const changes = Array.isArray(args.rowChanges) ? args.rowChanges : [];
+        applyRowChangesSync(bundle, changes, assigned, conflicts, errors);
+      });
+
+      try {
+        tx();
+      } catch (e: any) {
+        errors.push(String(e?.message ?? e));
+        logError('[sync/tx error]', e);
+      }
+
+      const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
+      const max = (mv?.v ?? 0) | 0;
+      const maxByTable = computeMaxByTable(bundle);
+      const finalSchemaHash = computeSchemaHash(bundle);
+
+      publishEvents(bundle, Math.max(0, max - BROADCAST_BACKSCAN)).catch((e) => {
+        logError('[sync publish error]', e);
+      });
+
+      return {
+        max_row_version: max,
+        max_by_table: maxByTable,
+        errors: errors.length ? errors : null,
+        conflicts: conflicts.length ? conflicts : null,
+        assigned,
+        schema_hash: finalSchemaHash,
+      };
     },
 
     rebuildRowState: (_: unknown, args: { table?: string; project?: string }, ctx: any) => {
