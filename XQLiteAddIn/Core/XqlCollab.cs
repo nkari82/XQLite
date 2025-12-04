@@ -1,4 +1,4 @@
-﻿// XqlCollab.cs — SmartCom<T> 적용 (UI-thread marshaling via XqlCommon.OnExcelThreadAsync)
+﻿// XqlCollab.cs — HeaderLayout 기반 리팩토링 완전 적용 버전
 using ExcelDna.Integration;
 using System;
 using System.Collections.Generic;
@@ -29,8 +29,6 @@ namespace XQLite.AddIn
 
         private readonly HashSet<string> _myLocalLocks = new(StringComparer.Ordinal);
 
-        // 마지막 스냅샷 기준으로 "잠금 UI가 적용되어 있던 시트" 목록
-        // (다음 스냅샷에서 해당 시트에 락이 하나도 없으면 빈 스냅샷으로 호출해서 UI를 정리한다)
         private readonly HashSet<string> _lastLockSheets = new(StringComparer.OrdinalIgnoreCase);
 
         public XqlCollab(IXqlBackend backend, string nickname, int refreshSec = 3)
@@ -39,7 +37,7 @@ namespace XQLite.AddIn
             _nickname = string.IsNullOrWhiteSpace(nickname) ? "anonymous" : nickname.Trim();
 
             _refresh = new Timer(async _ => await SafeRefresh().ConfigureAwait(false), null, Timeout.Infinite, Timeout.Infinite);
-            _ = SafeRefresh(); // 즉시 1회
+            _ = SafeRefresh();
             _refresh.Change(TimeSpan.FromSeconds(refreshSec), TimeSpan.FromSeconds(refreshSec));
         }
 
@@ -52,16 +50,11 @@ namespace XQLite.AddIn
             }
             catch { }
 
-            // 콜라보 세션이 종료될 때, 마지막으로 잠금 UI가 적용되어 있던 시트들의
-            // 테두리/툴팁/Locked 상태를 한 번 정리해 준다.
             try
             {
                 lock (_lastLockSheets)
                 {
-                    if (_lastLockSheets.Count == 0)
-                    {
-                        return;
-                    }
+                    if (_lastLockSheets.Count == 0) return;
 
                     foreach (var sheet in _lastLockSheets.ToArray())
                     {
@@ -71,19 +64,16 @@ namespace XQLite.AddIn
                     _lastLockSheets.Clear();
                 }
             }
-            catch
-            {
-                // non-fatal
-            }
+            catch { }
         }
 
-        // 선택 변경 시 즉시 presence 디바운스 전송
+        // 선택 변경 시 presence 디바운스
         public void SelectionChanged(string sheet, string cellAddr)
         {
             try
             {
                 var now = NowMs();
-                if (now - _lastPresenceMs < 800) return; // 0.8s 디바운스
+                if (now - _lastPresenceMs < 800) return;
 
                 var sig = $"{sheet}|{cellAddr}";
                 if (sig == _lastPresenceSig) return;
@@ -95,43 +85,28 @@ namespace XQLite.AddIn
                 var nick = XqlConfig.Nickname ?? Environment.UserName;
                 if (be == null || string.IsNullOrWhiteSpace(nick)) return;
 
-                // 비차단 fire-and-forget (백엔드 호출은 UI 스레드 불필요)
                 _ = be.PresenceTouch(nick, sheet, cellAddr);
             }
-            catch
-            {
-                // non-fatal
-            }
+            catch { }
         }
 
-        // ─────────────────────────────────────────────────────────────────────
-        // Presence
-        // ─────────────────────────────────────────────────────────────────────
-        // ─────────────────────────────────────────────────────────────────────
-        // Presence
-        // ─────────────────────────────────────────────────────────────────────
+        // ───────── Presence + Lock Refresh
         private async Task SafeRefresh()
         {
             try
             {
                 var (sheet, cell) = await TryGetCurrentSheetAndCellKeyOrNullAsync().ConfigureAwait(false);
 
-                // 1) presence
                 await _backend.PresenceTouch(_nickname, sheet, cell).ConfigureAwait(false);
 
-                // 2) 서버에서 잠금 스냅샷 가져오기
                 var serverLocks = await _backend.FetchLocks().ConfigureAwait(false);
-
-                // 2-1) 리스트로 고정
                 var lockList = serverLocks?.ToList() ?? new List<LockInfo>();
 
-                // 2-2) 내 로컬 잠금(_myLocalLocks)과 합집합 만들기
                 lock (_myLocalLocks)
                 {
                     foreach (var key in _myLocalLocks)
                     {
-                        if (string.IsNullOrWhiteSpace(key))
-                            continue;
+                        if (string.IsNullOrWhiteSpace(key)) continue;
 
                         bool exists = lockList.Any(lk =>
                             string.Equals(lk.ResourceKey, key, StringComparison.OrdinalIgnoreCase) &&
@@ -148,17 +123,14 @@ namespace XQLite.AddIn
                     }
                 }
 
-                // 3) 시트별로 그룹핑해서 UI 반영
                 var bySheet = lockList
                     .GroupBy(lk => XqlSheet.TryParse(lk.ResourceKey, out var desc) ? desc.Sheet : "")
                     .Where(g => !string.IsNullOrWhiteSpace(g.Key));
 
-                // 이번 스냅샷 기준으로 실제 락이 존재하는 시트들
                 var currentSheets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
                 lock (_lastLockSheets)
                 {
-                    // 3-1) 락이 존재하는 시트들에 대해 ApplyCollabLocks 호출
                     foreach (var g in bySheet)
                     {
                         var sheetName = g.Key;
@@ -166,12 +138,10 @@ namespace XQLite.AddIn
                         XqlSheetView.ApplyCollabLocks(sheetName, g, _nickname);
                     }
 
-                    // 3-2) 이전에는 락이 있었지만, 이번 스냅샷에는 하나도 없는 시트들 정리
                     foreach (var s in _lastLockSheets)
                     {
                         if (!currentSheets.Contains(s))
                         {
-                            // 빈 스냅샷으로 호출 → 이전 락 UI(테두리/툴팁/Locked) 복원
                             XqlSheetView.ApplyCollabLocks(s, Array.Empty<LockInfo>(), _nickname);
                         }
                     }
@@ -181,15 +151,11 @@ namespace XQLite.AddIn
                         _lastLockSheets.Add(s);
                 }
             }
-            catch
-            {
-                // 네트워크/일시 오류 무시
-            }
+            catch { }
         }
 
-        // ─────────────────────────────────────────────────────────────────────
-        // Lock APIs (상대키 기반)
-        // ─────────────────────────────────────────────────────────────────────
+        // ───────── Lock API (상대키 기반)
+
         public async Task<bool> Acquire(string resourceKey)
         {
             try
@@ -201,7 +167,6 @@ namespace XQLite.AddIn
 
                 await _backend.AcquireLock(resourceKey, _nickname).ConfigureAwait(false);
 
-                // 로컬 캐시에 내가 잡은 잠금 기록
                 lock (_myLocalLocks)
                 {
                     _myLocalLocks.Add(resourceKey);
@@ -209,62 +174,34 @@ namespace XQLite.AddIn
 
                 return true;
             }
-            catch
-            {
-                return false;
-            }
+            catch { return false; }
         }
 
-
-        // XqlCollab.cs
-
-        /// <summary>
-        /// 내가 잡은 모든 잠금을 해제 (Unlock My Locks 메뉴에서 사용)
-        /// </summary>
         public async Task<bool> ReleaseByMe()
         {
             try
             {
-                // 1) 백엔드에서 내 닉네임으로 잡힌 모든 잠금 해제
                 await _backend.ReleaseLocksBy(_nickname).ConfigureAwait(false);
 
-                // 2) 로컬 캐시 초기화
                 lock (_myLocalLocks)
                 {
                     _myLocalLocks.Clear();
                 }
 
-                // 3) 바로 락 스냅샷 다시 반영 → 테두리/툴팁/Locked 상태 복원
                 await SafeRefresh().ConfigureAwait(false);
 
                 return true;
             }
-            catch
-            {
-                return false;
-            }
+            catch { return false; }
         }
 
-        /// <summary>
-        /// UI에서 쓰기 좋은 별칭: 내 모든 잠금을 언락
-        /// </summary>
         public Task<bool> UnlockMyLocks() => ReleaseByMe();
 
-
-        /// <summary>
-        /// 현재 Selection 에 해당하는 리소스 키들을 계산해서 한 번에 해제
-        /// (Unlock Selection 메뉴에서 사용)
-        /// 
-        /// - 열 단위 락(col) + 셀 단위 락(cell)을 모두 계산
-        /// - 리소스 키 포맷은 XqlSheet.ColumnKey / CellKey 와 동일:
-        ///   col:Sheet:Table:HhRowChCol:dx=...
-        ///   cell:Sheet:Table:HhRowChCol:dr=...:dc=...
-        /// </summary>
+        // ───────── next.md: 멀티 세그먼트 헤더 기반 ReleaseSelection
         public async Task<bool> ReleaseSelection()
         {
             try
             {
-                // 1) Excel에서 Selection 스냅샷 + 리소스 키 목록 만들기 (UI 스레드)
                 var keys = await OnExcelThreadAsync<List<string>>(() =>
                 {
                     var list = new List<string>();
@@ -276,43 +213,41 @@ namespace XQLite.AddIn
                     try { sel = (Excel.Range)XqlAddIn.App!.Selection; } catch { }
                     if (sel == null) return list;
 
-                    string sheetName = wsW.Value!.Name;
+                    var ws = wsW.Value!;
+                    string sheetName = ws.Name;
 
                     foreach (Excel.Range area in sel.Areas)
                     {
-                        bool hasHeader = false;
-                        int hRow = 0, hCol = 0, hCols = 0;
+                        HeaderLayout? layout = null;
                         string tableName = "";
 
                         try
                         {
-                            Excel.ListObject? lo = area.ListObject ?? XqlSheet.FindListObjectContaining(wsW.Value!, area);
+                            Excel.ListObject? lo = area.ListObject ?? XqlSheet.FindListObjectContaining(ws, area);
                             if (lo?.HeaderRowRange != null)
                             {
-                                hRow = lo.HeaderRowRange.Row;
-                                hCol = lo.HeaderRowRange.Column;
-                                hCols = lo.HeaderRowRange.Columns.Count;
-                                tableName = XqlTableNameMap.Map(lo.Name, sheetName);
-                                hasHeader = true;
+                                if (HeaderLayoutScanner.TryFromHeaderRange(ws, lo.HeaderRowRange, out var hl))
+                                {
+                                    layout = hl;
+                                    tableName = XqlTableNameMap.Map(lo.Name, sheetName);
+                                }
                             }
                         }
-                        catch
-                        {
-                        }
+                        catch { }
 
-                        if (!hasHeader)
+                        if (layout == null)
                         {
-                            if (XqlSheet.TryGetHeaderMarker(wsW.Value!, out var hdr))
+                            if (XqlSheet.TryGetHeaderMarker(ws, out var hdr) && hdr != null)
                             {
-                                hRow = hdr!.Row;
-                                hCol = hdr.Column;
-                                hCols = hdr.Columns.Count;
-                                tableName = XqlTableNameMap.Map(sheetName, sheetName);
-                                hasHeader = true;
+                                if (HeaderLayoutScanner.TryFromHeaderRange(ws, hdr, out var hl))
+                                {
+                                    layout = hl;
+                                    tableName = XqlTableNameMap.Map(sheetName, sheetName);
+                                }
                             }
                         }
 
-                        if (!hasHeader)
+                        if (layout == null)
                             continue;
 
                         int row1 = area.Row;
@@ -320,33 +255,40 @@ namespace XQLite.AddIn
                         int col1 = area.Column;
                         int col2 = area.Column + area.Columns.Count - 1;
 
-                        int colFrom = Math.Max(col1, hCol);
-                        int colTo = Math.Min(col2, hCol + hCols - 1);
-
-                        // 열 단위 락(col)
-                        for (int c = colFrom; c <= colTo; ++c)
+                        // 열 단위 락
+                        for (int c = col1; c <= col2; ++c)
                         {
-                            int colOffset = c - hCol;
-                            if (colOffset < 0 || colOffset >= hCols) continue;
+                            if (!layout.TryMapExcelColumnToLogical(c, out var logicalCol))
+                                continue;
 
-                            var colKey = XqlSheet.ColumnKey(sheetName, tableName, hRow, hCol, colOffset, null);
+                            var colKey = XqlSheet.ColumnKey(
+                                sheetName,
+                                tableName,
+                                layout.HeaderRow,
+                                layout.FirstHeaderCol,
+                                logicalCol,
+                                null);
                             list.Add(colKey);
                         }
 
-                        // 셀 단위 락(cell)
-                        int dataStartRow = hRow + 1;
-                        int fromRow = Math.Max(row1, dataStartRow);
-                        if (fromRow > row2) continue;
-
-                        for (int r = fromRow; r <= row2; ++r)
+                        // 셀 단위 락
+                        for (int r = row1; r <= row2; ++r)
                         {
-                            int rowOffset = r - dataStartRow;
+                            if (!layout.TryGetRowOffset(r, out var rowOffset))
+                                continue;
+
                             for (int c = col1; c <= col2; ++c)
                             {
-                                int colOffset = c - hCol;
-                                if (colOffset < 0 || colOffset >= hCols) continue;
+                                if (!layout.TryMapExcelColumnToLogical(c, out var logicalCol))
+                                    continue;
 
-                                var cellKey = XqlSheet.CellKey(sheetName, tableName, hRow, hCol, rowOffset, colOffset);
+                                var cellKey = XqlSheet.CellKey(
+                                    sheetName,
+                                    tableName,
+                                    layout.HeaderRow,
+                                    layout.FirstHeaderCol,
+                                    rowOffset,
+                                    logicalCol);
                                 list.Add(cellKey);
                             }
                         }
@@ -357,20 +299,16 @@ namespace XQLite.AddIn
 
                 if (keys.Count == 0) return true;
 
-                // 2) 백엔드에 Selection 잠금 해제 요청 (내가 잡은 잠금만 삭제)
                 await _backend.ReleaseLocksFor(_nickname, keys).ConfigureAwait(false);
 
-                // 2-1) 로컬 캐시에서 선택한 키 제거
                 lock (_myLocalLocks)
                 {
                     foreach (var k in keys)
                         _myLocalLocks.Remove(k);
                 }
 
-                // 2-2) 바로 락 스냅샷 다시 반영 → 우측 테두리/툴팁/Locked 복원
                 await SafeRefresh().ConfigureAwait(false);
 
-                // 3) UI 피드백
                 ExcelAsyncUtil.QueueAsMacro(() =>
                 {
                     try
@@ -379,32 +317,19 @@ namespace XQLite.AddIn
                         if (XqlAddIn.App!.Interactive && XqlAddIn.App.Ready)
                             XqlAddIn.App.StatusBar = msg;
                     }
-                    catch
-                    {
-                    }
+                    catch { }
                 });
 
                 return true;
             }
-            catch
-            {
-                return false;
-            }
+            catch { return false; }
         }
 
-        /// <summary>
-        /// 현재 Selection 을 잠금.
-        /// wholeColumn == true 이면 선택된 열을 "열 단위(col)"로 잠금,
-        /// false 이면 선택된 셀을 "셀 단위(cell)"로 잠금.
-        ///
-        /// 리소스 키는 XqlSheet.ColumnKey / CellKey 를 사용해서 생성하므로
-        /// XqlSheet.TryParse / TryResolve / XqlSheetView.ApplyCollabLocks 와 완전히 호환된다.
-        /// </summary>
+        // ───────── next.md: 멀티 세그먼트 헤더 기반 AcquireCurrent
         internal async Task AcquireCurrent(bool wholeColumn)
         {
             try
             {
-                // 1) Excel 선택 영역에서 리소스 키 도출
                 var result = await OnExcelThreadAsync<(List<string> Keys, string Display)>(() =>
                 {
                     var keys = new List<string>();
@@ -421,8 +346,7 @@ namespace XQLite.AddIn
 
                     foreach (Excel.Range area in sel.Areas)
                     {
-                        bool hasHeader = false;
-                        int hRow = 0, hCol = 0, hCols = 0;
+                        HeaderLayout? layout = null;
                         string tableName = "";
 
                         try
@@ -430,30 +354,28 @@ namespace XQLite.AddIn
                             Excel.ListObject? lo = area.ListObject ?? XqlSheet.FindListObjectContaining(wsW.Value!, area);
                             if (lo?.HeaderRowRange != null)
                             {
-                                hRow = lo.HeaderRowRange.Row;
-                                hCol = lo.HeaderRowRange.Column;
-                                hCols = lo.HeaderRowRange.Columns.Count;
-                                tableName = XqlTableNameMap.Map(lo.Name, sheetName);
-                                hasHeader = true;
+                                if (HeaderLayoutScanner.TryFromHeaderRange(wsW.Value!, lo.HeaderRowRange, out var hl))
+                                {
+                                    layout = hl;
+                                    tableName = XqlTableNameMap.Map(lo.Name, sheetName);
+                                }
                             }
                         }
-                        catch
-                        {
-                        }
+                        catch { }
 
-                        if (!hasHeader)
+                        if (layout == null)
                         {
-                            if (XqlSheet.TryGetHeaderMarker(wsW.Value, out var hdr))
+                            if (XqlSheet.TryGetHeaderMarker(wsW.Value!, out var hdr) && hdr != null)
                             {
-                                hRow = hdr!.Row;
-                                hCol = hdr.Column;
-                                hCols = hdr.Columns.Count;
-                                tableName = XqlTableNameMap.Map(sheetName, sheetName);
-                                hasHeader = true;
+                                if (HeaderLayoutScanner.TryFromHeaderRange(wsW.Value!, hdr, out var hl))
+                                {
+                                    layout = hl;
+                                    tableName = XqlTableNameMap.Map(sheetName, sheetName);
+                                }
                             }
                         }
 
-                        if (!hasHeader) continue;
+                        if (layout == null) continue;
 
                         int row1 = area.Row;
                         int row2 = area.Row + area.Rows.Count - 1;
@@ -462,33 +384,40 @@ namespace XQLite.AddIn
 
                         if (wholeColumn)
                         {
-                            int colFrom = Math.Max(col1, hCol);
-                            int colTo = Math.Min(col2, hCol + hCols - 1);
-
-                            for (int c = colFrom; c <= colTo; ++c)
+                            for (int c = col1; c <= col2; ++c)
                             {
-                                int colOffset = c - hCol;
-                                if (colOffset < 0 || colOffset >= hCols) continue;
+                                if (!layout.TryMapExcelColumnToLogical(c, out var logicalCol))
+                                    continue;
 
-                                var colKey = XqlSheet.ColumnKey(sheetName, tableName, hRow, hCol, colOffset, null);
+                                var colKey = XqlSheet.ColumnKey(
+                                    sheetName,
+                                    tableName,
+                                    layout.HeaderRow,
+                                    layout.FirstHeaderCol,
+                                    logicalCol,
+                                    null);
                                 keys.Add(colKey);
                             }
                         }
                         else
                         {
-                            int dataStartRow = hRow + 1;
-                            int fromRow = Math.Max(row1, dataStartRow);
-                            if (fromRow > row2) continue;
-
-                            for (int r = fromRow; r <= row2; ++r)
+                            for (int r = row1; r <= row2; ++r)
                             {
-                                int rowOffset = r - dataStartRow;
+                                if (!layout.TryGetRowOffset(r, out var rowOffset))
+                                    continue;
+
                                 for (int c = col1; c <= col2; ++c)
                                 {
-                                    int colOffset = c - hCol;
-                                    if (colOffset < 0 || colOffset >= hCols) continue;
+                                    if (!layout.TryMapExcelColumnToLogical(c, out var logicalCol))
+                                        continue;
 
-                                    var cellKey = XqlSheet.CellKey(sheetName, tableName, hRow, hCol, rowOffset, colOffset);
+                                    var cellKey = XqlSheet.CellKey(
+                                        sheetName,
+                                        tableName,
+                                        layout.HeaderRow,
+                                        layout.FirstHeaderCol,
+                                        rowOffset,
+                                        logicalCol);
                                     keys.Add(cellKey);
                                 }
                             }
@@ -508,7 +437,6 @@ namespace XQLite.AddIn
                     return;
                 }
 
-                // 2) 백엔드에 Acquire 요청
                 int okCount = 0;
                 foreach (var key in resourceKeys)
                 {
@@ -516,10 +444,8 @@ namespace XQLite.AddIn
                         okCount++;
                 }
 
-                // 2-1) 새로 획득한 락까지 포함해서 전체 스냅샷 재적용
                 await SafeRefresh().ConfigureAwait(false);
 
-                // 3) 결과 UI 피드백
                 ExcelAsyncUtil.QueueAsMacro(() =>
                 {
                     try
@@ -531,9 +457,7 @@ namespace XQLite.AddIn
                         if (XqlAddIn.App!.Interactive && XqlAddIn.App.Ready)
                             XqlAddIn.App.StatusBar = msg;
                     }
-                    catch
-                    {
-                    }
+                    catch { }
                 });
             }
             catch (Exception ex)
@@ -542,29 +466,63 @@ namespace XQLite.AddIn
             }
         }
 
-        // UI가 현재 커서를 Presence에 태그하고 싶을 때 사용 (UI 스냅샷 전용)
+        // ───────── next.md: Presence도 HeaderLayout 기반
         private static Task<(string? sheet, string? cellKey)> TryGetCurrentSheetAndCellKeyOrNullAsync()
         {
             return OnExcelThreadAsync<(string?, string?)>(() =>
             {
-                using var rng = SmartCom<Excel.Range>.Wrap(XqlAddIn.App!.Selection as Excel.Range);
-                if (rng?.Value == null) return (null, null);
+                using var rngW = SmartCom<Excel.Range>.Wrap(XqlAddIn.App!.Selection as Excel.Range);
+                if (rngW?.Value == null) return (null, null);
+                var rng = rngW.Value;
 
-                using var ws = SmartCom<Excel.Worksheet>.Wrap((Excel.Worksheet)rng.Value.Worksheet);
-                using var lo = SmartCom<Excel.ListObject>.Wrap(rng.Value.ListObject ?? XqlSheet.FindListObjectContaining(ws.Value!, rng.Value));
-                if (lo?.Value?.HeaderRowRange == null) return (ws?.Value?.Name, null);
+                using var wsW = SmartCom<Excel.Worksheet>.Wrap((Excel.Worksheet)rng.Worksheet);
+                if (wsW.Value == null) return (null, null);
+                var ws = wsW.Value;
 
-                string tableName = XqlTableNameMap.Map(lo.Value.Name, ws.Value!.Name);
-                int hRow = lo.Value.HeaderRowRange.Row;
-                int hCol = lo.Value.HeaderRowRange.Column;
-                int rowOffset = rng.Value.Row - (hRow + 1);
-                int colOffset = rng.Value.Column - hCol;
+                Excel.Range? headerRange = null;
+                string tableName = "";
 
-                return (ws.Value!.Name, XqlSheet.CellKey(ws.Value!.Name, tableName, hRow, hCol, rowOffset, colOffset));
+                using var loW = SmartCom<Excel.ListObject>.Wrap(
+                    rng.ListObject ?? XqlSheet.FindListObjectContaining(ws, rng));
+                if (loW.Value?.HeaderRowRange != null)
+                {
+                    headerRange = loW.Value!.HeaderRowRange;
+                    tableName = XqlTableNameMap.Map(loW.Value!.Name, ws.Name);
+                }
+                else
+                {
+                    if (XqlSheet.TryGetHeaderMarker(ws, out var hdr) && hdr != null)
+                    {
+                        headerRange = hdr;
+                        tableName = XqlTableNameMap.Map(ws.Name, ws.Name);
+                    }
+                }
+
+                if (headerRange == null)
+                    return (ws.Name, null);
+
+                if (!HeaderLayoutScanner.TryFromHeaderRange(ws, headerRange, out var layout))
+                    return (ws.Name, null);
+
+                if (!layout.TryGetRowOffset(rng.Row, out var rowOffset))
+                    return (ws.Name, null);
+
+                if (!layout.TryMapExcelColumnToLogical(rng.Column, out var logicalCol))
+                    return (ws.Name, null);
+
+                string key = XqlSheet.CellKey(
+                    ws.Name,
+                    tableName,
+                    layout.HeaderRow,
+                    layout.FirstHeaderCol,
+                    rowOffset,
+                    logicalCol);
+
+                return (ws.Name, key);
             });
         }
 
-        // (선택) 키를 더블클릭으로 점프할 때 사용: 상대키 → 현재 Range 복원
+        // 키로 점프
         public static Task<bool> TryJumpToAsync(string key, CancellationToken ct = default)
         {
             if (string.IsNullOrWhiteSpace(key))
@@ -587,19 +545,13 @@ namespace XQLite.AddIn
                     {
                         if (XqlSheet.TryResolve(desc.Value, out var range, out _, out _))
                         {
-                            using var _rg = SmartCom<Excel.Range>.Wrap(range);
-                            _rg.Value?.Select();
-                            tcs.TrySetResult(_rg.Value != null);
+                            using var rgW = SmartCom<Excel.Range>.Wrap(range);
+                            rgW.Value?.Select();
+                            tcs.TrySetResult(rgW.Value != null);
                         }
-                        else
-                        {
-                            tcs.TrySetResult(false);
-                        }
+                        else tcs.TrySetResult(false);
                     }
-                    catch
-                    {
-                        tcs.TrySetResult(false);
-                    }
+                    catch { tcs.TrySetResult(false); }
                 },
                 ct
             )

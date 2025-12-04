@@ -207,6 +207,12 @@ namespace XQLite.AddIn
                     if (header?.Value == null) return ret;
 
                     var headers = XqlSheet.ComputeHeaderNames(header.Value);
+                    HeaderLayout? layout = null;
+                    if (HeaderLayoutScanner.TryFromHeaderRange(wsW.Value, header.Value, out var hl))
+                    {
+                        layout = hl;
+                    }
+
                     string keyName = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn!;
                     int keyIdx1 = XqlSheet.FindKeyColumnIndex(headers, keyName);
                     if (keyIdx1 <= 0) keyIdx1 = 1;
@@ -233,9 +239,20 @@ namespace XQLite.AddIn
                     var rows = new List<Dictionary<string, object?>>();
                     var map = new Dictionary<string, int>(StringComparer.Ordinal);
 
+                    // HeaderLayout 기반으로 키/컬럼의 실제 Excel 열 인덱스를 계산
+                    int keyExcelCol;
+                    if (layout != null && layout.TryMapLogicalToExcel(keyIdx1 - 1, out var keyColTmp))
+                    {
+                        keyExcelCol = keyColTmp;
+                    }
+                    else
+                    {
+                        keyExcelCol = header.Value.Column + keyIdx1 - 1;
+                    }
+
                     for (int r = firstDataRow; r <= lastDataRow; r++)
                     {
-                        object? idVal = GetCell(wsW.Value, r, header.Value.Column + keyIdx1 - 1);
+                        object? idVal = GetCell(wsW.Value, r, keyExcelCol);
                         string idStr = XqlCommon.Canonicalize(idVal) ?? "";
 
                         var obj = new Dictionary<string, object?>(StringComparer.Ordinal);
@@ -244,13 +261,26 @@ namespace XQLite.AddIn
                             var col = headers[i];
                             if (string.IsNullOrWhiteSpace(col)) continue;
                             if (string.Equals(col, keyName, StringComparison.OrdinalIgnoreCase)) continue;
-                            object? v = GetCell(wsW.Value, r, header.Value.Column + i);
+
+                            int colExcel;
+                            if (layout != null)
+                            {
+                                if (!layout.TryMapLogicalToExcel(i, out colExcel))
+                                    continue;
+                            }
+                            else
+                            {
+                                colExcel = header.Value.Column + i;
+                            }
+
+                            object? v = GetCell(wsW.Value, r, colExcel);
                             obj[col] = v is DateTime dt ? dt : v;
                         }
 
-                        // 신규행만 커밋
+                        // 신규행 + 기존행 모두 UpsertRows 대상으로 보낸다.
                         if (string.IsNullOrWhiteSpace(idStr))
                         {
+                            // 신규행: 임시 키(__row)로만 서버에 보낸 후, 서버가 NewId 배정
                             string clientRowKey = r.ToString();
                             obj["__row"] = clientRowKey;
                             map[clientRowKey] = r;
@@ -258,15 +288,13 @@ namespace XQLite.AddIn
                         }
                         else
                         {
-                            // Case 2: ID가 있는 기존 행 -> 서버로 보내서 Upsert (INSERT OR UPDATE)
-                            // [FIX] 기존에는 이 부분이 빠져있어서 동기화가 안 되었음.
-                            // ID를 명시적으로 포함시켜야 서버가 해당 행을 찾아 업데이트함.
+                            // 기존행: 명시적으로 PK 값을 포함시켜 UPDATE or INSERT
                             obj[keyName] = idVal is DateTime dtKey ? dtKey : idVal;
                             rows.Add(obj);
                         }
                     }
 
-                    int keyAbsCol = header.Value.Column + keyIdx1 - 1;
+                    int keyAbsCol = keyExcelCol;
 
                     return new
                     {

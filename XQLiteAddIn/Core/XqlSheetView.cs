@@ -285,19 +285,105 @@ namespace XQLite.AddIn
         }
 
         // ───────────────────────── Header Resolve / Marker
+        /// <summary>
+        /// Selection / ListObject 기반으로 메타 헤더 범위를 해석한다.
+        /// - ListObject(HeaderRowRange)가 있으면 항상 우선 사용.
+        /// - 없으면 Selection 이 여러 Area(A3:C3, F3:H3 등)인 경우:
+        ///     · 모든 Area 가 같은 행(Row)이고
+        ///     · 각 Area 가 1행짜리일 때
+        ///   → 멀티 세그먼트 헤더로 그대로 사용.
+        /// - 그 외에는 Selection 의 첫 행을 연속 구간으로 한 줄 헤더로 사용.
+        /// </summary>
         internal static Excel.Range? ResolveHeader(Excel.Worksheet ws, Excel.Range? sel, XqlSheet sheet)
         {
             if (ws == null) return null;
+
             if (sel != null)
             {
-                var loSel = sel.ListObject ?? XqlSheet.FindListObjectContaining(ws, sel);
-                if (loSel?.HeaderRowRange != null) return loSel.HeaderRowRange;
+                // 1) ListObject(표) 헤더가 있으면 가장 명확하므로 우선 사용
+                try
+                {
+                    var loSel = sel.ListObject ?? XqlSheet.FindListObjectContaining(ws, sel);
+                    if (loSel?.HeaderRowRange != null)
+                        return loSel.HeaderRowRange;
+                }
+                catch
+                {
+                    // 무시 후 아래 일반 로직으로 폴백
+                }
 
-                int r = sel.Row; int c1 = sel.Column; int c2 = c1 + sel.Columns.Count - 1;
-                using var s = SmartCom<Excel.Range>.Wrap(ws.Cells[r, c1] as Excel.Range);
-                using var e = SmartCom<Excel.Range>.Wrap(ws.Cells[r, c2] as Excel.Range);
-                return SmartCom<Excel.Range>.Wrap(ws.Range[s.Value, e.Value]).Detach();
+                // 2) Selection 이 여러 Area 인 경우 → 멀티 세그먼트 헤더 후보
+                try
+                {
+                    var areas = sel.Areas;
+                    int areaCount = areas?.Count ?? 0;
+                    if (areaCount > 1)
+                    {
+                        int headerRow = 0;
+                        bool ok = true;
+
+                        foreach (Excel.Range area in areas)
+                        {
+                            try
+                            {
+                                int r = area.Row;
+                                int rows = area.Rows.Count;
+
+                                // 1행짜리만 허용
+                                if (rows != 1)
+                                {
+                                    ok = false;
+                                    break;
+                                }
+
+                                if (headerRow == 0)
+                                    headerRow = r;
+                                else if (headerRow != r)
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            catch
+                            {
+                                ok = false;
+                                break;
+                            }
+                            finally
+                            {
+                                XqlCommon.ReleaseCom(area);
+                            }
+                        }
+
+                        if (ok && headerRow > 0)
+                        {
+                            // 같은 Row 의 여러 세그먼트를 그대로 헤더 Range 로 사용
+                            return sel;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Areas 열거 실패 시, 아래 단일 구간 로직으로 폴백
+                }
+
+                // 3) 단일 영역 헤더: Selection 첫 행을 연속 구간으로 사용
+                try
+                {
+                    int r = sel.Row;
+                    int c1 = sel.Column;
+                    int c2 = c1 + sel.Columns.Count - 1;
+
+                    using var s = SmartCom<Excel.Range>.Wrap(ws.Cells[r, c1] as Excel.Range);
+                    using var e = SmartCom<Excel.Range>.Wrap(ws.Cells[r, c2] as Excel.Range);
+                    return SmartCom<Excel.Range>.Wrap(ws.Range[s.Value, e.Value]).Detach();
+                }
+                catch
+                {
+                    return null;
+                }
             }
+
             return null;
         }
 
@@ -1608,7 +1694,7 @@ namespace XQLite.AddIn
         {
             if (XqlSheet.TryGetHeaderMarker(ws, out var old))
             {
-                if (!XqlSheet.IsSameRange(old!, candidate)) 
+                if (!XqlSheet.IsSameRange(old!, candidate))
                     XqlSheet.SetHeaderMarker(ws, candidate);
             }
             else
