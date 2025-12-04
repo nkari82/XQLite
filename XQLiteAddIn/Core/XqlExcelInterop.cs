@@ -207,8 +207,8 @@ namespace XQLite.AddIn
                     if (header?.Value == null) return ret;
 
                     var headers = XqlSheet.ComputeHeaderNames(header.Value);
-                    HeaderLayout? layout = null;
-                    if (HeaderLayoutScanner.TryFromHeaderRange(wsW.Value, header.Value, out var hl))
+                    XqlHeaderLayout? layout = null;
+                    if (XqlHeaderLayoutScanner.TryFromHeaderRange(wsW.Value, header.Value, out var hl))
                     {
                         layout = hl;
                     }

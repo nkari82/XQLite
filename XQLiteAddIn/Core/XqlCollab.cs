@@ -218,7 +218,7 @@ namespace XQLite.AddIn
 
                     foreach (Excel.Range area in sel.Areas)
                     {
-                        HeaderLayout? layout = null;
+                        XqlHeaderLayout? layout = null;
                         string tableName = "";
 
                         try
@@ -226,7 +226,7 @@ namespace XQLite.AddIn
                             Excel.ListObject? lo = area.ListObject ?? XqlSheet.FindListObjectContaining(ws, area);
                             if (lo?.HeaderRowRange != null)
                             {
-                                if (HeaderLayoutScanner.TryFromHeaderRange(ws, lo.HeaderRowRange, out var hl))
+                                if (XqlHeaderLayoutScanner.TryFromHeaderRange(ws, lo.HeaderRowRange, out var hl))
                                 {
                                     layout = hl;
                                     tableName = XqlTableNameMap.Map(lo.Name, sheetName);
@@ -239,7 +239,7 @@ namespace XQLite.AddIn
                         {
                             if (XqlSheet.TryGetHeaderMarker(ws, out var hdr) && hdr != null)
                             {
-                                if (HeaderLayoutScanner.TryFromHeaderRange(ws, hdr, out var hl))
+                                if (XqlHeaderLayoutScanner.TryFromHeaderRange(ws, hdr, out var hl))
                                 {
                                     layout = hl;
                                     tableName = XqlTableNameMap.Map(sheetName, sheetName);
@@ -346,7 +346,7 @@ namespace XQLite.AddIn
 
                     foreach (Excel.Range area in sel.Areas)
                     {
-                        HeaderLayout? layout = null;
+                        XqlHeaderLayout? layout = null;
                         string tableName = "";
 
                         try
@@ -354,7 +354,7 @@ namespace XQLite.AddIn
                             Excel.ListObject? lo = area.ListObject ?? XqlSheet.FindListObjectContaining(wsW.Value!, area);
                             if (lo?.HeaderRowRange != null)
                             {
-                                if (HeaderLayoutScanner.TryFromHeaderRange(wsW.Value!, lo.HeaderRowRange, out var hl))
+                                if (XqlHeaderLayoutScanner.TryFromHeaderRange(wsW.Value!, lo.HeaderRowRange, out var hl))
                                 {
                                     layout = hl;
                                     tableName = XqlTableNameMap.Map(lo.Name, sheetName);
@@ -367,7 +367,7 @@ namespace XQLite.AddIn
                         {
                             if (XqlSheet.TryGetHeaderMarker(wsW.Value!, out var hdr) && hdr != null)
                             {
-                                if (HeaderLayoutScanner.TryFromHeaderRange(wsW.Value!, hdr, out var hl))
+                                if (XqlHeaderLayoutScanner.TryFromHeaderRange(wsW.Value!, hdr, out var hl))
                                 {
                                     layout = hl;
                                     tableName = XqlTableNameMap.Map(sheetName, sheetName);
@@ -501,7 +501,7 @@ namespace XQLite.AddIn
                 if (headerRange == null)
                     return (ws.Name, null);
 
-                if (!HeaderLayoutScanner.TryFromHeaderRange(ws, headerRange, out var layout))
+                if (!XqlHeaderLayoutScanner.TryFromHeaderRange(ws, headerRange, out var layout))
                     return (ws.Name, null);
 
                 if (!layout.TryGetRowOffset(rng.Row, out var rowOffset))

@@ -797,51 +797,118 @@ namespace XQLite.AddIn
             catch { return false; }
         }
 
+
         internal static bool TryResolve(RelDesc d, out Excel.Range? target, out int? targetHeaderCol, out Excel.ListObject? lo)
         {
-            target = null; targetHeaderCol = null; lo = null;
+            target = null;
+            targetHeaderCol = null;
+            lo = null;
 
             try
             {
                 using var _ws = SmartCom<Excel.Worksheet>.Wrap(FindWorksheet(d.Sheet));
                 if (_ws.Value == null) return false;
 
-                // 1) ListObject 우선
-                using var _lo = SmartCom<Excel.ListObject>.Wrap(
-                    FindListObject(_ws.Value, d.Table) ?? FindListObjectByTable(_ws.Value, d.Table));
+                var ws = _ws.Value;
 
-                int anchorRow, anchorCol;
+                // 1) ListObject 우선 (테이블이 실제 Excel 표로 연결되어 있는 경우)
+                using var _lo = SmartCom<Excel.ListObject>.Wrap(
+                    FindListObject(ws, d.Table) ?? FindListObjectByTable(ws, d.Table));
+
+                Excel.Range? headerRange = null;
+                XqlHeaderLayout? layout = null;
 
                 if (_lo.Value != null && _lo.Value.HeaderRowRange != null)
                 {
                     using var _hdr = SmartCom<Excel.Range>.Wrap(_lo.Value.HeaderRowRange);
-                    anchorRow = _hdr.Value!.Row;
-                    anchorCol = _hdr.Value!.Column;
+                    headerRange = _hdr.Value;
+                    // 현재 표 헤더 레이아웃으로 재해석 (멀티 세그먼트 포함)
+                    XqlHeaderLayoutScanner.TryFromHeaderRange(ws, headerRange, out layout);
                     lo = _lo.Detach();
                 }
                 else
                 {
-                    // 2) 이름관리자(헤더마커)만 사용 (Fallback 제거)
-                    if (!TryGetHeaderMarker(_ws.Value, out var hdr) || hdr == null)
+                    // 2) 메타 헤더 마커 기반
+                    if (!TryGetHeaderMarker(ws, out var hdr) || hdr == null)
                         return false; // 헤더 없으면 해석 불가
 
                     using var _hdr = SmartCom<Excel.Range>.Wrap(hdr);
-                    anchorRow = _hdr.Value!.Row;
-                    anchorCol = _hdr.Value.Column;
+                    headerRange = _hdr.Value;
+                    XqlHeaderLayoutScanner.TryFromHeaderRange(ws, headerRange, out layout);
                 }
 
-                // ... (이후 로직 동일) ...
-                if (string.Equals(d.Kind, "col", StringComparison.OrdinalIgnoreCase)) { /*...*/ }
-                else if (string.Equals(d.Kind, "cell", StringComparison.OrdinalIgnoreCase)) { /*...*/ }
+                if (headerRange == null)
+                    return false;
 
-                // (코드 생략 - 위와 동일)
-                // ...
+                // anchorRow/anchorCol 은 키 생성 시점의 값이므로,
+                // 현재 레이아웃을 기준으로 다시 anchor 를 잡는다.
+                int anchorRow;
+                int anchorCol;
 
-                return target != null;
+                if (layout != null)
+                {
+                    anchorRow = layout.HeaderRow;
+                    anchorCol = layout.FirstHeaderCol;
+                }
+                else
+                {
+                    anchorRow = headerRange.Row;
+                    anchorCol = headerRange.Column;
+                }
+
+                // ───────────────────── kind == "col"
+                if (string.Equals(d.Kind, "col", StringComparison.OrdinalIgnoreCase))
+                {
+                    int excelCol;
+                    if (layout != null)
+                    {
+                        // d.ColOffset 는 논리 컬럼 인덱스
+                        if (!layout.TryMapLogicalToExcel(d.ColOffset, out excelCol))
+                            return false;
+                    }
+                    else
+                    {
+                        excelCol = anchorCol + d.ColOffset;
+                    }
+
+                    using var cell = SmartCom<Excel.Range>.Wrap(ws.Cells[anchorRow, excelCol] as Excel.Range);
+                    target = cell.Detach();
+                    targetHeaderCol = excelCol;
+                    return target != null;
+                }
+
+                // ───────────────────── kind == "cell"
+                if (string.Equals(d.Kind, "cell", StringComparison.OrdinalIgnoreCase))
+                {
+                    int excelRow;
+                    int excelCol;
+
+                    if (layout != null)
+                    {
+                        // rowOffset: 헤더 바로 아래가 0 이므로 +1
+                        excelRow = layout.HeaderRow + 1 + d.RowOffset;
+                        if (!layout.TryMapLogicalToExcel(d.ColOffset, out excelCol))
+                            return false;
+                    }
+                    else
+                    {
+                        excelRow = anchorRow + 1 + d.RowOffset;
+                        excelCol = anchorCol + d.ColOffset;
+                    }
+
+                    using var cell = SmartCom<Excel.Range>.Wrap(ws.Cells[excelRow, excelCol] as Excel.Range);
+                    target = cell.Detach();
+                    targetHeaderCol = excelCol;
+                    return target != null;
+                }
+
+                return false;
             }
-            catch { return false; }
+            catch
+            {
+                return false;
+            }
         }
-
         internal static string HeaderNameOf(string sheetName) => $"_XQL_HDR_{sheetName}";
 
         /// <summary>
