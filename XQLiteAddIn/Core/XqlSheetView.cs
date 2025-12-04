@@ -123,21 +123,19 @@ namespace XQLite.AddIn
 
             if (op == HeaderOp.Install)
             {
-                // 설치 시에는 반드시 사용자가 선택한 영역(Selection)을 사용
+                // 설치 시에는 반드시 사용자가 선택한 영역(Selection)을 사용하되,
+                // ResolveHeader를 통해 멀티 세그먼트 헤더(A3:C3, F3:H3 등)를 그대로 유지한다.
                 var sel = GetSelection(ws);
                 if (sel != null)
                 {
-                    // 선택된 영역의 첫 행만 헤더로 사용 (다중 행 선택 시 첫 행)
                     try
                     {
-                        int r = sel.Row;
-                        int c1 = sel.Column;
-                        int c2 = c1 + sel.Columns.Count - 1;
-                        using var s = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[r, c1]);
-                        using var e = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[r, c2]);
-                        hdrCandidate = SmartCom<Excel.Range>.Wrap(ws.Range[s.Value, e.Value]).Detach();
+                        hdrCandidate = ResolveHeader(ws, sel, XqlAddIn.Sheet!);
                     }
-                    catch { }
+                    catch
+                    {
+                        hdrCandidate = null;
+                    }
                 }
 
                 if (hdrCandidate == null)
@@ -472,10 +470,19 @@ namespace XQLite.AddIn
                 using var h = SmartCom<Excel.Range>.Wrap((Excel.Range)header.Cells[1, i]);
 
                 string? name = null;
+                int absCol = 0;
+                try
+                {
+                    absCol = h.Value != null ? h.Value.Column : hdrCol0 + i - 1;
+                }
+                catch
+                {
+                    absCol = hdrCol0 + i - 1;
+                }
+
                 try { name = (h.Value?.Value2 as string)?.Trim(); } catch { name = null; }
                 if (string.IsNullOrEmpty(name))
                 {
-                    int absCol = hdrCol0 + i - 1;
                     name = XqlCommon.ColumnIndexToLetter(absCol);
                 }
 
@@ -484,7 +491,7 @@ namespace XQLite.AddIn
 
                 try { if (h.Value != null) h.Value.Locked = isIdCol; } catch { }
 
-                int absColForThis = hdrCol0 + i - 1;
+                int absColForThis = absCol;
                 var target = ResolveColumnDataRange(ws, header, lo, absColForThis, firstDataRow, lastDataRow);
 
                 if (target != null && target.Rows.Count > 0)
@@ -899,6 +906,7 @@ namespace XQLite.AddIn
 
         /// <summary>
         /// 헤더 영역에서 keyName 열을 첫번째로 보정하고, 새 헤더 Range와 컬럼명 목록을 반환.
+        /// 멀티 세그먼트 헤더(A3:C3, F3:H3 등)도 HeaderLayout 기반으로 안전하게 처리한다.
         /// </summary>
         private static (Excel.Range newHeader, List<string> names) EnsureIdFirstAndRebuildHeader(
             Excel.Worksheet ws, Excel.Range header, string keyName)
@@ -906,47 +914,95 @@ namespace XQLite.AddIn
             if (ws == null || header == null) throw new ArgumentNullException(nameof(ws));
 
             using var headerW = SmartCom<Excel.Range>.Wrap(header);
-            int row0 = headerW.Value!.Row, col0 = headerW.Value.Column, cols0 = headerW.Value.Columns.Count;
+            var hdr = headerW.Value!;
 
-            var names = BuildHeaderNames(headerW.Value);
+            // 논리 컬럼 이름 목록 (HeaderLayoutScanner 와 동일한 규칙)
+            var names = BuildHeaderNames(hdr);
 
-            // 1) keyName 위치 찾기
+            // keyName 위치 찾기
             int idIdx = names.FindIndex(n => string.Equals(n, keyName, StringComparison.OrdinalIgnoreCase));
 
-            // 2) 없으면 1열 텍스트만 설정
-            if (idIdx < 0)
+            // 레이아웃 스캔 (멀티 세그먼트 대응)
+            XqlHeaderLayout? layout = null;
+            try
             {
-                using var idCell = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0]);
-                try { if (idCell.Value != null) idCell.Value.Value2 = keyName; } catch { }
+                XqlHeaderLayoutScanner.TryFromHeaderRange(hdr.Worksheet, hdr, out layout);
             }
-            // 3) 있으면 헤더 텍스트만 이동(열 본문은 건드리지 않음)
-            else if (idIdx != 0)
+            catch
             {
-                // names[ idIdx ] 를 맨 앞에 오도록 회전
-                var moved = names[idIdx];
-                for (int i = idIdx; i >= 1; --i) names[i] = names[i - 1];
-                names[0] = moved;
+                layout = null;
+            }
 
-                // 헤더 1행에 names 다시 기입
-                var arr = new object[1, names.Count];
-                for (int i = 0; i < names.Count; i++) arr[0, i] = names[i] ?? "";
-                try
+            if (layout == null)
+            {
+                // 폴백: 기존 단일 구간 로직 (단, Range 자체는 그대로 유지)
+                int row0 = hdr.Row;
+                int col0 = hdr.Column;
+                int cols0 = hdr.Columns.Count;
+
+                // 2) 없으면 1열 텍스트만 설정
+                if (idIdx < 0)
                 {
-                    using var s = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0]);
-                    using var e = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0 + Math.Max(0, cols0 - 1)]);
-                    using var newHdr = SmartCom<Excel.Range>.Wrap(ws.Range[s.Value, e.Value]);
-                    newHdr.Value!.Value2 = arr;
+                    using var idCell = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0]);
+                    try { if (idCell.Value != null) idCell.Value.Value2 = keyName; } catch { }
                 }
-                catch { /* ignore */ }
+                // 3) 있으면 헤더 텍스트만 이동(열 본문은 건드리지 않음)
+                else if (idIdx != 0)
+                {
+                    var moved = names[idIdx];
+                    for (int i = idIdx; i >= 1; --i) names[i] = names[i - 1];
+                    names[0] = moved;
+
+                    var arr = new object[1, names.Count];
+                    for (int i = 0; i < names.Count; i++) arr[0, i] = names[i] ?? "";
+                    try
+                    {
+                        using var s = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0]);
+                        using var e = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0 + Math.Max(0, cols0 - 1)]);
+                        using var newHdr = SmartCom<Excel.Range>.Wrap(ws.Range[s.Value, e.Value]);
+                        newHdr.Value!.Value2 = arr;
+                    }
+                    catch { /* ignore */ }
+                }
+
+                var newNames = BuildHeaderNames(hdr);
+                return (headerW.Detach()!, newNames);
             }
+            else
+            {
+                // HeaderLayout 기반: 논리 0번 컬럼이 keyName 이 되도록 텍스트만 재배치
+                if (idIdx < 0)
+                {
+                    // keyName 이 없으면 논리 0번 위치의 셀에 keyName 을 써준다.
+                    if (layout.TryMapLogicalToExcel(0, out var col0))
+                    {
+                        using var idCell = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[layout.HeaderRow, col0]);
+                        try { if (idCell.Value != null) idCell.Value.Value2 = keyName; } catch { }
+                    }
+                }
+                else if (idIdx != 0)
+                {
+                    // names 를 회전한 뒤, 각 논리 컬럼 위치에 다시 써준다.
+                    var moved = names[idIdx];
+                    for (int i = idIdx; i >= 1; --i) names[i] = names[i - 1];
+                    names[0] = moved;
 
-            // 갱신된 헤더 Range 재획득
-            using var start = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0]);
-            using var end = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[row0, col0 + Math.Max(0, cols0 - 1)]);
-            using var newHeaderW = SmartCom<Excel.Range>.Wrap(ws.Range[start.Value, end.Value]);
+                    var arr = new object[1, names.Count];
+                    for (int i = 0; i < names.Count; i++) arr[0, i] = names[i] ?? "";
 
-            var newNames = BuildHeaderNames(newHeaderW.Value!);
-            return (newHeaderW.Detach()!, newNames);
+                    for (int i = 0; i < names.Count; i++)
+                    {
+                        if (!layout.TryMapLogicalToExcel(i, out var col))
+                            continue;
+
+                        using var cell = SmartCom<Excel.Range>.Wrap((Excel.Range)ws.Cells[layout.HeaderRow, col]);
+                        try { if (cell.Value != null) cell.Value.Value2 = arr[0, i]; } catch { }
+                    }
+                }
+
+                var newNames = BuildHeaderNames(hdr);
+                return (headerW.Detach()!, newNames);
+            }
         }
 
         private static void InternalApplyCore(IReadOnlyList<RowPatch> patches)
@@ -1038,13 +1094,40 @@ namespace XQLite.AddIn
                 {
                     var name = (effectiveNames[i] ?? string.Empty).Trim();
                     if (name.Length == 0) continue;
-                    colMap[name] = effectiveHeader.Column + i;
+
+                    Excel.Range? hc = null;
+                    int absCol = 0;
+                    try
+                    {
+                        hc = (Excel.Range)effectiveHeader.Cells[1, i + 1];
+                        absCol = hc.Column;
+                    }
+                    catch
+                    {
+                        absCol = effectiveHeader.Column + i;
+                    }
+                    finally
+                    {
+                        if (hc != null) XqlCommon.ReleaseCom(hc);
+                    }
+
+                    colMap[name] = absCol;
                 }
 
                 // 5) 키 컬럼 절대 인덱스
                 int keyIdx1 = XqlSheet.FindKeyColumnIndex(effectiveNames, keyName);
                 if (keyIdx1 <= 0) keyIdx1 = 1;
-                int keyAbsCol = effectiveHeader.Column + keyIdx1 - 1;
+                int keyAbsCol;
+                try
+                {
+                    using var keyCellW = SmartCom<Excel.Range>.Wrap((Excel.Range)effectiveHeader.Cells[1, keyIdx1]);
+                    keyAbsCol = keyCellW.Value!.Column;
+                }
+                catch
+                {
+                    keyAbsCol = effectiveHeader.Column + keyIdx1 - 1;
+                }
+
 
                 int headerRow = effectiveHeader.Row;
                 int firstDataRow = headerRow + 1;
