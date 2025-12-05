@@ -438,61 +438,111 @@ namespace XQLite.AddIn
                     try { first = (Excel.Range)sel.Cells[1, 1]; } catch { }
                     if (first == null) return 0;
 
-                    int hdrRow = header.Row;
-                    int hdrFirstCol = header.Column;
-                    int hdrCols;
-                    try { hdrCols = header.Columns.Count; } catch { hdrCols = 0; }
-
                     int col = first.Column;
                     int row = first.Row;
 
-                    // 헤더 열 범위 밖이면 타입 변경 불가
-                    if (col < hdrFirstCol || col >= hdrFirstCol + hdrCols)
+                    Excel.Range? hdrCell = null;
+
+                    // ───── HeaderLayout 우선 사용 ─────
+                    XqlHeaderLayout? layout = null;
+                    try
                     {
-                        MessageBox.Show("헤더 열과 관련 없는 셀입니다. 헤더 또는 해당 컬럼의 데이터 셀을 선택하세요.", "XQLite");
+                        XqlHeaderLayoutScanner.TryFromHeaderRange(ws, header, out layout);
+                    }
+                    catch
+                    {
+                        layout = null;
+                    }
+
+                    if (layout != null)
+                    {
+                        if (row < layout.HeaderRow)
+                        {
+                            MessageBox.Show("헤더 또는 해당 컬럼의 데이터 셀을 선택하세요.", "XQLite");
+                            return 0;
+                        }
+
+                        if (!layout.TryMapExcelColumnToLogical(col, out var _))
+                        {
+                            MessageBox.Show("헤더 열과 관련 없는 셀입니다. 헤더 또는 해당 컬럼의 데이터 셀을 선택하세요.", "XQLite");
+                            return 0;
+                        }
+
+                        try { hdrCell = (Excel.Range)ws.Cells[layout.HeaderRow, col]; } catch { }
+                        if (hdrCell == null)
+                        {
+                            MessageBox.Show("해당 헤더 셀을 찾을 수 없습니다.", "XQLite");
+                            return 0;
+                        }
+                    }
+                    else
+                    {
+                        // ───── 폴백: 기존 단일 구간 로직 ─────
+                        int hdrRow = header.Row;
+                        int hdrFirstCol = header.Column;
+                        int hdrCols;
+                        try { hdrCols = header.Columns.Count; } catch { hdrCols = 0; }
+
+                        // 헤더 열 범위 밖이면 타입 변경 불가
+                        if (col < hdrFirstCol || col >= hdrFirstCol + hdrCols)
+                        {
+                            MessageBox.Show("헤더 열과 관련 없는 셀입니다. 헤더 또는 해당 컬럼의 데이터 셀을 선택하세요.", "XQLite");
+                            return 0;
+                        }
+
+                        // 헤더보다 위쪽 행이면 타입 변경 불가
+                        if (row < hdrRow)
+                        {
+                            MessageBox.Show("헤더 또는 해당 컬럼의 데이터 셀을 선택하세요.", "XQLite");
+                            return 0;
+                        }
+
+                        int headerIdx = col - hdrFirstCol + 1;
+
+                        try { hdrCell = (Excel.Range)header.Cells[1, headerIdx]; } catch { }
+                        if (hdrCell == null)
+                        {
+                            MessageBox.Show("해당 헤더 셀을 찾을 수 없습니다.", "XQLite");
+                            return 0;
+                        }
+                    }
+
+                    string name = "";
+                    try { name = Convert.ToString(hdrCell.Value2)?.Trim() ?? ""; } catch { }
+                    if (string.IsNullOrEmpty(name))
+                    {
+                        try { name = XqlCommon.ColumnIndexToLetter(hdrCell.Column); } catch { name = ""; }
+                    }
+                    if (string.IsNullOrEmpty(name))
+                    {
+                        MessageBox.Show("컬럼 이름을 확인할 수 없습니다.", "XQLite");
                         return 0;
                     }
 
-                    // 헤더보다 위쪽이면 타입 변경 불가
-                    if (row < hdrRow)
-                    {
-                        MessageBox.Show("헤더 또는 헤더 아래의 데이터 셀을 선택하세요.", "XQLite");
-                        return 0;
-                    }
-
-                    int headerIdx = col - hdrFirstCol + 1;
-
-                    using var hdrCellW = SmartCom<Excel.Range>.Acquire(
-                        () => (Excel.Range)header.Cells[1, headerIdx]);
-                    var hdrCell = hdrCellW?.Value;
-                    if (hdrCell == null) return 0;
-
-                    string? colName = null;
-                    try { colName = Convert.ToString(hdrCell.Value2)?.Trim(); } catch { }
-
-                    if (string.IsNullOrEmpty(colName))
-                    {
-                        try { colName = XqlCommon.ColumnIndexToLetter(hdrCell.Column); } catch { colName = ""; }
-                    }
-
-                    if (string.IsNullOrEmpty(colName))
-                    {
-                        MessageBox.Show("컬럼명을 찾을 수 없습니다.", "XQLite");
-                        return 0;
-                    }
-
-                    // 메타 반영
                     var sm = sheet.GetOrCreateSheet(ws.Name);
-                    var ct = sm.Columns.TryGetValue(colName!, out var cur) ? cur : new XqlSheet.ColumnType();
-                    ct.Kind = kind;
-                    sm.SetColumn(colName!, ct);
 
-                    // 툴팁/검증 갱신
-                    var tips = XqlSheetView.BuildHeaderTooltips(sm, header);
-                    XqlSheetView.SetHeaderTooltips(header, tips);
-                    XqlSheetView.ApplyDataValidationForHeader(ws, header, sm);
+                    if (!sm.Columns.TryGetValue(name, out var ct) || ct == null)
+                    {
+                        ct = new XqlSheet.ColumnType { Name = name, Kind = kind };
+                        sm.Columns[name] = ct;
+                    }
+                    else
+                    {
+                        ct.Kind = kind;
+                    }
 
-                    // 리본 메뉴 라벨도 갱신
+                    // 키 컬럼이면 KeyColumn 동기화
+                    if (string.Equals(name, sm.KeyColumn, StringComparison.OrdinalIgnoreCase))
+                        sm.KeyColumn = name;
+
+                    // 메타 저장 + 헤더 UI 갱신
+                    //sheet.Save();
+                    XqlSheet.SaveMetaToActiveWorkbookIfAny();
+                    using var header2W = SmartCom<Excel.Range>.Wrap(XqlSheetView.GetHeaderOrFallback(ws));
+                    if (header2W.Value != null)
+                        XqlSheetView.ApplyHeaderUi(ws, header2W.Value, sm, withValidation: true);
+
+                    // 리본 메뉴 라벨/Enabled 재평가
                     ExcelAsyncUtil.QueueAsMacro(() =>
                     {
                         try { _ribbon?.InvalidateControl("menuColType"); } catch { }
@@ -565,28 +615,56 @@ namespace XQLite.AddIn
             try { first = (Excel.Range)sel.Cells[1, 1]; } catch { }
             if (first == null) return DefaultLabel;
 
-            int hdrRow = header.Row;
-            int hdrFirstCol = header.Column;
-            int hdrCols;
-            try { hdrCols = header.Columns.Count; } catch { hdrCols = 0; }
-
             int col = first.Column;
             int row = first.Row;
 
-            // 헤더 열 범위 밖이면 (관련 없는 열)
-            if (col < hdrFirstCol || col >= hdrFirstCol + hdrCols)
-                return DefaultLabel;
-
-            // 헤더보다 위쪽 행이면 무시
-            if (row < hdrRow)
-                return DefaultLabel;
-
-            // 관련 컬럼: 헤더행이거나, 그 아래 데이터행
-            int headerIdx = col - hdrFirstCol + 1;
-
             Excel.Range? hdrCell = null;
-            try { hdrCell = (Excel.Range)header.Cells[1, headerIdx]; } catch { }
-            if (hdrCell == null) return DefaultLabel;
+
+            // ───── HeaderLayout 우선 사용 ─────
+            XqlHeaderLayout? layout = null;
+            try
+            {
+                XqlHeaderLayoutScanner.TryFromHeaderRange(ws, header, out layout);
+            }
+            catch
+            {
+                layout = null;
+            }
+
+            if (layout != null)
+            {
+                // 헤더보다 위쪽이면 무시
+                if (row < layout.HeaderRow)
+                    return DefaultLabel;
+
+                // 이 열이 레이아웃에 속하지 않으면 관련 없는 컬럼
+                if (!layout.TryMapExcelColumnToLogical(col, out var _))
+                    return DefaultLabel;
+
+                try { hdrCell = (Excel.Range)ws.Cells[layout.HeaderRow, col]; } catch { }
+                if (hdrCell == null) return DefaultLabel;
+            }
+            else
+            {
+                // ───── 폴백: 기존 단일 구간 로직 ─────
+                int hdrRow = header.Row;
+                int hdrFirstCol = header.Column;
+                int hdrCols;
+                try { hdrCols = header.Columns.Count; } catch { hdrCols = 0; }
+
+                // 헤더 열 범위 밖이면 (관련 없는 열)
+                if (col < hdrFirstCol || col >= hdrFirstCol + hdrCols)
+                    return DefaultLabel;
+
+                // 헤더보다 위쪽 행이면 무시
+                if (row < hdrRow)
+                    return DefaultLabel;
+
+                int headerIdx = col - hdrFirstCol + 1;
+
+                try { hdrCell = (Excel.Range)header.Cells[1, headerIdx]; } catch { }
+                if (hdrCell == null) return DefaultLabel;
+            }
 
             string name = "";
             try { name = Convert.ToString(hdrCell.Value2)?.Trim() ?? ""; } catch { }
@@ -605,7 +683,6 @@ namespace XQLite.AddIn
             string kindLabel;
             if (string.Equals(name, sm.KeyColumn, StringComparison.OrdinalIgnoreCase))
             {
-                // 키 컬럼은 PK 로만 표시
                 kindLabel = "PK";
             }
             else if (sm.Columns != null && sm.Columns.TryGetValue(name, out var ct) && ct != null)

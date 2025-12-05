@@ -1136,19 +1136,43 @@ namespace XQLite.AddIn
             catch { return false; }
         }
 
+        // XqlSheet.cs 내에 기존 메서드 전체 교체
         internal static bool IsFallbackLetterHeader(Excel.Range header)
         {
-            if (header == null || header.Columns.Count == 0) return true;
-            for (int i = 1; i <= header.Columns.Count; i++)
+            if (header == null) return true;
+
+            int cols;
+            try { cols = header.Columns.Count; }
+            catch { return true; }
+
+            if (cols <= 0) return true;
+
+            for (int i = 1; i <= cols; i++)
             {
-                using var hc = SmartCom<Excel.Range>.Wrap(header.Cells[1, i] as Excel.Range);
-                var name = (Convert.ToString(hc.Value!.Value2, CultureInfo.InvariantCulture) ?? "").Trim();
-                var expect = XqlCommon.ColumnIndexToLetter(header.Column + i - 1);
-                if (!string.Equals(name, expect, StringComparison.Ordinal))
+                using var hW = SmartCom<Excel.Range>.Wrap((Excel.Range)header.Cells[1, i]);
+                var h = hW.Value;
+                if (h == null) continue;
+
+                string? text = null;
+                try { text = Convert.ToString(h.Value2)?.Trim(); }
+                catch { text = null; }
+
+                int colIndex;
+                try { colIndex = h.Column; }
+                catch { continue; }
+
+                var expected = XqlCommon.ColumnIndexToLetter(colIndex);
+                if (!string.Equals(text, expected, StringComparison.OrdinalIgnoreCase))
+                {
+                    // 하나라도 "A,B,C..." 패턴이 아니면 폴백 헤더가 아니다.
                     return false;
+                }
             }
+
+            // 모든 셀이 자신의 컬럼 레터와 동일하면 폴백 헤더로 간주
             return true;
         }
+
 
         internal bool HandleSheetDeleted(Excel.Worksheet ws, string sheetName, Func<string, bool>? tryDropTable)
         {

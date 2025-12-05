@@ -147,53 +147,79 @@ namespace XQLite.AddIn
             }
         }
 
-        internal static int GetLastDataRowUnified(Excel.Worksheet ws, Excel.Range header, int firstDataRow, int headerColCount)
+        // XqlCommon.cs 전체 교체
+        internal static int GetLastDataRowUnified(
+            Excel.Worksheet ws,
+            Excel.Range header,
+            int firstDataRow,
+            int logicalColumnCount)
         {
-            if (ws == null || header == null) return firstDataRow - 1;
+            if (ws == null || header == null) return 0;
 
-            // 1) 테이블이 있으면 DataBodyRange 우선
+            int lastUsedRow = 0;
             try
             {
-                var lo = XqlSheet.FindListObjectContaining(ws, header);
-                var body = lo?.DataBodyRange;
-                if (body != null && body.Rows.Count > 0)
-                    return Math.Max(body.Row + body.Rows.Count - 1, firstDataRow - 1);
+                using var usedW = SmartCom<Excel.Range>.Wrap(ws.UsedRange);
+                var used = usedW.Value;
+                if (used != null)
+                    lastUsedRow = used.Row + used.Rows.Count - 1;
             }
-            catch { /* ignore */ }
-
-            // 2) 각 컬럼 끝에서 위로 스캔
-            int last = firstDataRow - 1;
-            for (int i = 0; i < Math.Max(1, headerColCount); i++)
+            catch
             {
+                lastUsedRow = 0;
+            }
+
+            if (lastUsedRow <= 0) return 0;
+
+            int lastCandidateRow = Math.Max(firstDataRow, lastUsedRow);
+
+            int hdrCols;
+            try { hdrCols = header.Columns.Count; }
+            catch { hdrCols = 0; }
+
+            if (hdrCols <= 0) return 0;
+
+            int lastDataRow = 0;
+
+            for (int i = 1; i <= hdrCols; i++)
+            {
+                Excel.Range? hcell = null;
+                Excel.Range? colRange = null;
                 try
                 {
-                    int absCol = header.Column + i;
-                    using var lastCell = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)ws.Cells[ws.Rows.Count, absCol]);
-                    if (lastCell?.Value == null) continue;
+                    hcell = (Excel.Range)header.Cells[1, i];
+                    int absCol = hcell.Column;
 
-                    using var hit = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)lastCell.Value.End[Excel.XlDirection.xlUp]);
-                    if (hit?.Value == null) continue;
+                    colRange = ws.Range[
+                        ws.Cells[firstDataRow, absCol],
+                        ws.Cells[lastCandidateRow, absCol]
+                    ];
 
-                    int candidate = hit.Value.Row;
-                    if (candidate >= firstDataRow && candidate > last) last = candidate;
+                    var lastNonEmpty = colRange.Find(
+                        What: "*",
+                        After: Type.Missing,
+                        LookIn: Excel.XlFindLookIn.xlFormulas,
+                        LookAt: Excel.XlLookAt.xlPart,
+                        SearchOrder: Excel.XlSearchOrder.xlByRows,
+                        SearchDirection: Excel.XlSearchDirection.xlPrevious,
+                        MatchCase: false,
+                        SearchFormat: Type.Missing);
+
+                    if (lastNonEmpty != null)
+                        lastDataRow = Math.Max(lastDataRow, lastNonEmpty.Row);
                 }
-                catch { /* per-col ignore */ }
-            }
-
-            // 3) 보조: UsedRange
-            if (last < firstDataRow)
-            {
-                try
+                catch
                 {
-                    using var used = SmartCom<Excel.Range>.Wrap(ws.UsedRange);
-                    try { _ = used?.Value?.Address[true, true, Excel.XlReferenceStyle.xlA1, false]; } catch { }
-                    int usedLast = (used?.Value?.Row ?? 1) + (used?.Value?.Rows.Count ?? 1) - 1;
-                    last = Math.Max(last, usedLast);
+                    // ignore
                 }
-                catch { /* ignore */ }
+                finally
+                {
+                    if (colRange != null) ReleaseCom(colRange);
+                    if (hcell != null) ReleaseCom(hcell);
+                }
             }
 
-            return Math.Max(last, firstDataRow - 1);
+            return lastDataRow;
         }
 
         // =====================================================================

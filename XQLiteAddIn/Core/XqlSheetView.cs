@@ -447,16 +447,16 @@ namespace XQLite.AddIn
             }
         }
 
+        // XqlSheetView.cs 내 ApplyDataValidationForHeader 전체 교체
         internal static void ApplyDataValidationForHeader(Excel.Worksheet ws, Excel.Range header, XqlSheet.Meta sm)
         {
             if (ws == null || header == null || sm == null) return;
 
             using var batch = new ExcelBatchScope();
 
-            int colCount = 0, hdrRow = 1, hdrCol0 = 1;
+            int colCount = 0, hdrRow = 1;
             try { colCount = header.Columns.Count; } catch { colCount = 0; }
             try { hdrRow = header.Row; } catch { hdrRow = 1; }
-            try { hdrCol0 = header.Column; } catch { hdrCol0 = 1; }
             if (colCount <= 0) return;
 
             var lo = XqlSheet.FindListObjectContaining(ws, header);
@@ -473,11 +473,15 @@ namespace XQLite.AddIn
                 int absCol = 0;
                 try
                 {
-                    absCol = h.Value != null ? h.Value.Column : hdrCol0 + i - 1;
+                    if (h.Value != null)
+                        absCol = h.Value.Column;
+                    else
+                        absCol = ((Excel.Range)header.Cells[1, i]).Column;
                 }
                 catch
                 {
-                    absCol = hdrCol0 + i - 1;
+                    try { absCol = ((Excel.Range)header.Cells[1, i]).Column; }
+                    catch { continue; }
                 }
 
                 try { name = (h.Value?.Value2 as string)?.Trim(); } catch { name = null; }
@@ -1089,46 +1093,89 @@ namespace XQLite.AddIn
                 }
                 catch { }
 
-                // 4) 헤더 이름 -> 절대 열 인덱스 매핑
+                // 4) 헤더 이름 -> 절대 열 인덱스 매핑 (HeaderLayout 우선)
+                XqlHeaderLayout? layout = null;
+                try
+                {
+                    XqlHeaderLayoutScanner.TryFromHeaderRange(ws, effectiveHeader, out layout);
+                }
+                catch
+                {
+                    layout = null;
+                }
+
                 var colMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < effectiveNames.Count; i++)
                 {
                     var name = (effectiveNames[i] ?? string.Empty).Trim();
                     if (name.Length == 0) continue;
 
-                    Excel.Range? hc = null;
                     int absCol = 0;
-                    try
+                    bool mapped = false;
+
+                    if (layout != null)
                     {
-                        hc = (Excel.Range)effectiveHeader.Cells[1, i + 1];
-                        absCol = hc.Column;
+                        try
+                        {
+                            mapped = layout.TryMapLogicalToExcel(i, out absCol);
+                        }
+                        catch
+                        {
+                            mapped = false;
+                        }
                     }
-                    catch
+
+                    if (!mapped)
                     {
-                        absCol = effectiveHeader.Column + i;
-                    }
-                    finally
-                    {
-                        if (hc != null) XqlCommon.ReleaseCom(hc);
+                        Excel.Range? hc = null;
+                        try
+                        {
+                            hc = (Excel.Range)effectiveHeader.Cells[1, i + 1];
+                            absCol = hc.Column;
+                        }
+                        catch
+                        {
+                            absCol = effectiveHeader.Column + i;
+                        }
+                        finally
+                        {
+                            if (hc != null) XqlCommon.ReleaseCom(hc);
+                        }
                     }
 
                     colMap[name] = absCol;
                 }
 
-                // 5) 키 컬럼 절대 인덱스
+                // 5) 키 컬럼 절대 인덱스 (HeaderLayout 우선)
                 int keyIdx1 = XqlSheet.FindKeyColumnIndex(effectiveNames, keyName);
                 if (keyIdx1 <= 0) keyIdx1 = 1;
-                int keyAbsCol;
-                try
+
+                int keyAbsCol = 0;
+                if (layout != null)
                 {
-                    using var keyCellW = SmartCom<Excel.Range>.Wrap((Excel.Range)effectiveHeader.Cells[1, keyIdx1]);
-                    keyAbsCol = keyCellW.Value!.Column;
-                }
-                catch
-                {
-                    keyAbsCol = effectiveHeader.Column + keyIdx1 - 1;
+                    try
+                    {
+                        if (!layout.TryMapLogicalToExcel(keyIdx1 - 1, out keyAbsCol))
+                            keyAbsCol = 0;
+                    }
+                    catch
+                    {
+                        keyAbsCol = 0;
+                    }
                 }
 
+                if (keyAbsCol <= 0)
+                {
+                    try
+                    {
+                        using var keyCellW = SmartCom<Excel.Range>.Wrap((Excel.Range)effectiveHeader.Cells[1, keyIdx1]);
+                        keyAbsCol = keyCellW.Value!.Column;
+                    }
+                    catch
+                    {
+                        keyAbsCol = effectiveHeader.Column + keyIdx1 - 1;
+                    }
+                }
 
                 int headerRow = effectiveHeader.Row;
                 int firstDataRow = headerRow + 1;
