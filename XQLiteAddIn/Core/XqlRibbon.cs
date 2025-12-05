@@ -2,9 +2,6 @@
 using ExcelDna.Integration;
 using ExcelDna.Integration.CustomUI;
 using System;
-using System.Linq;
-using System.Threading; // Interlocked / Volatile
-using System.Threading.Tasks;
 using System.Windows.Forms;
 using static XQLite.AddIn.IXqlBackend;
 using Excel = Microsoft.Office.Interop.Excel;
@@ -58,18 +55,22 @@ namespace XQLite.AddIn
                   onAction='OnInsertHeader' imageMso='TableInsertDialog'
                   screentip='메타 헤더 삽입'
                   supertip='선택 영역을 표 헤더로 지정하고, 컬럼 메타·검증·툴팁을 설치합니다.'/>
+
           <button id='btnRefreshHeader' label='새로고침'
                   onAction='OnRefreshHeader' imageMso='Refresh'
                   screentip='메타 새로고침'
                   supertip='현재 헤더 기준으로 툴팁/검증 표시를 다시 적용합니다.'/>
+
           <button id='btnHeaderInfo' label='헤더 정보'
                   onAction='OnHeaderInfo' imageMso='ZoomPrintPreviewExcel'
                   screentip='헤더 정보'
                   supertip='현재 시트의 컬럼 타입/제약 정보를 요약해서 보여줍니다.'/>
+
           <button id='btnHeaderRemove' label='헤더 제거'
                   onAction='OnHeaderRemove' imageMso='TableDelete'
                   screentip='헤더 제거'
                   supertip='헤더 표시, 검증, 마커(Name)를 제거합니다.'/>
+
           <menu id='menuColType' imageMso='TableProperties'
                 screentip='Column Type'
                 supertip='헤더 셀이나 그 아래 데이터 셀을 선택하면 해당 컬럼의 타입을 확인/변경할 수 있습니다.'
@@ -81,6 +82,15 @@ namespace XQLite.AddIn
             <button id='typeBool' label='BOOL (참/거짓)' onAction='OnSetType' tag='BOOL'/>
             <button id='typeDate' label='DATE (날짜)'    onAction='OnSetType' tag='DATE'/>
           </menu>
+
+          <!-- PK 체크박스 -->
+          <checkBox id='chkPrimaryKey'
+                    label='Primary Key'
+                    getEnabled='PkCheck_GetEnabled'
+                    getPressed='PkCheck_GetPressed'
+                    onAction='OnPrimaryKeyCheck'
+                    screentip='Primary Key 설정'
+                    supertip='선택된 컬럼을 Primary Key로 지정하거나 해제합니다. INT 타입 컬럼에서만 PK를 허용합니다.'/>
         </group>
 
         <!-- 협업 -->
@@ -89,14 +99,17 @@ namespace XQLite.AddIn
                   onAction='OnPresence' imageMso='PeoplePane'
                   screentip='Presence HUD'
                   supertip='동시작업자 위치/셀 잠금을 확인합니다.'/>
+
           <button id='btnLockMgr'   label='잠금 관리'
                   onAction='OnLockMgr' imageMso='Lock'
                   screentip='Lock Manager'
                   supertip='현재 시트/셀의 잠금 정보를 점검하고 해제할 수 있습니다.'/>
+
           <button id='btnCellLock'  label='셀 잠금'
                   onAction='OnCellLock' imageMso='Lock'
                   screentip='선택 영역 잠금'
                   supertip='현재 선택된 셀/행을 잠금 상태로 표시하고 서버에 락을 요청합니다.'/>
+
           <button id='btnCellUnlock' label='잠금 해제'
                   onAction='OnCellUnlock' imageMso='Lock'
                   screentip='잠금 해제'
@@ -109,6 +122,7 @@ namespace XQLite.AddIn
                   onAction='OnInspector' imageMso='Search'
                   screentip='Inspector'
                   supertip='동기화 기록/충돌/버전 정보를 빠르게 확인합니다.'/>
+
           <button id='btnSchema'    label='스키마'
                   onAction='OnSchema' imageMso='TableDesign'
                   screentip='Schema'
@@ -121,10 +135,12 @@ namespace XQLite.AddIn
                   onAction='OnRecover' imageMso='FileCompactAndRepairDatabase'
                   screentip='복구'
                   supertip='엑셀 파일을 DB 원본으로 간주하여 서버를 재구성합니다.'/>
+
           <button id='btnExport'    label='내보내기'
                   onAction='OnExport' imageMso='ExportTextFile'
                   screentip='내보내기'
                   supertip='DB와 메타/로그를 zip으로 내보냅니다.'/>
+
           <button id='btnDiag'      label='진단 내보내기'
                   onAction='OnDiag' imageMso='FileSaveAs'
                   screentip='진단 내보내기'
@@ -198,6 +214,7 @@ namespace XQLite.AddIn
                     ExcelAsyncUtil.QueueAsMacro(() =>
                     {
                         try { _ribbon?.InvalidateControl("menuColType"); } catch { }
+                        try { _ribbon?.InvalidateControl("chkPrimaryKey"); } catch { }
                     });
             }
             catch
@@ -589,133 +606,58 @@ namespace XQLite.AddIn
         ///   "컬럼: Name [INT]" 형식의 짧은 라벨을 리턴하고,
         /// 아니면 "컬럼 타입"을 리턴한다.
         /// </summary>
-        private string GetCurrentColumnTypeLabel(out bool hasColumn)
+ private string GetCurrentColumnTypeLabel(out bool hasColumn)
+{
+    hasColumn = false;
+    const string DefaultLabel = "컬럼 타입";
+
+    try
+    {
+        if (!TryGetCurrentHeaderColumnName(out var ws, out var name) ||
+            ws == null ||
+            string.IsNullOrEmpty(name))
         {
-            hasColumn = false;
-            const string DefaultLabel = "컬럼 타입";
-
-            if (XqlAddIn.App == null || XqlAddIn.Sheet == null)
-                return DefaultLabel;
-
-            using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlAddIn.App.ActiveSheet as Excel.Worksheet);
-            var ws = wsW?.Value;
-            if (ws == null) return DefaultLabel;
-
-            // 헤더 범위 확인
-            using var headerW = SmartCom<Excel.Range>.Wrap(XqlSheetView.GetHeaderOrFallback(ws));
-            var header = headerW?.Value;
-            if (header == null) return DefaultLabel;
-
-            // 현재 Selection 의 첫 셀
-            using var selW = SmartCom<Excel.Range>.Wrap(ws.Application.Selection as Excel.Range);
-            var sel = selW?.Value;
-            if (sel == null) return DefaultLabel;
-
-            Excel.Range? first = null;
-            try { first = (Excel.Range)sel.Cells[1, 1]; } catch { }
-            if (first == null) return DefaultLabel;
-
-            int col = first.Column;
-            int row = first.Row;
-
-            Excel.Range? hdrCell = null;
-
-            // ───── HeaderLayout 우선 사용 ─────
-            XqlHeaderLayout? layout = null;
-            try
-            {
-                XqlHeaderLayoutScanner.TryFromHeaderRange(ws, header, out layout);
-            }
-            catch
-            {
-                layout = null;
-            }
-
-            if (layout != null)
-            {
-                // 헤더보다 위쪽이면 무시
-                if (row < layout.HeaderRow)
-                    return DefaultLabel;
-
-                // 이 열이 레이아웃에 속하지 않으면 관련 없는 컬럼
-                if (!layout.TryMapExcelColumnToLogical(col, out var _))
-                    return DefaultLabel;
-
-                try { hdrCell = (Excel.Range)ws.Cells[layout.HeaderRow, col]; } catch { }
-                if (hdrCell == null) return DefaultLabel;
-            }
-            else
-            {
-                // ───── 폴백: 헤더 Range 안에서 "같은 Column"을 가진 셀을 직접 찾기 ─────
-                int hdrRow;
-                try { hdrRow = header.Row; } catch { hdrRow = 1; }
-
-                // 헤더보다 위쪽 행이면 무시
-                if (row < hdrRow)
-                    return DefaultLabel;
-
-                try
-                {
-                    int colCount = header.Columns.Count;
-                    for (int i = 1; i <= colCount; i++)
-                    {
-                        using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)header.Cells[1, i]);
-                        if (c?.Value == null) continue;
-                        if (c.Value.Column == col)
-                        {
-                            hdrCell = c.Value;
-                            break;
-                        }
-                    }
-                }
-                catch
-                {
-                    hdrCell = null;
-                }
-
-                if (hdrCell == null)
-                    return DefaultLabel;
-            }
-
-            string name = "";
-            try { name = Convert.ToString(hdrCell.Value2)?.Trim() ?? ""; } catch { }
-            if (string.IsNullOrEmpty(name))
-            {
-                try { name = XqlCommon.ColumnIndexToLetter(hdrCell.Column); } catch { name = ""; }
-            }
-            if (string.IsNullOrEmpty(name)) return DefaultLabel;
-
-            var sheet = XqlAddIn.Sheet;
-            if (sheet == null) return DefaultLabel;
-
-            var sm = sheet.GetOrCreateSheet(ws.Name);
-
-            // 타입을 심플하게 표기
-            string kindLabel;
-            if (string.Equals(name, sm.KeyColumn, StringComparison.OrdinalIgnoreCase))
-            {
-                kindLabel = "PK";
-            }
-            else if (sm.Columns != null && sm.Columns.TryGetValue(name, out var ct) && ct != null)
-            {
-                kindLabel = ct.Kind switch
-                {
-                    XqlSheet.ColumnKind.Int => "INT",
-                    XqlSheet.ColumnKind.Real => "REAL",
-                    XqlSheet.ColumnKind.Bool => "BOOL",
-                    XqlSheet.ColumnKind.Date => "DATE",
-                    XqlSheet.ColumnKind.Json => "JSON",
-                    _ => "TEXT"
-                };
-            }
-            else
-            {
-                kindLabel = "TEXT";
-            }
-
-            hasColumn = true;
-            return $"컬럼: {name} [{kindLabel}]";
+            return DefaultLabel;
         }
+
+        var sheet = XqlAddIn.Sheet;
+        if (sheet == null) return DefaultLabel;
+
+        var sm = sheet.GetOrCreateSheet(ws.Name);
+
+        string kindLabel;
+        if (!string.IsNullOrWhiteSpace(sm.KeyColumn) &&
+            string.Equals(sm.KeyColumn, name, StringComparison.OrdinalIgnoreCase))
+        {
+            kindLabel = "PK";
+        }
+        else if (sm.Columns != null &&
+                 sm.Columns.TryGetValue(name, out var ct) &&
+                 ct != null)
+        {
+            kindLabel = ct.Kind switch
+            {
+                XqlSheet.ColumnKind.Int  => "INT",
+                XqlSheet.ColumnKind.Real => "REAL",
+                XqlSheet.ColumnKind.Bool => "BOOL",
+                XqlSheet.ColumnKind.Date => "DATE",
+                XqlSheet.ColumnKind.Json => "JSON",
+                _                         => "TEXT"
+            };
+        }
+        else
+        {
+            kindLabel = "TEXT";
+        }
+
+        hasColumn = true;
+        return $"컬럼: {name} [{kindLabel}]";
+    }
+    catch
+    {
+        return DefaultLabel;
+    }
+}
 
         // XqlRibbon 내부 어딘가(Helpers 섹션) 추가
         private void RefreshUi(bool statusButton = true, bool commitButton = true, bool commitEval = false, bool statusBar = true)
@@ -742,6 +684,245 @@ namespace XQLite.AddIn
                     XqlAddIn.App.StatusBar = XqlStatus_GetLabel(null!);
             }
             catch { /* ignore */ }
+        }
+
+        public bool PkCheck_GetEnabled(IRibbonControl control)
+        {
+            try
+            {
+                bool hasColumn;
+                GetCurrentColumnTypeLabel(out hasColumn);
+                return hasColumn;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public bool PkCheck_GetPressed(IRibbonControl control)
+        {
+            try
+            {
+                if (!TryGetCurrentHeaderColumnName(out var ws, out var name) ||
+                    ws == null ||
+                    string.IsNullOrEmpty(name))
+                    return false;
+
+                var sheet = XqlAddIn.Sheet;
+                if (sheet == null) return false;
+
+                var sm = sheet.GetOrCreateSheet(ws.Name);
+                if (string.IsNullOrWhiteSpace(sm.KeyColumn)) return false;
+
+                return string.Equals(sm.KeyColumn, name, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public void OnPrimaryKeyCheck(IRibbonControl control, bool isPressed)
+        {
+            try
+            {
+                if (!TryGetCurrentHeaderColumnName(out var ws, out var name) ||
+                    ws == null ||
+                    string.IsNullOrEmpty(name))
+                {
+                    MessageBox.Show(
+                        "헤더 셀이나 그 아래 데이터 셀을 선택한 상태에서만 Primary Key를 설정할 수 있습니다.",
+                        "XQLite",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                    return;
+                }
+
+                var sheet = XqlAddIn.Sheet;
+                if (sheet == null)
+                {
+                    MessageBox.Show("MetaRegistry not ready.", "XQLite");
+                    return;
+                }
+
+                var sm = sheet.GetOrCreateSheet(ws.Name);
+
+                // 체크 해제: 현재 PK였다면 해제
+                if (!isPressed)
+                {
+                    if (!string.IsNullOrWhiteSpace(sm.KeyColumn) &&
+                        string.Equals(sm.KeyColumn, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        sm.KeyColumn = "";
+                        XqlSheet.SaveMetaToActiveWorkbookIfAny();
+                    }
+
+                    ExcelAsyncUtil.QueueAsMacro(() =>
+                    {
+                        try { _ribbon?.InvalidateControl("chkPrimaryKey"); } catch { }
+                        try { _ribbon?.InvalidateControl("menuColType"); } catch { }
+                    });
+                    return;
+                }
+
+                // 체크 ON: INT 타입 아닌 경우 거부
+                XqlSheet.ColumnType? ct = null;
+                if (sm.Columns != null && sm.Columns.TryGetValue(name, out var tmp))
+                    ct = tmp;
+
+                if (ct == null || ct.Kind != XqlSheet.ColumnKind.Int)
+                {
+                    MessageBox.Show(
+                        "Primary Key는 INT 타입 컬럼에서만 사용할 수 있습니다.\r\n" +
+                        "먼저 컬럼 타입을 INT로 지정한 후 다시 시도하세요.",
+                        "XQLite",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+
+                    ExcelAsyncUtil.QueueAsMacro(() =>
+                    {
+                        try { _ribbon?.InvalidateControl("chkPrimaryKey"); } catch { }
+                    });
+                    return;
+                }
+
+                // PK 설정: 이 컬럼 하나만 PK
+                sm.KeyColumn = name;
+                XqlSheet.SaveMetaToActiveWorkbookIfAny();
+
+                try
+                {
+                    using var headerW = SmartCom<Excel.Range>.Wrap(XqlSheetView.GetHeaderOrFallback(ws));
+                    if (headerW.Value != null)
+                        XqlSheetView.ApplyHeaderUi(ws, headerW.Value, sm, withValidation: true);
+                }
+                catch
+                {
+                    // UI 실패는 치명적이지 않으므로 무시
+                }
+
+                ExcelAsyncUtil.QueueAsMacro(() =>
+                {
+                    try { _ribbon?.InvalidateControl("chkPrimaryKey"); } catch { }
+                    try { _ribbon?.InvalidateControl("menuColType"); } catch { }
+                });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    "Primary Key 설정 중 오류가 발생했습니다:\r\n" + ex.Message,
+                    "XQLite",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            }
+        }
+
+
+        /// <summary>
+        /// 현재 Selection 기준으로 "헤더 기준 컬럼 이름"을 찾는다.
+        /// 성공 시 ws/name 이 채워지고 true, 실패 시 false.
+        /// </summary>
+        private bool TryGetCurrentHeaderColumnName(
+            out Excel.Worksheet? ws,
+            out string? name)
+        {
+            ws = null;
+            name = null;
+
+            if (XqlAddIn.App == null || XqlAddIn.Sheet == null)
+                return false;
+
+            using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlAddIn.App.ActiveSheet as Excel.Worksheet);
+            ws = wsW?.Value;
+            if (ws == null) return false;
+
+            using var headerW = SmartCom<Excel.Range>.Wrap(XqlSheetView.GetHeaderOrFallback(ws));
+            var header = headerW?.Value;
+            if (header == null) return false;
+
+            using var selW = SmartCom<Excel.Range>.Wrap(ws.Application.Selection as Excel.Range);
+            var sel = selW?.Value;
+            if (sel == null) return false;
+
+            Excel.Range? first = null;
+            try { first = (Excel.Range)sel.Cells[1, 1]; } catch { }
+            if (first == null) return false;
+
+            int col = first.Column;
+            int row = first.Row;
+
+            Excel.Range? hdrCell = null;
+
+            // ───── HeaderLayout 우선 ─────
+            XqlHeaderLayout? layout = null;
+            try
+            {
+                XqlHeaderLayoutScanner.TryFromHeaderRange(ws, header, out layout);
+            }
+            catch
+            {
+                layout = null;
+            }
+
+            if (layout != null)
+            {
+                if (row < layout.HeaderRow)
+                    return false;
+
+                if (!layout.TryMapExcelColumnToLogical(col, out var _))
+                    return false;
+
+                try { hdrCell = (Excel.Range)ws.Cells[layout.HeaderRow, col]; } catch { }
+                if (hdrCell == null) return false;
+            }
+            else
+            {
+                // ───── 폴백: 단일 구간 헤더 ─────
+                int hdrRow;
+                try { hdrRow = header.Row; } catch { hdrRow = 1; }
+
+                if (row < hdrRow)
+                    return false;
+
+                int colCount;
+                try { colCount = header.Columns.Count; } catch { colCount = 0; }
+                if (colCount <= 0) return false;
+
+                try
+                {
+                    for (int i = 1; i <= colCount; i++)
+                    {
+                        using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)header.Cells[1, i]);
+                        if (c?.Value == null) continue;
+                        if (c.Value.Column == col)
+                        {
+                            hdrCell = c.Value;
+                            break;
+                        }
+                    }
+                }
+                catch
+                {
+                    hdrCell = null;
+                }
+
+                if (hdrCell == null) return false;
+            }
+
+            string nm = "";
+            try { nm = Convert.ToString(hdrCell.Value2)?.Trim() ?? ""; } catch { }
+
+            if (string.IsNullOrEmpty(nm))
+            {
+                try { nm = XqlCommon.ColumnIndexToLetter(hdrCell.Column); } catch { nm = ""; }
+            }
+
+            if (string.IsNullOrEmpty(nm))
+                return false;
+
+            name = nm;
+            return true;
         }
     }
 }
