@@ -1010,7 +1010,13 @@ namespace XQLite.AddIn
 
         // ====== Snapshot/Bootstrap helpers ==================================
 
-        private async Task<(List<string> Header, string ServerTable)?> EnsureHeaderFromServerAsync(string sheetName, string table, string key, bool allowCreate)
+        // XqlSync.cs - 패치 후 EnsureHeaderFromServerAsync 전체
+
+        private async Task<(List<string> Header, string ServerTable)?> EnsureHeaderFromServerAsync(
+            string sheetName,
+            string table,
+            string key,
+            bool allowCreate)
         {
             async Task<(List<string> Header, string ServerTable)?> TryOneAsync(string serverTableName, string forSheetName)
             {
@@ -1033,8 +1039,11 @@ namespace XQLite.AddIn
                 await OnExcelThreadAsync(() =>
                 {
                     string targetSheetName = forSheetName;
-                    if (_sheet.TryGetSheetNameByTable(serverTableName, out var mappedSheet) && !string.IsNullOrWhiteSpace(mappedSheet))
+                    if (_sheet.TryGetSheetNameByTable(serverTableName, out var mappedSheet) &&
+                        !string.IsNullOrWhiteSpace(mappedSheet))
+                    {
                         targetSheetName = mappedSheet!;
+                    }
 
                     using var wsW = SmartCom<Excel.Worksheet>.Wrap(
                         XqlSheet.FindWorksheet(targetSheetName) ??
@@ -1047,20 +1056,59 @@ namespace XQLite.AddIn
                     using var hdr = SmartCom<Excel.Range>.Wrap(hdrRange ?? null);
                     if (hdr?.Value == null) return 0;
 
+                    // HeaderLayout 스캔 (폴백 없음)
+                    if (!XqlHeaderLayoutScanner.TryFromHeaderRange(wsW.Value, hdr.Value, out var layout) || layout == null)
+                    {
+                        // 레이아웃을 잡지 못하면 헤더를 건드리지 않는다 (버그로 간주)
+                        return 0;
+                    }
+
                     bool same = names0.Count == ordered.Count &&
-                                names0.Zip(ordered, (a, b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase)).All(x => x);
+                                names0.Zip(ordered, (a, b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase))
+                                      .All(x => x);
                     if (same) return 0;
 
-                    for (int i = 0; i < ordered.Count; i++)
+                    int headerRow = hdr.Value.Row;
+
+                    // 1) 서버 스키마 기준 헤더 이름 덮어쓰기
+                    for (int logicalIndex = 0; logicalIndex < ordered.Count; logicalIndex++)
                     {
-                        using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + i]);
-                        try { if (c?.Value != null) c.Value!.Value2 = ordered[i]; } catch { }
+                        if (!layout.TryMapLogicalToExcel(logicalIndex, out int excelCol))
+                            break; // 레이아웃이 짧다면 거기까지만
+
+                        using var c = SmartCom<Excel.Range>.Acquire(
+                            () => (Excel.Range)wsW.Value.Cells[headerRow, excelCol]);
+                        try
+                        {
+                            if (c?.Value != null)
+                                c.Value!.Value2 = ordered[logicalIndex];
+                        }
+                        catch
+                        {
+                            // 개별 셀 실패는 무시
+                        }
                     }
-                    for (int j = ordered.Count; j < Math.Max(ordered.Count, names0.Count); j++)
+
+                    // 2) 기존 헤더가 더 길었으면 나머지 논리 컬럼은 빈 문자열로 정리
+                    int maxHeaderLen = Math.Max(ordered.Count, names0.Count);
+                    for (int logicalIndex = ordered.Count; logicalIndex < maxHeaderLen; logicalIndex++)
                     {
-                        using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[hdr.Value.Row, hdr.Value.Column + j]);
-                        try { if (c?.Value != null) c.Value!.Value2 = ""; } catch { }
+                        if (!layout.TryMapLogicalToExcel(logicalIndex, out int excelCol))
+                            break;
+
+                        using var c = SmartCom<Excel.Range>.Acquire(
+                            () => (Excel.Range)wsW.Value.Cells[headerRow, excelCol]);
+                        try
+                        {
+                            if (c?.Value != null)
+                                c.Value!.Value2 = "";
+                        }
+                        catch
+                        {
+                            // 개별 셀 실패는 무시
+                        }
                     }
+
                     return 0;
                 }).ConfigureAwait(false);
 
@@ -1084,6 +1132,7 @@ namespace XQLite.AddIn
                 hit = await TryOneAsync(sheetName, sheetName).ConfigureAwait(false);
                 if (hit != null) return hit;
             }
+
             return null;
         }
 
