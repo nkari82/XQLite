@@ -205,11 +205,13 @@ namespace XQLite.AddIn
                     if (wsW?.Value == null)
                         return ret;
 
-                    // 시트 메타 (없으면 생성)
-                    var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);
+                    var ws = wsW.Value;
 
-                    // 헤더 범위 (HeaderLayout + fallback 포함)
-                    using var header = SmartCom<Excel.Range>.Wrap(XqlSheetView.GetHeaderOrFallback(wsW.Value));
+                    // 시트 메타 (없으면 생성)
+                    var sm = _sheet.GetOrCreateSheet(ws.Name);
+
+                    // 헤더 범위
+                    using var header = SmartCom<Excel.Range>.Wrap(XqlSheetView.GetHeaderOrFallback(ws));
                     if (header?.Value == null)
                         return ret;
 
@@ -218,20 +220,22 @@ namespace XQLite.AddIn
                     if (headers.Count == 0)
                         return ret;
 
-                    // HeaderLayout 스캔 (멀티 세그/구멍 난 영역 대응)
-                    XqlHeaderLayout? layout = null;
-                    if (XqlHeaderLayoutScanner.TryFromHeaderRange(wsW.Value, header.Value, out var hl))
-                        layout = hl;
+                    // HeaderLayout 스캔 필수 (폴백 없음)
+                    if (!XqlHeaderLayoutScanner.TryFromHeaderRange(ws, header.Value, out var layout) || layout == null)
+                    {
+                        XqlLog.Warn($"Cmd_SyncAsync: header layout parse failed (sheet={ws.Name}).");
+                        return ret;
+                    }
 
-                    // 키 컬럼 이름/인덱스(1-base)
+                    // 키 컬럼 이름/논리 인덱스(1-base)
                     string keyName = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn!;
                     int keyIdx1 = XqlSheet.FindKeyColumnIndex(headers, keyName);
                     if (keyIdx1 <= 0) keyIdx1 = 1;
 
                     int firstDataRow = header.Value.Row + 1;
-                    int lastDataRow = XqlCommon.GetLastDataRowUnified(wsW.Value, header.Value, firstDataRow, headers.Count);
+                    int lastDataRow = XqlCommon.GetLastDataRowUnified(ws, header.Value, firstDataRow, headers.Count);
 
-                    string resolvedTable = ResolveTableNameLocal(wsW.Value, sm);
+                    string resolvedTable = ResolveTableNameLocal(ws, sm);
 
                     // desiredSpec (컬럼 타입/NotNull 정보) 구성
                     var desiredSpec = BuildDesiredColumnSpec(sm, headers);
@@ -241,7 +245,7 @@ namespace XQLite.AddIn
                     {
                         return new
                         {
-                            SheetName = wsW.Value.Name,
+                            SheetName = ws.Name,
                             TableName = resolvedTable,
                             KeyName = keyName,
                             FirstDataRow = firstDataRow,
@@ -255,17 +259,17 @@ namespace XQLite.AddIn
                     var rows = new List<Dictionary<string, object?>>();
                     var map = new Dictionary<string, int>(StringComparer.Ordinal);
 
-                    // HeaderLayout 기반으로 실제 PK 열 계산
-                    int keyExcelCol;
-                    if (layout != null && layout.TryMapLogicalToExcel(keyIdx1 - 1, out var keyColTmp))
-                        keyExcelCol = keyColTmp;
-                    else
-                        keyExcelCol = header.Value.Column + keyIdx1 - 1;
+                    // HeaderLayout 기반으로 실제 PK 열 계산 (폴백 없음)
+                    if (!layout.TryMapLogicalToExcel(keyIdx1 - 1, out var keyExcelCol))
+                    {
+                        XqlLog.Warn($"Cmd_SyncAsync: key column mapping failed (sheet={ws.Name}, key={keyName}).");
+                        return ret;
+                    }
 
-                    // 데이터 영역 스캔
+                    // 데이터 영역 스캔 (모든 컬럼도 HeaderLayout 기반)
                     for (int r = firstDataRow; r <= lastDataRow; r++)
                     {
-                        object? idVal = GetCell(wsW.Value, r, keyExcelCol);
+                        object? idVal = GetCell(ws, r, keyExcelCol);
                         string idStr = XqlCommon.Canonicalize(idVal) ?? "";
 
                         var obj = new Dictionary<string, object?>(StringComparer.Ordinal);
@@ -277,22 +281,13 @@ namespace XQLite.AddIn
                             if (string.IsNullOrWhiteSpace(col)) continue;
                             if (string.Equals(col, keyName, StringComparison.OrdinalIgnoreCase)) continue;
 
-                            int colExcel;
-                            if (layout != null)
-                            {
-                                if (!layout.TryMapLogicalToExcel(i, out colExcel))
-                                    continue;
-                            }
-                            else
-                            {
-                                colExcel = header.Value.Column + i;
-                            }
+                            if (!layout.TryMapLogicalToExcel(i, out var colExcel))
+                                continue;
 
-                            object? v = GetCell(wsW.Value, r, colExcel);
+                            object? v = GetCell(ws, r, colExcel);
                             obj[col] = v is DateTime dt ? dt : v;
                         }
 
-                        // 신규 + 기존 행 모두 서버 Sync 대상
                         if (string.IsNullOrWhiteSpace(idStr))
                         {
                             // 신규행: __row 로만 식별, 서버가 NewId 배정
@@ -313,7 +308,7 @@ namespace XQLite.AddIn
 
                     return new
                     {
-                        SheetName = wsW.Value.Name,
+                        SheetName = ws.Name,
                         TableName = resolvedTable,
                         KeyName = keyName,
                         FirstDataRow = firstDataRow,
@@ -325,14 +320,14 @@ namespace XQLite.AddIn
                 }).ConfigureAwait(false);
 
                 // (D) 스키마 + 데이터 통합 SyncRows 호출
-                // (D) 스키마 + 데이터 통합 SyncRows 호출
-                if (!string.IsNullOrEmpty(snapshot.TableName) && XqlAddIn.Backend is IXqlBackend beSync)
+                if (!string.IsNullOrEmpty(snapshot.TableName) &&
+                    XqlAddIn.Backend is IXqlBackend beSync)
                 {
+                    bool hasSchemaSpec = snapshot.DesiredSpec != null && snapshot.DesiredSpec.Count > 0;
+
                     // 1) desiredSchema payload 구성 (server index.ts 의 applyDesiredSchema와 호환)
-                    var desiredSchema = new
-                    {
-                        table = snapshot.TableName,
-                        columns = snapshot.DesiredSpec
+                    var columns = hasSchemaSpec
+                        ? snapshot.DesiredSpec
                             .Select(kvp => new
                             {
                                 name = kvp.Key,
@@ -340,7 +335,14 @@ namespace XQLite.AddIn
                                 notNull = kvp.Value.NotNull,
                                 pk = string.Equals(kvp.Key, snapshot.KeyName, StringComparison.OrdinalIgnoreCase),
                             })
-                            .ToList(),
+                            .Cast<object>()
+                            .ToArray()
+                        : [];
+
+                    var desiredSchema = new
+                    {
+                        table = snapshot.TableName,
+                        columns
                     };
 
                     // 2) rowChanges (SyncRowChange) 변환
@@ -348,6 +350,7 @@ namespace XQLite.AddIn
                     {
                         BaseSchemaHash = _sync.LastSchemaHash ?? string.Empty,
                         DesiredSchema = desiredSchema,
+                        Mode = SyncMode.Full, // 스키마 + 데이터 동시
                     };
 
                     foreach (var row in snapshot.Rows)
@@ -382,15 +385,8 @@ namespace XQLite.AddIn
                         req.RowChanges.Add(change);
                     }
 
-                    // 🔸 핵심:
-                    //  - rowChanges 가 0개여도, DesiredSpec(헤더 스키마)가 있으면 SyncRows 호출
-                    //  - row도 없고 스키마 정의도 없으면 진짜 할 일이 없으니 스킵
-                    bool hasSchemaSpec = snapshot.DesiredSpec.Count > 0;
-                    if (req.RowChanges.Count == 0 && !hasSchemaSpec)
-                    {
-                        // 아무 것도 보낼 게 없음 (완전 빈 시트 + 메타도 없음)
-                    }
-                    else
+                    // ✅ 데이터 0행이어도, 스키마 스펙이 있으면 SyncRows 한 번 태운다
+                    if (req.RowChanges.Count > 0 || hasSchemaSpec)
                     {
                         var resp = await beSync.SyncRows(req).ConfigureAwait(false);
 
@@ -405,8 +401,9 @@ namespace XQLite.AddIn
                             var msg = string.Join("; ", resp.Errors);
                             XqlLog.Warn("Commit errors (sync): " + msg);
 
-                            // 스키마 해시 충돌 시, 풀 리셋 Pull + 이후 단계 중단
-                            if (resp.Errors.Any(e => e.IndexOf("SCHEMA_HASH_MISMATCH", StringComparison.OrdinalIgnoreCase) >= 0))
+                            // 🔴 SCHEMA_HASH_MISMATCH 처리
+                            if (resp.Errors.Any(e =>
+                                    e.IndexOf("SCHEMA_HASH_MISMATCH", StringComparison.OrdinalIgnoreCase) >= 0))
                             {
                                 try
                                 {
@@ -428,11 +425,13 @@ namespace XQLite.AddIn
                                 }
 
                                 success = false;
-                                return; // ✅ 여기서 바로 종료 → rename/flush/pull 등 이후 단계는 실행하지 않음
+                                return; // 이후 단계 중단
                             }
+
+                            // 다른 에러들은 로그만 남기고 흐름 계속
                         }
 
-                        // 서버에서 배정한 ID를 Excel에 반영 (신규행)
+                        // (E) 서버에서 배정한 ID를 Excel에 반영 (신규행)
                         if (resp.Assigned is { Count: > 0 } && snapshot.TempRowToExcelRow.Count > 0)
                         {
                             await OnExcelThreadAsync(() =>
@@ -531,7 +530,7 @@ namespace XQLite.AddIn
                     XqlLog.Warn("PullSince after commit failed: " + ex.Message);
                 }
 
-                // Pull 이후 한 번 더 스키마 정합성 확인 (이때도 DROP 은 보수적으로 동작)
+                // Pull 이후 한 번 더 스키마 정합성 확인
                 await EnsureActiveSheetSchema().ConfigureAwait(false);
 
                 success = true;
@@ -543,7 +542,6 @@ namespace XQLite.AddIn
             }
             finally
             {
-                // [Req 2, 3] Sync 성공 시 타이머 가동
                 if (success)
                 {
                     _sync.Start();
@@ -888,7 +886,7 @@ namespace XQLite.AddIn
                     // 키 문자열화는 Canonicalize 사용(숫자/텍스트 혼용 안정화)
                     string? rowKey = XqlCommon.Canonicalize(keyCell?.Value?.Value2);
 
-                    // 신규행(키 없음)은 큐잉하지 않는다 → Commit 경로에서 UpsertRows로 처리
+                    // 신규행(키 없음)은 큐잉하지 않는다 → Commit 경로에서 SyncRows로 처리
                     if (string.IsNullOrWhiteSpace(rowKey))
                         continue;
 

@@ -912,19 +912,19 @@ namespace XQLite.AddIn
             };
             if (data == null) return res;
 
-            // upsertCells / upsertRows / sync 세 경우를 모두 지원
-            var root = data["upsertCells"] ?? data["upsertRows"] ?? data["sync"];
-            if (root is not JObject u) return res;
+            // ⬇️ 이제 서버는 syncRows 만 사용하므로 sync 필드만 파싱
+            var root = data["sync"] as JObject;
+            if (root == null) return res;
 
-            res.MaxRowVersion = (long?)u["max_row_version"] ?? 0;
-            res.MaxByTable = ParseMaxByTable(u["max_by_table"]);
+            res.MaxRowVersion = (long?)root["max_row_version"] ?? 0;
+            res.MaxByTable = ParseMaxByTable(root["max_by_table"]);
 
-            // 🔹 schema_hash (Sync 에서만 내려오지만, 있으면 항상 파싱)
-            var sh = u["schema_hash"]?.ToString();
+            // schema_hash (Sync 에서만 내려옴)
+            var sh = root["schema_hash"]?.ToString();
             if (!string.IsNullOrWhiteSpace(sh))
                 res.SchemaHash = sh;
 
-            if (u["assigned"] is JArray aa)
+            if (root["assigned"] is JArray aa)
             {
                 res.Assigned = aa
                     .OfType<JObject>()
@@ -938,14 +938,14 @@ namespace XQLite.AddIn
                     .ToList();
             }
 
-            if (u["errors"] is JArray errs)
+            if (root["errors"] is JArray errs)
             {
                 foreach (var e in errs)
                     res.Errors!.Add(e?.ToString() ?? "");
             }
             if (res.Errors != null && res.Errors.Count == 0) res.Errors = null;
 
-            if (u["conflicts"] is JArray cts)
+            if (root["conflicts"] is JArray cts)
             {
                 foreach (var c in cts.OfType<JObject>())
                 {

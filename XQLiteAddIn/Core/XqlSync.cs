@@ -1102,146 +1102,195 @@ namespace XQLite.AddIn
                     XqlSheet.FindWorksheet(targetSheet) ??
                     XqlSheet.FindWorksheetByTable(table, out _) ??
                     XqlSheet.FindWorksheet(sheetName));
-                if (wsW?.Value == null) return 0;
 
+                if (wsW?.Value == null)
+                    return 0;
+
+                var ws = wsW.Value;
                 using var batch = new ExcelBatchScope();
 
-                XqlSheet.TryGetHeaderMarker(wsW.Value, out var hdrRange);
-                using var hdr = SmartCom<Excel.Range>.Wrap(hdrRange ?? null);
-                if (hdr?.Value == null) return 0;
-
-                int firstDataRow = hdr.Value.Row + 1;
-                int colCount = Math.Max(1, header.Count);
-                int firstColAbs = hdr.Value.Column;
-                int lastColAbs = firstColAbs + colCount - 1;
-
-                var idx = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                for (int i = 0; i < header.Count; i++) idx[header[i]] = i;
-
-                string keyName = header.Count > 0 ? header[0] : "id";
-                if (!_sheet.TryGetSheet(targetSheet, out var sm) || string.IsNullOrWhiteSpace(sm.KeyColumn))
+                // 1) 헤더 마커 필수
+                if (!XqlSheet.TryGetHeaderMarker(ws, out var hdrRange, out _)
+                    || hdrRange == null)
                 {
-                    var meta = _sheet.GetOrCreateSheet(targetSheet);
-                    meta.KeyColumn = keyName;
+                    XqlLog.Warn($"ApplySnapshotToSheetAsync: header marker not found on sheet '{ws.Name}', table '{table}'.");
+                    return 0;
                 }
 
-                Excel.Range? clearRange = null;
+                using var hdr = SmartCom<Excel.Range>.Wrap(hdrRange);
+                if (hdr?.Value == null)
+                {
+                    XqlLog.Warn($"ApplySnapshotToSheetAsync: header range invalid on sheet '{ws.Name}', table '{table}'.");
+                    return 0;
+                }
+
+                // 2) 레이아웃 필수 (폴백 없음)
+                if (!XqlHeaderLayoutScanner.TryFromHeaderRange(ws, hdr.Value, out var layout) || layout == null)
+                {
+                    XqlLog.Warn($"ApplySnapshotToSheetAsync: header layout parse failed on sheet '{ws.Name}', table '{table}'.");
+                    return 0;
+                }
+
+                int headerRow = layout.HeaderRow;
+                int firstDataRow = headerRow + 1;
+
+                var headerNames = header ?? new List<string>();
+                int colCount = Math.Max(1, headerNames.Count);
+                string keyName = headerNames.Count > 0 ? headerNames[0] : "id";
+
+                // 시트 메타 업데이트
+                var smeta = _sheet.GetOrCreateSheet(ws.Name);
+                smeta.TableName ??= table;
+                if (string.IsNullOrWhiteSpace(smeta.KeyColumn))
+                    smeta.KeyColumn = keyName;
+
+                // 이름 → 논리 인덱스 맵 (필요 시 사용)
+                var nameToIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < headerNames.Count; i++)
+                    nameToIndex[headerNames[i]] = i;
+
+                // 3) 기존 데이터 Clear (레이아웃 세그먼트 기반, 폴백 없음)
+                int lastDataRow = firstDataRow - 1;
                 try
                 {
-                    var lo = XqlSheet.FindListObjectContaining(wsW.Value, hdr.Value);
-                    if (lo?.DataBodyRange != null)
+                    foreach (var seg in layout.Segments)
                     {
-                        clearRange = lo.DataBodyRange;
-                    }
-                    else
-                    {
-                        int lastData = firstDataRow - 1;
-                        for (int i = 0; i < colCount; i++)
+                        for (int col = seg.StartCol; col <= seg.EndCol; col++)
                         {
                             try
                             {
-                                int absCol = firstColAbs + i;
-                                using var lastCell = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[wsW.Value.Rows.Count, absCol]);
+                                using var lastCell = SmartCom<Excel.Range>.Acquire(
+                                    () => (Excel.Range)ws.Cells[ws.Rows.Count, col]);
                                 if (lastCell?.Value == null) continue;
 
-                                using var hit2 = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)lastCell.Value.End[Excel.XlDirection.xlUp]);
-                                if (hit2?.Value == null) continue;
+                                using var hit = SmartCom<Excel.Range>.Acquire(
+                                    () => (Excel.Range)lastCell.Value.End[Excel.XlDirection.xlUp]);
+                                if (hit?.Value == null) continue;
 
-                                if (hit2.Value.Row >= firstDataRow && hit2.Value.Row > lastData)
-                                    lastData = hit2.Value.Row;
+                                if (hit.Value.Row >= firstDataRow && hit.Value.Row > lastDataRow)
+                                    lastDataRow = hit.Value.Row;
                             }
-                            catch { }
-                        }
-
-                        if (lastData >= firstDataRow)
-                        {
-                            using var r1 = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[firstDataRow, firstColAbs]);
-                            using var r2 = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[lastData, lastColAbs]);
-                            clearRange = wsW.Value.Range[r1.Value, r2.Value];
+                            catch
+                            {
+                                // ignore per-column errors
+                            }
                         }
                     }
                 }
-                catch { clearRange = null; }
-
-                if (clearRange != null)
+                catch
                 {
+                    lastDataRow = firstDataRow - 1;
+                }
+
+                if (lastDataRow >= firstDataRow)
+                {
+                    foreach (var seg in layout.Segments)
+                    {
+                        try
+                        {
+                            using var tl = SmartCom<Excel.Range>.Acquire(
+                                () => (Excel.Range)ws.Cells[firstDataRow, seg.StartCol]);
+                            using var br = SmartCom<Excel.Range>.Acquire(
+                                () => (Excel.Range)ws.Cells[lastDataRow, seg.EndCol]);
+                            using var rng = SmartCom<Excel.Range>.Wrap(ws.Range[tl.Value, br.Value]);
+                            try { rng.Value!.ClearContents(); }
+                            catch { try { rng.Value!.Value2 = null; } catch { } }
+                        }
+                        catch
+                        {
+                            // ignore per-segment clear
+                        }
+                    }
+                }
+
+                // 4) 서버 스냅샷 데이터 쓰기 (레이아웃 세그먼트 기반)
+                var writeRows = rows.Where(p => !p.Deleted).ToList();
+                if (writeRows.Count > 0 && layout.Segments.Count > 0 && headerNames.Count > 0)
+                {
+                    int logicalBase = 0;
+
+                    foreach (var seg in layout.Segments)
+                    {
+                        int segWidth = seg.Width;
+                        if (logicalBase >= headerNames.Count)
+                            break;
+
+                        int usableWidth = Math.Min(segWidth, headerNames.Count - logicalBase);
+                        if (usableWidth <= 0)
+                        {
+                            logicalBase += segWidth;
+                            continue;
+                        }
+
+                        var data = new object[writeRows.Count, usableWidth];
+
+                        for (int r = 0; r < writeRows.Count; r++)
+                        {
+                            var p = writeRows[r];
+
+                            for (int j = 0; j < usableWidth; j++)
+                            {
+                                int logicalIndex = logicalBase + j;
+                                string colName = headerNames[logicalIndex];
+
+                                object? val = null;
+
+                                if (colName.Equals(keyName, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    // Key 컬럼: RowKey 우선, 없으면 Cells[keyName]
+                                    val = p.RowKey;
+                                    if (val == null && p.Cells != null && p.Cells.TryGetValue(colName, out var v))
+                                        val = v;
+                                }
+                                else if (p.Cells != null && p.Cells.TryGetValue(colName, out var v2))
+                                {
+                                    val = v2;
+                                }
+
+                                data[r, j] = val ?? "";
+                            }
+                        }
+
+                        try
+                        {
+                            using var tl = SmartCom<Excel.Range>.Acquire(
+                                () => (Excel.Range)ws.Cells[firstDataRow, seg.StartCol]);
+                            using var br = SmartCom<Excel.Range>.Acquire(
+                                () => (Excel.Range)ws.Cells[firstDataRow + writeRows.Count - 1, seg.StartCol + usableWidth - 1]);
+                            using var dest = SmartCom<Excel.Range>.Wrap(ws.Range[tl.Value, br.Value]);
+                            dest.Value!.Value2 = data;
+                        }
+                        catch
+                        {
+                            // per-segment write error는 로그만 남기고 나머지 계속
+                            XqlLog.Warn($"ApplySnapshotToSheetAsync: write segment failed (sheet={ws.Name}, table={table}, seg={seg.StartCol}-{seg.EndCol}).");
+                        }
+
+                        logicalBase += segWidth;
+                    }
+
                     try
                     {
-                        if (!idx.TryGetValue(keyName, out var keyCol0)) keyCol0 = -1;
-
-                        if (keyCol0 < 0)
-                        {
-                            clearRange.ClearContents();
-                        }
-                        else
-                        {
-                            int keyAbsCol = firstColAbs + keyCol0;
-
-                            if (keyAbsCol > firstColAbs)
-                            {
-                                var tl = (Excel.Range)wsW.Value.Cells[firstDataRow, firstColAbs];
-                                var br = (Excel.Range)wsW.Value.Cells[Math.Max(firstDataRow, clearRange.Row + clearRange.Rows.Count - 1), keyAbsCol - 1];
-                                try { wsW.Value.Range[tl, br].ClearContents(); } catch { try { wsW.Value.Range[tl, br].Value2 = null; } catch { } }
-                            }
-                            if (keyAbsCol < lastColAbs)
-                            {
-                                var tl = (Excel.Range)wsW.Value.Cells[firstDataRow, keyAbsCol + 1];
-                                var br = (Excel.Range)wsW.Value.Cells[Math.Max(firstDataRow, clearRange.Row + clearRange.Rows.Count - 1), lastColAbs];
-                                try { wsW.Value.Range[tl, br].ClearContents(); } catch { try { wsW.Value.Range[tl, br].Value2 = null; } catch { } }
-                            }
-                        }
+                        // UsedRange 업데이트 강제
+                        _ = ws.UsedRange.Address[true, true, Excel.XlReferenceStyle.xlA1, false];
                     }
-                    catch { try { clearRange.Value2 = null; } catch { } }
+                    catch { }
                 }
 
-                var writeRows = rows.Where(p => !p.Deleted).ToList();
-                if (writeRows.Count > 0)
-                {
-                    var data = new object[writeRows.Count, colCount];
+                // 5) 헤더 UI/메타/등록 정리
+                XqlSheetView.ApplyHeaderUi(ws, hdr.Value, smeta, withValidation: true);
+                XqlSheet.SetHeaderMarker(ws, hdr.Value);
 
-                    for (int r = 0; r < writeRows.Count; r++)
-                    {
-                        var p = writeRows[r];
+                XqlSheet.SetWsProp(ws, XqlSheet.WS_PROP_TABLE, table);
+                if (!XqlSheet.TryGetWsProp(ws, XqlSheet.WS_PROP_GUID, out _))
+                    XqlSheet.SetWsProp(ws, XqlSheet.WS_PROP_GUID, Guid.NewGuid().ToString("N"));
 
-                        if (idx.TryGetValue(keyName, out int keyCol0))
-                        {
-                            data[r, keyCol0] = p.RowKey! ?? (p.Cells!.TryGetValue(keyName!, out var kv) ? kv! : null!);
-                        }
-
-                        foreach (var kv in p.Cells)
-                        {
-                            if (kv.Key.Equals(keyName, StringComparison.OrdinalIgnoreCase)) continue;
-                            if (!idx.TryGetValue(kv.Key, out int ci)) continue;
-                            data[r, ci] = kv.Value!;
-                        }
-                    }
-
-                    using var topLeft = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[firstDataRow, firstColAbs]);
-                    using var bottomRight = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)wsW.Value.Cells[firstDataRow + writeRows.Count - 1, lastColAbs]);
-                    using var destRange = SmartCom<Excel.Range>.Wrap(wsW.Value.Range[topLeft.Value, bottomRight.Value]);
-
-                    destRange.Value!.Value2 = data;
-                    try { _ = wsW.Value.UsedRange.Address[true, true, Excel.XlReferenceStyle.xlA1, false]; } catch { }
-                }
-
-                var smeta = _sheet.GetOrCreateSheet(wsW.Value.Name);
-                smeta.TableName ??= table;
-                if (string.IsNullOrWhiteSpace(smeta.KeyColumn)) smeta.KeyColumn = keyName;
-
-                XqlSheetView.ApplyHeaderUi(wsW.Value, hdr.Value, smeta, withValidation: true);
-                XqlSheet.SetHeaderMarker(wsW.Value, hdr.Value);
-
-                XqlSheet.SetWsProp(wsW.Value, XqlSheet.WS_PROP_TABLE, table);
-                if (!XqlSheet.TryGetWsProp(wsW.Value, XqlSheet.WS_PROP_GUID, out var _))
-                    XqlSheet.SetWsProp(wsW.Value, XqlSheet.WS_PROP_GUID, Guid.NewGuid().ToString("N"));
-
-                try { XqlSheetView.RegisterTableSheet(table, wsW.Value.Name); } catch { }
+                try { XqlSheetView.RegisterTableSheet(table, ws.Name); } catch { }
 
                 return 0;
             }).ConfigureAwait(false);
         }
 
-        // ========= 구독 이벤트 =========
         // ========= 구독 이벤트 =========
         private async void OnServerEvent(ServerEvent ev)
         {
