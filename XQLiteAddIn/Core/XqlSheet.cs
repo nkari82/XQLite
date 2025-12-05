@@ -1014,30 +1014,64 @@ namespace XQLite.AddIn
         // ───────────────────────── 키 열 검색
         internal static int FindKeyColumnAbsolute(Excel.Range header, string keyName)
         {
+            if (header == null) return 0;
+
+            // 1) 명시된 keyName 우선
             if (!string.IsNullOrWhiteSpace(keyName))
             {
                 int hit = FindBy(header, keyName);
                 if (hit > 0) return hit;
             }
+
+            // 2) id, key 순으로 폴백
             int id = FindBy(header, "id");
             if (id > 0) return id;
+
             int key = FindBy(header, "key");
             if (key > 0) return key;
+
+            // 3) 그래도 못 찾으면 헤더의 첫 번째 셀 Column 사용
+            try
+            {
+                using var first = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)header.Cells[1, 1]);
+                if (first?.Value != null)
+                    return first.Value.Column;
+            }
+            catch
+            {
+                // ignore
+            }
+
+            // 최종 폴백: Range.Column
             return header.Column;
 
             static int FindBy(Excel.Range hdr, string name)
             {
                 for (int i = 1; i <= hdr.Columns.Count; i++)
                 {
-                    using var c = SmartCom<Excel.Range>.Wrap(hdr.Cells[1, i]);
-                    var n = (Convert.ToString(c.Value!.Value2, CultureInfo.InvariantCulture) ?? "").Trim();
-                    if (!string.IsNullOrEmpty(n) &&
-                        string.Equals(n, name, StringComparison.OrdinalIgnoreCase))
-                        return hdr.Column + i - 1; // 절대 열번호
+                    try
+                    {
+                        using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)hdr.Cells[1, i]);
+                        if (c?.Value == null) continue;
+
+                        var n = (Convert.ToString(c.Value.Value2, CultureInfo.InvariantCulture) ?? "").Trim();
+                        if (!string.IsNullOrEmpty(n) &&
+                            string.Equals(n, name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            // ✅ 실제 셀의 Column 반환 (멀티 세그먼트 안전)
+                            return c.Value.Column;
+                        }
+                    }
+                    catch
+                    {
+                        // ignore this cell and continue
+                    }
                 }
+
                 return 0;
             }
         }
+
 
         // ───────────────────────── 전역 상태 (Workbook CustomDocumentProperties)
         internal static Dictionary<string, string> StateReadAll(Excel.Workbook wb)

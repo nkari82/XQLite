@@ -824,7 +824,8 @@ namespace XQLite.AddIn
             {
                 if (_squelchSheetChange) return; // 프로그램적 갱신은 무시
 
-                var sh = Sh as Excel.Worksheet; if (sh == null) return;
+                var sh = Sh as Excel.Worksheet;
+                if (sh == null) return;
 
                 var sm = _sheet.GetOrCreateSheet(sh.Name);
                 var (header, data, lo) = ResolveHeaderAndData(sh);
@@ -854,19 +855,77 @@ namespace XQLite.AddIn
                 int keyAbsCol = XqlSheet.FindKeyColumnAbsolute(header, keyColName);
                 if (keyAbsCol <= 0) keyAbsCol = header.Column; // 실패 시 첫 열 폴백
 
+                // ───── HeaderLayout 우선: 멀티 세그먼트/이동 헤더 대응 ─────
+                XqlHeaderLayout? layout = null;
+                try
+                {
+                    XqlHeaderLayoutScanner.TryFromHeaderRange(sh, header, out layout);
+                }
+                catch
+                {
+                    layout = null;
+                }
+
                 // 변경된 모든 셀을 단순 루프 (Areas 신경쓰지 않고 Cells 열거)
                 foreach (Excel.Range rawCell in intersect.Value.Cells)
                 {
                     using var cell = SmartCom<Excel.Range>.Wrap(rawCell);
                     if (cell?.Value == null) continue;
 
-                    // 해당 셀에 대응하는 헤더 셀 찾기
-                    int hdrIdx = cell.Value.Column - header.Column + 1;
-                    if (hdrIdx < 1 || hdrIdx > header.Columns.Count) continue;
+                    Excel.Range? hdrCellRaw = null;
 
-                    using var hdrCell = SmartCom<Excel.Range>.Acquire(() =>
-                        (Excel.Range)header.Cells[1, hdrIdx]);
+                    if (layout != null)
+                    {
+                        // 이 열이 레이아웃에 속하지 않으면(메타/여백 등) 무시
+                        int col = cell.Value.Column;
+                        if (!layout.TryMapExcelColumnToLogical(col, out var _))
+                            continue;
 
+                        try
+                        {
+                            hdrCellRaw = (Excel.Range)sh.Cells[layout.HeaderRow, col];
+                        }
+                        catch
+                        {
+                            hdrCellRaw = null;
+                        }
+                    }
+                    else
+                    {
+                        // ───── 폴백: 기존 단일 구간 헤더 로직 ─────
+                        int hdrRow;
+                        int hdrFirstCol;
+                        int hdrCols;
+
+                        try { hdrRow = header.Row; } catch { hdrRow = 1; }
+                        try { hdrFirstCol = header.Column; } catch { hdrFirstCol = 1; }
+                        try { hdrCols = header.Columns.Count; } catch { hdrCols = 0; }
+
+                        if (hdrCols <= 0)
+                            continue;
+
+                        int col = cell.Value.Column;
+
+                        // 헤더 범위 밖 (예: 좌우에 있는 임의 영역) → 무시
+                        if (col < hdrFirstCol || col >= hdrFirstCol + hdrCols)
+                            continue;
+
+                        int hdrIdx = col - hdrFirstCol + 1;
+
+                        try
+                        {
+                            hdrCellRaw = (Excel.Range)header.Cells[1, hdrIdx];
+                        }
+                        catch
+                        {
+                            hdrCellRaw = null;
+                        }
+                    }
+
+                    if (hdrCellRaw == null)
+                        continue;
+
+                    using var hdrCell = SmartCom<Excel.Range>.Wrap(hdrCellRaw);
                     if (hdrCell?.Value == null) continue;
 
                     string? colName = (hdrCell.Value.Value2 as string)?.Trim();
@@ -876,7 +935,7 @@ namespace XQLite.AddIn
                     if (string.IsNullOrWhiteSpace(colName))
                         continue;
 
-                    // 🔒 키 컬럼(id)은 절대 큐잉하지 않는다 (서버가 배정/관리)
+                    // 🔒 키 컬럼(id/PK)은 절대 큐잉하지 않는다 (서버가 배정/관리)
                     if (string.Equals(colName, keyColName, StringComparison.OrdinalIgnoreCase))
                         continue;
 
@@ -905,6 +964,8 @@ namespace XQLite.AddIn
             Debug.WriteLine("TableUpdate");
         }
 
+        // XqlExcelInterop.cs
+
         private static (Excel.Range? header, Excel.Range? data, Excel.ListObject? lo) ResolveHeaderAndData(Excel.Worksheet sh)
         {
             var header = XqlSheetView.ResolveHeader(sh, null, XqlAddIn.Sheet!)
@@ -914,11 +975,50 @@ namespace XQLite.AddIn
             var lo = XqlSheet.FindListObjectContaining(sh, header);
             if (lo?.DataBodyRange != null) return (header, lo.DataBodyRange, lo);
 
-            using var first = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)header.Offset[1, 0]);
-            using var last = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)sh.Cells[sh.Rows.Count, header.Column + header.Columns.Count - 1]);
+            int headerRow;
+            int colCount;
+            try { headerRow = header.Row; } catch { headerRow = 1; }
+            try { colCount = header.Columns.Count; } catch { colCount = 0; }
+
+            if (colCount <= 0)
+                return (header, null, lo);
+
+            int minCol = int.MaxValue;
+            int maxCol = 0;
+
+            // 모든 헤더 셀을 돌면서 실제 Column 범위 계산 (멀티 세그먼트 대응)
+            for (int i = 1; i <= colCount; i++)
+            {
+                try
+                {
+                    using var hc = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)header.Cells[1, i]);
+                    if (hc?.Value == null) continue;
+                    int c = hc.Value.Column;
+                    if (c < minCol) minCol = c;
+                    if (c > maxCol) maxCol = c;
+                }
+                catch
+                {
+                    // ignore
+                }
+            }
+
+            if (minCol == int.MaxValue || maxCol == 0)
+            {
+                // 폴백: 기존 방식 그대로
+                minCol = header.Column;
+                maxCol = header.Column + Math.Max(1, colCount) - 1;
+            }
+
+            using var first = SmartCom<Excel.Range>.Acquire(
+                () => (Excel.Range)sh.Cells[headerRow + 1, minCol]);
+            using var last = SmartCom<Excel.Range>.Acquire(
+                () => (Excel.Range)sh.Cells[sh.Rows.Count, maxCol]);
+
             var data = sh.Range[first.Value, last.Value];
             return (header, data, lo);
         }
+
 
         private static Excel.Range? SafeIntersect(Excel.Range a, Excel.Range b)
         {

@@ -646,24 +646,35 @@ namespace XQLite.AddIn
             }
             else
             {
-                // ───── 폴백: 기존 단일 구간 로직 ─────
-                int hdrRow = header.Row;
-                int hdrFirstCol = header.Column;
-                int hdrCols;
-                try { hdrCols = header.Columns.Count; } catch { hdrCols = 0; }
-
-                // 헤더 열 범위 밖이면 (관련 없는 열)
-                if (col < hdrFirstCol || col >= hdrFirstCol + hdrCols)
-                    return DefaultLabel;
+                // ───── 폴백: 헤더 Range 안에서 "같은 Column"을 가진 셀을 직접 찾기 ─────
+                int hdrRow;
+                try { hdrRow = header.Row; } catch { hdrRow = 1; }
 
                 // 헤더보다 위쪽 행이면 무시
                 if (row < hdrRow)
                     return DefaultLabel;
 
-                int headerIdx = col - hdrFirstCol + 1;
+                try
+                {
+                    int colCount = header.Columns.Count;
+                    for (int i = 1; i <= colCount; i++)
+                    {
+                        using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)header.Cells[1, i]);
+                        if (c?.Value == null) continue;
+                        if (c.Value.Column == col)
+                        {
+                            hdrCell = c.Value;
+                            break;
+                        }
+                    }
+                }
+                catch
+                {
+                    hdrCell = null;
+                }
 
-                try { hdrCell = (Excel.Range)header.Cells[1, headerIdx]; } catch { }
-                if (hdrCell == null) return DefaultLabel;
+                if (hdrCell == null)
+                    return DefaultLabel;
             }
 
             string name = "";
