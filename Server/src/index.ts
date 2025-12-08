@@ -1644,7 +1644,7 @@ const resolvers = {
         return {
           max_row_version: max,
           max_by_table: maxByTable,
-          errors: ['SCHEMA_HASH_MISMATCH'],
+          errors: ['schema_hash_mismatch'],
           conflicts: [],
           assigned: [],
           schema_hash: currentHash,

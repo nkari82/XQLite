@@ -500,7 +500,7 @@ namespace XQLite.AddIn
 
                             // 🔴 SCHEMA_HASH_MISMATCH 처리
                             if (resp.Errors.Any(e =>
-                                    e.IndexOf("SCHEMA_HASH_MISMATCH", StringComparison.OrdinalIgnoreCase) >= 0))
+                                    e.IndexOf("schema_hash_mismatch", StringComparison.OrdinalIgnoreCase) >= 0))
                             {
                                 try
                                 {
@@ -508,7 +508,7 @@ namespace XQLite.AddIn
                                 }
                                 catch (Exception ex)
                                 {
-                                    XqlLog.Warn("Full Pull after SCHEMA_HASH_MISMATCH failed: " + ex.Message);
+                                    XqlLog.Warn("Full Pull after schema_hash_mismatch failed: " + ex.Message);
                                 }
 
                                 if (!isAutoTrigger)
