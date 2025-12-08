@@ -541,20 +541,46 @@ function applyDesiredTableSpec(
   const desiredCols = spec.columns.filter(c => (c.name ?? '').trim().length > 0);
   if (!table || desiredCols.length === 0) return;
 
-  const info0 = bundle.stmts.tableInfo(table);
-  if (info0.length === 0) {
-    // 테이블이 없으면 생성
-    const pkCol = desiredCols.find(c => c.pk) ?? desiredCols[0];
-    const pkName = (pkCol.name ?? '').trim();
+  // 🔴 PK 필수: 스펙 상에서 pk=true 인 컬럼이 반드시 1개 있어야 한다.
+  const pkCandidates = desiredCols.filter(c => !!c.pk && !!(c.name ?? '').trim());
+  if (pkCandidates.length === 0) {
+    errors.push(`schema_missing_pk:${table}`);
+    return;
+  }
+  if (pkCandidates.length > 1) {
+    errors.push(`schema_multiple_pk:${table}`);
+    return;
+  }
 
+  const pkColSpec = pkCandidates[0];
+  const pkName = (pkColSpec.name ?? '').trim();
+
+  // 🔴 PK 타입은 반드시 INTEGER 계열이어야 함
+  const pkStorageType = sqlType(pkColSpec.type);
+  if (pkStorageType !== 'INTEGER') {
+    errors.push(`schema_pk_type_not_integer:${table}:${pkName}:${pkStorageType}`);
+    return;
+  }
+
+  const info0 = bundle.stmts.tableInfo(table);
+
+  if (info0.length === 0) {
+    // 🔴 테이블이 없을 때: PK 없는 상태로 자동 생성 금지
+    //    위에서 pkName / pkStorageType 검증 끝났으므로 그대로 사용
     const colDefs: string[] = [];
     for (const c of desiredCols) {
       const name = (c.name ?? '').trim();
       if (!name) continue;
-      let t = (c.type ?? '').trim().toUpperCase();
-      if (!t) t = name.toLowerCase() === pkName.toLowerCase() ? 'INTEGER' : 'TEXT';
+
+      let t = sqlType(c.type);
+      if (!t) {
+        // 명시 타입 없으면 PK는 INTEGER, 나머지는 TEXT
+        t = name.toLowerCase() === pkName.toLowerCase() ? 'INTEGER' : 'TEXT';
+      }
+
       const notNull = c.notNull ? ' NOT NULL' : '';
       const pk = name.toLowerCase() === pkName.toLowerCase() ? ' PRIMARY KEY' : '';
+
       colDefs.push(`${escapeIdent(name)} ${t}${notNull}${pk}`);
     }
 
@@ -567,6 +593,13 @@ function applyDesiredTableSpec(
       errors.push(`schema_create_failed:${table}:${e?.message ?? e}`);
       logError('[sync/createTable]', e);
     }
+    return;
+  }
+
+  // 🔴 기존 테이블도 PK가 없으면 스키마 변경 금지
+  const existingPk = info0.find(c => (c.pk | 0) > 0)?.name;
+  if (!existingPk) {
+    errors.push(`schema_missing_pk_existing:${table}`);
     return;
   }
 
@@ -584,7 +617,7 @@ function applyDesiredTableSpec(
   const tx = bundle.db.transaction(() => {
     for (const name of toAdd) {
       const desc = desiredCols.find(c => (c.name ?? '').trim().toLowerCase() === name.toLowerCase());
-      const t = (desc?.type ?? '').trim().toUpperCase() || 'TEXT';
+      const t = sqlType(desc?.type) || 'TEXT';
       const notNull = desc?.notNull ? ' NOT NULL' : '';
       bundle.db.exec(
         `ALTER TABLE ${escapeIdent(table)} ADD COLUMN ${escapeIdent(name)} ${t}${notNull}`,
@@ -642,7 +675,9 @@ function applyRowChangesSync(
     const pkType = (info0.find(c => (c.pk | 0) > 0)?.type || '').toUpperCase();
 
     if (!pkCol) {
-      errors.push(`sync: table ${table} has no primary key; cannot apply rowChanges`);
+      const msg = `sync: table ${table} has no primary key; cannot apply rowChanges`;
+      errors.push(msg);
+      logError('[sync/no_pk]', new Error(msg));
       continue;
     }
 
@@ -1108,8 +1143,10 @@ const resolvers = {
 
       const pkCol = info.find(c => (c.pk | 0) > 0)?.name;
       if (!pkCol) {
-        // PK 없는 테이블은 스냅샷 제공 불가 (스키마 오류로 간주)
-        return [];
+        const msg = `rowsSnapshot: table ${args.table} has no primary key`;
+        logError('[rowsSnapshot/no_pk]', new Error(msg));
+        // GraphQL spec 상 "에러 반환"은 throw 로 전달
+        throw new Error(msg);
       }
       const pk = pkCol;
 
@@ -1464,9 +1501,14 @@ const resolvers = {
       if (READONLY) return { ok: true };
       const bundle = bundleFrom(ctx, args.project);
       const info = bundle.stmts.tableInfo(args.table);
-      if (info.length === 0) return { ok: true };
+      if (info.length === 0) return { ok: false, error: `table_not_found:${args.table}` };
+
       const pkCol = info.find(c => (c.pk | 0) > 0)?.name;
-      if (!pkCol) return { ok: true }; // PK 없는 테이블은 삭제 스킵 (스키마 오류)
+      if (!pkCol) {
+        const msg = `deleteRows: table ${args.table} has no primary key`;
+        logError('[deleteRows/no_pk]', new Error(msg));
+        return { ok: false, error: `missing_pk:${args.table}` };
+      }
 
       const pk = pkCol;
 

@@ -134,7 +134,94 @@ namespace XQLite.AddIn
 
         public async Task Cmd_SyncAsync(bool isAutoTrigger = false)
         {
-            // 0) UI 피드백 (수동일 때만 링 표시)
+            // 0) Primary Key/헤더 필수 가드 (서버 호출 이전, 프로그레스바 이전)
+            var pkOk = await OnExcelThreadAsync(() =>
+            {
+                using var wsW = SmartCom<Excel.Worksheet>.Wrap(XqlAddIn.App!.ActiveSheet as Excel.Worksheet);
+                if (wsW?.Value == null)
+                {
+                    // 활성 시트가 없으면 그냥 아무 것도 안 함
+                    return true;
+                }
+
+                var ws = wsW.Value;
+                var sm = _sheet.GetOrCreateSheet(ws.Name);
+
+                // 시트 메타에 KeyColumn 이 지정되지 않은 경우
+                var keyName = (sm.KeyColumn ?? string.Empty).Trim();
+                if (string.IsNullOrWhiteSpace(keyName))
+                {
+                    if (!isAutoTrigger)
+                    {
+                        MessageBox.Show(
+                            "이 시트에는 Primary Key가 지정되어 있지 않습니다.\r\n" +
+                            "리본의 Primary Key 지정 기능으로 PK를 먼저 설정한 후 Sync를 실행해 주세요.",
+                            "XQLite",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                    }
+                    return false;
+                }
+
+                // 헤더 범위 찾기
+                using var header = SmartCom<Excel.Range>.Wrap(XqlSheetView.GetHeaderOrFallback(ws));
+                if (header?.Value == null)
+                {
+                    if (!isAutoTrigger)
+                    {
+                        MessageBox.Show(
+                            "이 시트에서 헤더 영역을 찾을 수 없습니다.\r\n" +
+                            "헤더를 설치한 후 Sync를 실행해 주세요.",
+                            "XQLite",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                    }
+                    return false;
+                }
+
+                // 헤더 텍스트 검사
+                var headers = XqlSheet.ComputeHeaderNames(header.Value);
+                if (headers.Count == 0)
+                {
+                    if (!isAutoTrigger)
+                    {
+                        MessageBox.Show(
+                            "헤더에 유효한 컬럼 이름이 없습니다.\r\n" +
+                            "헤더를 다시 구성한 후 Sync를 실행해 주세요.",
+                            "XQLite",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                    }
+                    return false;
+                }
+
+                // KeyColumn 이 실제 헤더에 존재하는지 확인
+                int keyIdx1 = XqlSheet.FindKeyColumnIndex(headers, keyName);
+                if (keyIdx1 <= 0)
+                {
+                    if (!isAutoTrigger)
+                    {
+                        MessageBox.Show(
+                            $"시트 메타에 설정된 Primary Key 컬럼 '{keyName}'을(를)\r\n" +
+                            "헤더에서 찾을 수 없습니다.\r\n" +
+                            "리본에서 PK를 다시 지정하거나 헤더를 확인해 주세요.",
+                            "XQLite",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                    }
+                    return false;
+                }
+
+                return true;
+            }).ConfigureAwait(false);
+
+            if (!pkOk)
+            {
+                // PK/헤더 조건을 만족하지 못하면 Sync 전체를 스킵
+                return;
+            }
+
+            // 1) UI 피드백 (수동일 때만 링 표시)
             if (!isAutoTrigger)
             {
                 await OnExcelThreadAsync(() =>
