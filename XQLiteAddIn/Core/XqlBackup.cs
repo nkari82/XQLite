@@ -216,7 +216,7 @@ namespace XQLite.AddIn
         {
             // 테이블명/키 기본값 보강
             var table = string.IsNullOrWhiteSpace(sm.TableName) ? sheetName : sm.TableName!;
-            var key = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn!;
+            var key = sm.KeyColumn ?? "";
             sm.TableName = table;
             sm.KeyColumn = key;
 
@@ -302,7 +302,7 @@ namespace XQLite.AddIn
             }
 
             // 키 인덱스(1-based)
-            var keyName = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn!;
+            var keyName = sm.KeyColumn ?? "";
             snap.KeyIndex1 = XqlSheet.FindKeyColumnIndex(snap.HeaderNames, keyName);
             if (snap.KeyIndex1 <= 0) snap.KeyIndex1 = 1;
 
@@ -345,7 +345,7 @@ namespace XQLite.AddIn
             var cells = new List<EditCell>();
             var map = new Dictionary<string, int>(StringComparer.Ordinal);
 
-            string keyName = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn!;
+            string keyName = sm.KeyColumn ?? "";
 
             foreach (var rd in rows)
             {
@@ -396,7 +396,7 @@ namespace XQLite.AddIn
                 {
                     sheet = name,
                     table = string.IsNullOrWhiteSpace(sm.TableName) ? name : sm.TableName,
-                    key = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn,
+                    key = sm.KeyColumn ?? "",
                     columns = cols
                 });
             }

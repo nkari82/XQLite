@@ -1,7 +1,7 @@
 // src/index.ts
 //
 // XQLite GraphQL Server — Pure Main DB + Admin ATTACH + Row-State Cache
-// - main(<project>.sqlite): 순수 데이터만 (id + 비즈니스 컬럼들)
+// - main(<project>.sqlite): 순수 데이터만 (PK 컬럼 + 비즈니스 컬럼들)
 // - admin(<project>.admin.sqlite):
 //     _meta(max_row_version), _events(row_version,ts,table,row_key,deleted,cells),
 //     _row_state(table,row_key,row_version,ts,deleted),
@@ -403,9 +403,15 @@ function openBundle(projectRaw?: string | null): DBBundle {
     `),
 
     selectPk: (table: string) => {
-      const rows = db.prepare(`PRAGMA table_info(${escapeIdent(table)})`).all() as Array<{ name: string; pk: number }>;
-      return rows.find(c => (c.pk | 0) > 0)?.name ?? 'id';
+      const info = db.prepare(`PRAGMA table_info(${escapeIdent(table)})`).all() as Array<{
+        name: string; type: string | null; notnull: number; pk: number;
+      }>;
+      const pk = info.find(c => (c.pk | 0) > 0)?.name;
+      // PK가 없으면 더 이상 'id'를 강제로 사용하지 않고, 빈 문자열을 돌려준다.
+      // 호출 측에서 ''이면 "PK 없는 테이블"로 해석해서 스킵/에러 처리하도록.
+      return pk ?? '';
     },
+
     tableInfo: (table: string) => {
       return db.prepare(`PRAGMA table_info(${escapeIdent(table)})`).all() as Array<{
         name: string; type: string | null; notnull: number; pk: number;
@@ -473,37 +479,7 @@ function bumpAndBroadcast(bundle: DBBundle) {
 // ────────────────────────────────────────────────────────────
 // 예약 컬럼(대소문자 무시)
 // ────────────────────────────────────────────────────────────
-const RESERVED_MAIN_LC = new Set(['id']); // 서버 관리 PK 등
-
-// (대소문자 무시) 필요한 컬럼 자동 추가
-function ensureColumns(bundle: DBBundle, table: string, columns: string[]) {
-  if (!columns.length) return;
-
-  const info = bundle.stmts.tableInfo(table);
-  const existingLc = new Set(info.map(c => (c.name ?? '').trim().toLowerCase()));
-
-  const toAdd = columns
-    .map(c => (c ?? '').trim())
-    .filter(c => c.length > 0)
-    .filter(c => {
-      const lc = c.toLowerCase();
-      if (RESERVED_MAIN_LC.has(lc)) return false;
-      if (existingLc.has(lc)) return false;
-      return true;
-    });
-
-  if (toAdd.length === 0) return;
-
-  const tx = bundle.db.transaction(() => {
-    for (const name of toAdd) {
-      bundle.db.exec(
-        `ALTER TABLE ${escapeIdent(table)} ADD COLUMN ${escapeIdent(name)} TEXT`
-      );
-      existingLc.add(name.toLowerCase());
-    }
-  });
-  tx();
-}
+const RESERVED_MAIN_LC = new Set<string>(); // 서버 관리 PK 등
 
 // ────────── desiredSchema 적용 (Sync 용) ──────────
 
@@ -570,7 +546,6 @@ function applyDesiredTableSpec(
     // 테이블이 없으면 생성
     const pkCol = desiredCols.find(c => c.pk) ?? desiredCols[0];
     const pkName = (pkCol.name ?? '').trim();
-    const pkType = (pkCol.type ?? '').trim().toUpperCase();
 
     const colDefs: string[] = [];
     for (const c of desiredCols) {
@@ -648,20 +623,30 @@ function applyRowChangesSync(
 
   for (const [table, changes] of byTable.entries()) {
     let info0 = bundle.stmts.tableInfo(table);
-    if (info0.length === 0) {
-      try {
-        bundle.db.exec(`CREATE TABLE IF NOT EXISTS ${escapeIdent(table)} ( id INTEGER PRIMARY KEY )`);
-        info0 = bundle.stmts.tableInfo(table);
-      } catch (e: any) {
-        errors.push(`sync_create_table_failed:${table}:${e?.message ?? e}`);
-        logError('[sync/autoCreate]', e);
-        continue;
-      }
-    }
-    if (info0.length === 0) continue;
 
-    const pk = info0.find(c => (c.pk | 0) > 0)?.name ?? 'id';
+    // 🔴 이전: 테이블이 없으면 id INTEGER PRIMARY KEY로 자동 생성
+    //   bundle.db.exec(`CREATE TABLE ... ( id INTEGER PRIMARY KEY )`);
+    //
+    // ✅ 변경: 스키마(desiredSchema/createTable) 없이 rowChanges만으로
+    //          새 테이블을 만들지 않는다. (명시적인 스키마 필요)
+    if (info0.length === 0) {
+      errors.push(`sync_create_table_missing_schema:${table}`);
+      logError(
+        '[sync/autoCreate]',
+        new Error(`table ${table} does not exist and no desiredSchema/createTable was provided`),
+      );
+      continue;
+    }
+
+    const pkCol = info0.find(c => (c.pk | 0) > 0)?.name;
     const pkType = (info0.find(c => (c.pk | 0) > 0)?.type || '').toUpperCase();
+
+    if (!pkCol) {
+      errors.push(`sync: table ${table} has no primary key; cannot apply rowChanges`);
+      continue;
+    }
+
+    const pk = pkCol;
 
     const nameMap = new Map<string, string>();
     for (const c of info0) {
@@ -674,7 +659,8 @@ function applyRowChangesSync(
       const rowKeyRaw = ch.row_key;
       const isDelete = !!ch.deleted;
 
-      const cellsInput = (ch.cells && typeof ch.cells === 'object') ? ch.cells as Record<string, any> : {};
+      const cellsInput =
+        ch.cells && typeof ch.cells === 'object' ? (ch.cells as Record<string, any>) : {};
       const kv: Record<string, any> = {};
       const mappedCols: string[] = [];
 
@@ -694,9 +680,10 @@ function applyRowChangesSync(
         return v != null && String(v).length > 0;
       });
 
-      const tempRowKey = (typeof cellsInput['__row'] === 'string' && cellsInput['__row'].trim().length > 0)
-        ? String(cellsInput['__row']).trim()
-        : null;
+      const tempRowKey =
+        typeof cellsInput['__row'] === 'string' && cellsInput['__row'].trim().length > 0
+          ? String(cellsInput['__row']).trim()
+          : null;
 
       // 삭제 패치
       if (isDelete) {
@@ -744,8 +731,11 @@ function applyRowChangesSync(
       const ts = nowMs();
 
       if (!hasPk) {
-        if (!(pk === 'id' && (pkType === '' || pkType === 'INTEGER'))) {
-          errors.push(`sync: table ${table} has non-integer PK; cannot auto-assign for rows without PK`);
+        // ✅ PK 타입이 INTEGER 계열인 경우에만 자동 배정 허용
+        if (!(pkType === '' || pkType === 'INTEGER' || pkType === 'INT')) {
+          errors.push(
+            `sync: table ${table} has non-integer PK; cannot auto-assign for rows without PK`,
+          );
           continue;
         }
 
@@ -755,7 +745,7 @@ function applyRowChangesSync(
         const newId = Number(infoIns.lastInsertRowid);
 
         if (hasAnyUserValue && cols.length > 0) {
-          const param: any = { id: newId };
+          const param: any = { pk: newId };
           const setClauses: string[] = [];
           cols.forEach((c, idx) => {
             const pname = `p${idx}`;
@@ -764,7 +754,7 @@ function applyRowChangesSync(
           });
           const sets = setClauses.join(', ');
           bundle.db
-            .prepare(`UPDATE ${escapeIdent(table)} SET ${sets} WHERE id=@id`)
+            .prepare(`UPDATE ${escapeIdent(table)} SET ${sets} WHERE ${escapeIdent(pk)}=@pk`)
             .run(param);
         }
 
@@ -831,7 +821,11 @@ function applyRowChangesSync(
               else param[pname] = kv[c];
             });
             bundle.db
-              .prepare(`INSERT INTO ${escapeIdent(table)}(${allCols.map(escapeIdent).join(', ')}) VALUES(${placeholders.join(', ')})`)
+              .prepare(
+                `INSERT INTO ${escapeIdent(table)}(${allCols
+                  .map(escapeIdent)
+                  .join(', ')}) VALUES(${placeholders.join(', ')})`,
+              )
               .run(param);
           }
         }
@@ -957,9 +951,9 @@ const typeDefs = /* GraphQL */ `
     updated_at: Float!
   }
 
-  # ── normalized snapshot (id + row_version + deleted + cells)
+  # ── normalized snapshot (row_key + row_version + deleted + cells)
   type RowSnapshot {
-    id: String!
+    row_key: String!
     row_version: Int!
     deleted: Int!
     cells: JSON!
@@ -1013,8 +1007,6 @@ const typeDefs = /* GraphQL */ `
   }
 
   type Mutation {
-    upsertCells(cells: [CellEditInput!]!, project: String): UpsertResult!
-
     # 스키마 + 데이터 통합 Sync
     sync(
       baseSchemaHash: String!
@@ -1105,14 +1097,26 @@ const resolvers = {
       return { max_row_version: max, max_by_table: maxByTable, patches };
     },
 
-    rowsSnapshot: (_: unknown, args: { table: string; include_deleted?: boolean; project?: string }, ctx: any) => {
+    rowsSnapshot: (
+      _: unknown,
+      args: { table: string; include_deleted?: boolean; project?: string },
+      ctx: any,
+    ) => {
       const bundle = bundleFrom(ctx, args.project);
       const info = bundle.stmts.tableInfo(args.table);
       if (info.length === 0) return [];
-      const pk = info.find(c => (c.pk | 0) > 0)?.name ?? 'id';
+
+      const pkCol = info.find(c => (c.pk | 0) > 0)?.name;
+      if (!pkCol) {
+        // PK 없는 테이블은 스냅샷 제공 불가 (스키마 오류로 간주)
+        return [];
+      }
+      const pk = pkCol;
+
       const cols = info.map(c => c.name);
       const colList = cols.map(escapeIdent).join(', ');
       const whereDel = args.include_deleted ? '' : `AND COALESCE(rs.deleted,0)=0`;
+
       const sql = `
         SELECT ${colList},
                COALESCE(rs.row_version, 0) AS row_version,
@@ -1124,19 +1128,27 @@ const resolvers = {
         ${whereDel}
         ORDER BY m.${escapeIdent(pk)}
       `;
+
       const rows = bundle.db.prepare(sql).all({ t: args.table }) as Array<Record<string, any>>;
       const out = rows.map(r => {
-        const id = String(r[pk]);
+        const row_key = String(r[pk]);
         const row_version = (r.row_version ?? 0) | 0;
         const deleted = (r.deleted ?? 0) | 0;
         const cells: Record<string, unknown> = {};
+
         for (const c of cols) {
           if (c === pk) continue;
           cells[c] = r[c] ?? null;
         }
-        return { id, row_version, deleted, cells };
+
+        return { row_key, row_version, deleted, cells };
       });
-      if (LOG_PACKETS) console.log(`[QUERY rowsSnapshot] project=${bundle.project} table=${args.table} -> count=${out.length}`);
+
+      if (LOG_PACKETS) {
+        console.log(
+          `[QUERY rowsSnapshot] project=${bundle.project} table=${args.table} -> count=${out.length}`,
+        );
+      }
       return out;
     },
 
@@ -1165,7 +1177,7 @@ const resolvers = {
         .all() as Array<{ name: string }>;
       const schema = tables.map(t => {
         const info = bundle.stmts.tableInfo(t.name);
-        const pk = info.find(c => (c.pk | 0) > 0)?.name ?? 'id';
+        const pk = info.find(c => (c.pk | 0) > 0)?.name ?? '';
         return { table_name: t.name, key_column: pk };
       });
       const max = (mv?.v ?? 0) | 0;
@@ -1293,17 +1305,12 @@ const resolvers = {
     createTable: (_: unknown, args: { table: string; key: string; project?: string }, ctx: any) => {
       if (READONLY) return { ok: true };
       const bundle = bundleFrom(ctx, args.project);
-      if (args.key === 'id') {
-        bundle.db.exec(`
-          CREATE TABLE IF NOT EXISTS ${escapeIdent(args.table)} (
-            id INTEGER PRIMARY KEY
-          )`);
-      } else {
-        bundle.db.exec(`
-          CREATE TABLE IF NOT EXISTS ${escapeIdent(args.table)} (
-            ${escapeIdent(args.key)} TEXT PRIMARY KEY
-          )`);
-      }
+
+      bundle.db.exec(`
+      CREATE TABLE IF NOT EXISTS ${escapeIdent(args.table)} (
+        ${escapeIdent(args.key)} INTEGER PRIMARY KEY
+      )`);
+
       bumpAndBroadcast(bundle);
       if (LOG_PACKETS) console.log(`[DDL createTable] ${args.table} key=${args.key} project=${bundle.project}`);
       return { ok: true };
@@ -1347,11 +1354,18 @@ const resolvers = {
       const bundle = bundleFrom(ctx, args.project);
       const info = bundle.stmts.tableInfo(args.table);
       if (!info.length) return { ok: true };
-      const pk = info.find(c => (c.pk | 0) > 0)?.name ?? 'id';
+      const pkCol = info.find(c => (c.pk | 0) > 0)?.name;
+      const pkLc = pkCol ? pkCol.toLowerCase() : null;
+
       const targets = (args.names ?? [])
         .map(n => (n ?? '').trim())
-        .filter(n => n && n.toLowerCase() !== pk.toLowerCase() && !RESERVED_MAIN_LC.has(n.toLowerCase()));
-      if (!targets.length) return { ok: true };
+        .filter(n => {
+          if (!n) return false;
+          const lc = n.toLowerCase();
+          if (pkLc && lc === pkLc) return false;
+          if (RESERVED_MAIN_LC.has(lc)) return false;
+          return true;
+        });
 
       let allOk = true;
       for (const n of targets) {
@@ -1451,7 +1465,10 @@ const resolvers = {
       const bundle = bundleFrom(ctx, args.project);
       const info = bundle.stmts.tableInfo(args.table);
       if (info.length === 0) return { ok: true };
-      const pk = info.find(c => (c.pk | 0) > 0)?.name ?? 'id';
+      const pkCol = info.find(c => (c.pk | 0) > 0)?.name;
+      if (!pkCol) return { ok: true }; // PK 없는 테이블은 삭제 스킵 (스키마 오류)
+
+      const pk = pkCol;
 
       const tx = bundle.db.transaction(() => {
         for (const id of args.keys) {
@@ -1537,198 +1554,6 @@ const resolvers = {
         logError('renameTable failed', e);
         return { ok: false, error: String(e?.message ?? e) };
       }
-    },
-
-    // upsertCells — 테이블 없으면 즉시 생성 + 계속 진행
-    upsertCells: (_: unknown, args: { cells: Array<{ table: string; row_key: string; column: string; value?: string | null }>; project?: string }, ctx: any) => {
-      const bundle = bundleFrom(ctx, args.project);
-      if (READONLY) {
-        const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
-        return { max_row_version: (mv?.v ?? 0) | 0, max_by_table: computeMaxByTable(bundle), errors: ['READONLY'], conflicts: [], assigned: [] };
-      }
-
-      if (LOG_PACKETS) console.log(`[MUT upsertCells] project=${bundle.project} edits=${args.cells?.length ?? 0}`);
-
-      const errors: string[] = [];
-      const tables = new Set(args.cells.map(e => e.table));
-      const existing = new Set<string>();
-      // 🔧 자동 테이블 생성
-      for (const t of tables) {
-        const info = bundle.stmts.tableInfo(t);
-        if (info.length === 0) {
-          try {
-            bundle.db.exec(`CREATE TABLE IF NOT EXISTS ${escapeIdent(t)} ( id INTEGER PRIMARY KEY )`);
-            if (LOG_PACKETS) console.log(`[DDL createTable/auto] ${t} key=id project=${bundle.project}`);
-          } catch (e) {
-            errors.push(`create_table_failed:${t}`);
-            logError('upsertCells/autoCreate', e);
-            continue;
-          }
-        }
-        existing.add(t);
-      }
-
-      // 필요한 컬럼 자동 추가(대소문자 무시 ensureColumns 사용)
-      const perTable = new Map<string, Set<string>>();
-      for (const e of args.cells) {
-        if (!existing.has(e.table)) continue;
-        const key = e.table;
-        if (!perTable.has(key)) perTable.set(key, new Set());
-        if (e.column) perTable.get(key)!.add(e.column);
-      }
-      for (const [table, set] of perTable) ensureColumns(bundle, table, Array.from(set));
-
-      type Edit = { column: string; value: any };
-      type Group = { table: string; row_key: string | null; tempKey?: string | null; edits: Edit[] };
-
-      const groups = new Map<string, Group>();
-      function isNewKey(k: string | null | undefined): boolean {
-        if (k == null) return true; const s = String(k).trim();
-        if (s === '' || s === '0' || /^-\d+$/.test(s)) return true;
-        return false;
-      }
-
-      for (const c of args.cells) {
-        if (!c.table || !c.column) continue;
-        if (!existing.has(c.table)) continue;
-        const newRow = isNewKey(c.row_key);
-        const key = `${c.table}::${newRow ? 'NEW' : c.row_key}`;
-        const g = groups.get(key) ?? { table: c.table, row_key: newRow ? null : c.row_key, tempKey: newRow ? (c.row_key ?? '') : undefined, edits: [] };
-        g.edits.push({ column: c.column, value: c.value ?? null });
-        groups.set(key, g);
-      }
-
-      const assigned: Array<{ table: string; temp_row_key: String | null; new_id: string }> = [] as any;
-
-      const tx = bundle.db.transaction(() => {
-        for (const [, g] of groups) {
-          const info = bundle.stmts.tableInfo(g.table);
-          if (info.length === 0) { errors.push(`table ${g.table} not found`); continue; } // autoCreate 실패 케이스
-          const pk = info.find(c => (c.pk | 0) > 0)?.name ?? 'id';
-          const pkType = (info.find(c => (c.pk | 0) > 0)?.type || '').toUpperCase();
-
-          const nameMap = new Map<string, string>();
-          for (const c of info) nameMap.set(c.name.trim().toLowerCase(), c.name);
-
-          const rawCols = Array.from(new Set(g.edits.map(e => e.column)));
-          const cols = rawCols
-            .map(c => nameMap.get(String(c).trim().toLowerCase()))
-            .filter(real => real && real !== pk) as string[];
-
-          const kv: Record<string, any> = {};
-          for (const e of g.edits) {
-            const real = nameMap.get(String(e.column).trim().toLowerCase());
-            if (real && real !== pk) kv[real] = e.value ?? null;
-          }
-
-          const hasRealEdit = cols.some(c => { const v = kv[c]; return v != null && String(v).length > 0; });
-
-          const rv = nextRowVersion(bundle);
-          const ts = nowMs();
-
-          if (g.row_key == null) {
-            if (!(pk === 'id' && (pkType === '' || pkType === 'INTEGER'))) {
-              errors.push(`table ${g.table} has non-integer primary key; cannot auto-assign`);
-              continue;
-            }
-
-            const infoIns = bundle.db.prepare(`INSERT INTO ${escapeIdent(g.table)} DEFAULT VALUES`).run();
-            const newId = Number(infoIns.lastInsertRowid);
-            if (hasRealEdit && cols.length > 0) {
-              const param: any = { id: newId };
-              const setClauses: string[] = [];
-              cols.forEach((c, idx) => {
-                const pname = `p${idx}`;
-                setClauses.push(`${escapeIdent(c)}=@${pname}`);
-                param[pname] = kv[c];
-              });
-              const sets = setClauses.join(', ');
-              bundle.db
-                .prepare(`UPDATE ${escapeIdent(g.table)} SET ${sets} WHERE id=@id`)
-                .run(param);
-            }
-
-            bundle.stmts.auditInsert.run({
-              ts, user: 'excel', table_name: g.table, row_key: String(newId),
-              column: hasRealEdit ? '(new)' : '(alloc)', old_value: null, new_value: null, row_version: rv,
-            });
-            bundle.stmts.insertEvent.run({
-              row_version: rv, ts, table_name: g.table, row_key: String(newId), deleted: 0,
-              cells: JSON.stringify(hasRealEdit ? kv : {}),
-            });
-            bundle.stmts.rowStateUpsert.run({
-              table_name: g.table, row_key: String(newId), row_version: rv, ts, deleted: 0,
-            });
-            assigned.push({ table: g.table, temp_row_key: g.tempKey ?? null, new_id: String(newId) });
-            if (!hasRealEdit) continue;
-          } else {
-            const rowKeyCoerced = coercePkValue(pkType, g.row_key);
-            const before = bundle.stmts.selectRowByPk(g.table, pk, rowKeyCoerced) ?? null;
-
-            if (before) {
-              if (cols.length > 0) {
-                const param: any = { pk: rowKeyCoerced };
-                const setClauses: string[] = [];
-                cols.forEach((c, idx) => {
-                  const pname = `p${idx}`;
-                  setClauses.push(`${escapeIdent(c)}=@${pname}`);
-                  param[pname] = kv[c];
-                });
-                const sets = setClauses.join(', ');
-                bundle.db
-                  .prepare(`UPDATE ${escapeIdent(g.table)} SET ${sets} WHERE ${escapeIdent(pk)}=@pk`)
-                  .run(param);
-              }
-            } else {
-              const allCols = [pk, ...cols];
-              const placeholders: string[] = [];
-              const param: any = { [pk]: rowKeyCoerced };
-              allCols.forEach((c, idx) => {
-                const pname = `p${idx}`;
-                placeholders.push(`@${pname}`);
-                param[pname] = (c === pk) ? rowKeyCoerced : kv[c];
-              });
-              bundle.db
-                .prepare(`INSERT INTO ${escapeIdent(g.table)}(${allCols.map(escapeIdent).join(', ')}) VALUES(${placeholders.join(', ')})`)
-                .run(param);
-            }
-
-            for (const c of cols) {
-              const oldVal = before ? (before[c] != null ? String(before[c]) : null) : null;
-              const newVal = kv[c] != null ? String(kv[c]) : null;
-              bundle.stmts.auditInsert.run({
-                ts, user: 'excel', table_name: g.table, row_key: String(rowKeyCoerced),
-                column: c, old_value: oldVal, new_value: newVal, row_version: rv,
-              });
-            }
-
-            bundle.stmts.insertEvent.run({
-              row_version: rv, ts, table_name: g.table, row_key: String(rowKeyCoerced), deleted: 0, cells: JSON.stringify(kv),
-            });
-            bundle.stmts.rowStateUpsert.run({
-              table_name: g.table, row_key: String(rowKeyCoerced), row_version: rv, ts, deleted: 0,
-            });
-          }
-        }
-      });
-
-      try { tx(); } catch (e: any) { errors.push(String(e?.message ?? e)); logError('upsertCells/tx error', e); }
-
-      const mv = bundle.stmts.selectMaxVersion.get() as { v: number };
-      const maxRow = (mv?.v ?? 0) | 0;
-      const maxByTable = computeMaxByTable(bundle);
-
-      // (선택) 디버깅 보조 로그: 테이블/키/셋 수 요약
-      if (LOG_PACKETS) {
-        const byTable = new Map<string, number>();
-        for (const e of args.cells) byTable.set(e.table, (byTable.get(e.table) ?? 0) + 1);
-        console.log(`[MUT upsertCells] project=${bundle.project} tables=${[...byTable.entries()].map(([t, n]) => t + ':' + n).join(', ')} max=${maxRow}`);
-      }
-
-      publishEvents(bundle, Math.max(0, maxRow - BROADCAST_BACKSCAN)).catch((e) => {
-        logError('upsertCells publish error', e);
-      });
-      return { max_row_version: maxRow, max_by_table: maxByTable, errors: errors.length ? errors : null, conflicts: [], assigned };
     },
 
     // ────────────────────────────────────────────
@@ -2067,18 +1892,6 @@ function rebuildTableWithAlters(
 
   const hasAutoInc = /\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b/i.test(tblSql);
   const withoutRowid = /\bWITHOUT\s+ROWID\b/i.test(tblSql);
-
-  const tableLevelConstraints = (() => {
-    const m = tblSql.match(/\(([\s\S]+)\)\s*(?:WITHOUT\s+ROWID)?\s*;?$/i);
-    if (!m) return '';
-    const body = m[1];
-    const parts = body.split(/,(?=(?:[^()"']|"[^"]*"|'[^']*')*$)/g).map(s => s.trim());
-    const constraints = parts.filter(p =>
-      /^(CONSTRAINT\b|CHECK\s*\(|UNIQUE\s*\(|FOREIGN\s+KEY\s*\()/i.test(p)
-    );
-    return constraints.length ? ', ' + constraints.join(', ') : '';
-  })();
-
   const indexes = (q(`PRAGMA index_list(${escapeIdent(table)})`).all() as Array<{ name: string; unique: number; origin: string; partial: number }>)
     .filter(ix => ix.origin === 'c')
     .map(ix => {
@@ -2131,12 +1944,24 @@ function rebuildTableWithAlters(
   }
 
   function buildColDef(c: (typeof baseInfo)[number]) {
-    const typ = (c.type ?? '').trim();
+    const typRaw = (c.type ?? '').trim();
+    const typ = typRaw;
     const nn = ((c.notnull | 0) === 1) ? ' NOT NULL' : '';
     const pkd = (c.pk | 0) ? ' PRIMARY KEY' : '';
     const dft = (c.dflt_value != null) ? ` DEFAULT ${c.dflt_value}` : '';
     const chk = perColCheck.get(c.name) ? ` CHECK(${perColCheck.get(c.name)})` : '';
-    return `${escapeIdent(c.name)}${typ ? ' ' + typ : ''}${nn}${pkd}${dft}${chk}`;
+
+    // 🔹 원래 테이블이 "INTEGER PRIMARY KEY AUTOINCREMENT" 를 사용했다면,
+    //    PK 이면서 INTEGER 계열인 컬럼에 AUTOINCREMENT 를 다시 붙여준다.
+    let auto = '';
+    if (hasAutoInc && (c.pk | 0)) {
+      const u = typ.toUpperCase();
+      if (u === 'INTEGER' || u === 'INT') {
+        auto = ' AUTOINCREMENT';
+      }
+    }
+
+    return `${escapeIdent(c.name)}${typ ? ' ' + typ : ''}${nn}${pkd}${auto}${dft}${chk}`;
   }
 
   const newColsDef = baseInfo.map(buildColDef).join(', ');
@@ -2153,12 +1978,7 @@ function rebuildTableWithAlters(
   try {
     begin();
 
-    const patchedColsDef = newColsDef.replace(
-      /\bid\b\s+INTEGER\s+PRIMARY\s+KEY\b/i,
-      (m) => hasAutoInc ? `${m} AUTOINCREMENT` : m
-    );
-
-    db.exec(`CREATE TABLE ${escapeIdent(tmp)} (${patchedColsDef}${tableSuffix ? ', ' + tableSuffix.replace(/^,\s*/, '') : ''});`);
+    db.exec(`CREATE TABLE ${escapeIdent(tmp)} (${newColsDef}${tableSuffix ? ', ' + tableSuffix.replace(/^,\s*/, '') : ''});`);
 
     if (colList) {
       db.exec(`INSERT INTO ${escapeIdent(tmp)} (${colList}) SELECT ${colList} FROM ${escapeIdent(table)};`);

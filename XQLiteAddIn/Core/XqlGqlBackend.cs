@@ -209,7 +209,7 @@ namespace XQLite.AddIn
         private const string Q_ROWS_SNAPSHOT = @"
         query($t:String!) {
           rowsSnapshot(table:$t) {
-            id
+            row_key
             row_version
             deleted
             cells
@@ -860,7 +860,11 @@ namespace XQLite.AddIn
 
                 foreach (var it in arr.OfType<JObject>())
                 {
+#if false
                     var rk = it["id"]?.ToString() ?? it["row_key"]?.ToString() ?? "";
+#else
+                    var rk = it["row_key"]?.ToString() ?? "";
+#endif
                     var deleted = ParseDeleted(it["deleted"]);
 
                     var cells = new Dictionary<string, object?>(StringComparer.Ordinal);
@@ -1353,43 +1357,6 @@ namespace XQLite.AddIn
             return this;
         }
 
-        public SyncRequest Add(string table, Dictionary<string, object?> row)
-        {
-            if (row == null) return this;
-
-            table = table?.Trim() ?? "";
-
-            // PK = "id" 가정 (Recover 등 기존 UpsertRows 규칙)
-            string rowKey = "";
-            if (row.TryGetValue("id", out var idVal) && idVal != null)
-            {
-                rowKey = ValueToString(idVal) ?? "";
-            }
-
-            var ch = new SyncRowChange
-            {
-                Table = table,
-                RowKey = rowKey,
-                Deleted = false,
-                Cells = new Dictionary<string, object?>(StringComparer.Ordinal)
-            };
-
-            foreach (var kv in row)
-            {
-                if (string.Equals(kv.Key, "id", StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                ch.Cells[kv.Key] = kv.Value;
-            }
-
-            if (ch.Cells.Count > 0)
-                RowChanges.Add(ch);
-
-            return this;
-        }
-
-
-
         public static SyncRequest From(IEnumerable<EditCell> cells)
         {
             var req = new SyncRequest
@@ -1417,26 +1384,6 @@ namespace XQLite.AddIn
 
             return req;
         }
-
-
-        public static SyncRequest From(string table, IEnumerable<Dictionary<string, object?>> rows)
-        {
-            var req = new SyncRequest
-            {
-                BaseSchemaHash = string.Empty,
-                DesiredSchema = null,
-                Mode = SyncMode.DataOnly
-            };
-
-            if (rows == null)
-                return req;
-
-            foreach (var row in rows)
-                req.Add(table, row);
-
-            return req;
-        }
-
 
         // 🔸 5) 모드 전환
         public SyncRequest AsFull()

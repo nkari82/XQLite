@@ -37,10 +37,17 @@ namespace XQLite.AddIn
             //  - 시트 이름을 변경해도 메타는 자동으로 바꾸지 않으며,
             //    서버 renameTable 이 성공한 경우에만 메타를 갱신한다.
             public string TableName { get; set; } = "";
-            public string KeyColumn { get; set; } = "id";
+
+            // 🔸 더 이상 "id" 를 기본 Primary Key 로 강제하지 않는다.
+            //     - 사용자가 리본 UI에서 PK 체크박스를 켜거나
+            //       서버 스키마에서 PK 정보를 가져올 때만 설정한다.
+            public string KeyColumn { get; set; } = "";
+
             public Dictionary<string, ColumnType> Columns { get; } = new(StringComparer.Ordinal);
+
             public void SetColumn(string name, ColumnType t) => Columns[name] = t;
         }
+
 
         internal enum ColumnKind { Text, Int, Real, Bool, Date, Json, Any }
 
@@ -105,7 +112,7 @@ namespace XQLite.AddIn
             return _sheets.TryGetValue(sheetName, out sm!);
         }
 
-        internal Meta GetOrCreateSheet(string sheetName, string defaultKeyColumn = "id")
+        internal Meta GetOrCreateSheet(string sheetName, string defaultKeyColumn = "")
         {
             LazyLoadMetaFromActiveWorkbook();
             if (!_sheets.TryGetValue(sheetName, out var sm))
@@ -140,7 +147,7 @@ namespace XQLite.AddIn
                         var m = new Meta
                         {
                             TableName = dto.TableName ?? "",
-                            KeyColumn = string.IsNullOrWhiteSpace(dto.KeyColumn) ? "id" : dto.KeyColumn
+                            KeyColumn = dto.KeyColumn ?? ""
                         };
 
                         if (dto.Columns != null)
@@ -723,19 +730,27 @@ namespace XQLite.AddIn
             return null;
         }
 
+        /// <summary>
+        /// 헤더 이름 목록에서 키 컬럼의 1-based 인덱스를 반환.
+        /// 찾지 못하면 0.
+        /// </summary>
         internal static int FindKeyColumnIndex(List<string> headers, string keyName)
         {
-            if (!string.IsNullOrWhiteSpace(keyName))
+            if (headers == null || headers.Count == 0) return 0;
+            if (string.IsNullOrWhiteSpace(keyName)) return 0;
+
+            for (int i = 0; i < headers.Count; i++)
             {
-                var idx = headers.FindIndex(h => string.Equals(h, keyName, StringComparison.Ordinal));
-                if (idx >= 0) return idx + 1;
+                var h = headers[i];
+                if (string.IsNullOrWhiteSpace(h)) continue;
+
+                if (string.Equals(h, keyName, StringComparison.OrdinalIgnoreCase))
+                    return i + 1; // 1-based
             }
-            var id = headers.FindIndex(h => string.Equals(h, "id", StringComparison.OrdinalIgnoreCase));
-            if (id >= 0) return id + 1;
-            var key = headers.FindIndex(h => string.Equals(h, "key", StringComparison.OrdinalIgnoreCase));
-            if (key >= 0) return key + 1;
-            return 1;
+
+            return 0;
         }
+
 
         // ───────────────────────── Relative Keys
         internal static string ColumnKey(string sheet, string table, int hRow, int hCol, int colOffset, string? hdrName = null)
@@ -1011,66 +1026,7 @@ namespace XQLite.AddIn
             try { nm?.Delete(); } catch { /* ignore */ }
         }
 
-        // ───────────────────────── 키 열 검색
-        internal static int FindKeyColumnAbsolute(Excel.Range header, string keyName)
-        {
-            if (header == null) return 0;
 
-            // 1) 명시된 keyName 우선
-            if (!string.IsNullOrWhiteSpace(keyName))
-            {
-                int hit = FindBy(header, keyName);
-                if (hit > 0) return hit;
-            }
-
-            // 2) id, key 순으로 폴백
-            int id = FindBy(header, "id");
-            if (id > 0) return id;
-
-            int key = FindBy(header, "key");
-            if (key > 0) return key;
-
-            // 3) 그래도 못 찾으면 헤더의 첫 번째 셀 Column 사용
-            try
-            {
-                using var first = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)header.Cells[1, 1]);
-                if (first?.Value != null)
-                    return first.Value.Column;
-            }
-            catch
-            {
-                // ignore
-            }
-
-            // 최종 폴백: Range.Column
-            return header.Column;
-
-            static int FindBy(Excel.Range hdr, string name)
-            {
-                for (int i = 1; i <= hdr.Columns.Count; i++)
-                {
-                    try
-                    {
-                        using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)hdr.Cells[1, i]);
-                        if (c?.Value == null) continue;
-
-                        var n = (Convert.ToString(c.Value.Value2, CultureInfo.InvariantCulture) ?? "").Trim();
-                        if (!string.IsNullOrEmpty(n) &&
-                            string.Equals(n, name, StringComparison.OrdinalIgnoreCase))
-                        {
-                            // ✅ 실제 셀의 Column 반환 (멀티 세그먼트 안전)
-                            return c.Value.Column;
-                        }
-                    }
-                    catch
-                    {
-                        // ignore this cell and continue
-                    }
-                }
-
-                return 0;
-            }
-        }
 
 
         // ───────────────────────── 전역 상태 (Workbook CustomDocumentProperties)

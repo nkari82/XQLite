@@ -147,7 +147,40 @@ namespace XQLite.AddIn
             }
         }
 
-        // XqlCommon.cs 전체 교체
+        internal static int FindColumnAbsolute(Excel.Range rg, string name)
+        {
+            if (rg == null) return 0;
+
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+
+                for (int i = 1; i <= rg.Columns.Count; i++)
+                {
+                    try
+                    {
+                        using var c = SmartCom<Excel.Range>.Acquire(() => (Excel.Range)rg.Cells[1, i]);
+                        if (c?.Value == null) continue;
+
+                        var n = (Convert.ToString(c.Value.Value2, CultureInfo.InvariantCulture) ?? "").Trim();
+                        if (!string.IsNullOrEmpty(n) &&
+                            string.Equals(n, name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            // ✅ 실제 셀의 Column 반환 (멀티 세그먼트 안전)
+                            return c.Value.Column;
+                        }
+                    }
+                    catch
+                    {
+                        // ignore this cell and continue
+                    }
+                }
+
+            }
+
+            // 최종 폴백: Range.Column
+            return rg.Column;
+        }
+
         internal static int GetLastDataRowUnified(
             Excel.Worksheet ws,
             Excel.Range header,

@@ -192,7 +192,7 @@ namespace XQLite.AddIn
                     {
                         SheetName = "",
                         TableName = "",
-                        KeyName = "id",
+                        KeyName = "",
                         FirstDataRow = 0,
                         KeyAbsCol = 0,
                         Rows = new List<Dictionary<string, object?>>(),
@@ -228,9 +228,19 @@ namespace XQLite.AddIn
                     }
 
                     // 키 컬럼 이름/논리 인덱스(1-base)
-                    string keyName = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn!;
+                    string keyName = sm.KeyColumn ?? "";
+                    if (string.IsNullOrWhiteSpace(keyName))
+                    {
+                        XqlLog.Warn($"Cmd_SyncAsync: KeyColumn is not set for sheet '{ws.Name}'. Sync aborted.");
+                        return ret;
+                    }
+
                     int keyIdx1 = XqlSheet.FindKeyColumnIndex(headers, keyName);
-                    if (keyIdx1 <= 0) keyIdx1 = 1;
+                    if (keyIdx1 <= 0)
+                    {
+                        XqlLog.Warn($"Cmd_SyncAsync: key column '{keyName}' not found in header on sheet '{ws.Name}'. Sync aborted.");
+                        return ret;
+                    }
 
                     int firstDataRow = header.Value.Row + 1;
                     int lastDataRow = XqlCommon.GetLastDataRowUnified(ws, header.Value, firstDataRow, headers.Count);
@@ -624,7 +634,7 @@ namespace XQLite.AddIn
 
                             // 이 함수 안에서 Unprotect 후,
                             // 헤더/ID 잠금 + Protect(UserInterfaceOnly: true)를 다시 건다.
-                            XqlSheetView.ApplyProtectionForHeaderAndIdOnly(ws, hdr, sm);
+                            XqlSheetView.ApplySheetUiProtection(ws, hdr, sm);
                         }
                         catch
                         {
@@ -828,6 +838,13 @@ namespace XQLite.AddIn
                 if (sh == null) return;
 
                 var sm = _sheet.GetOrCreateSheet(sh.Name);
+
+                // 🔸 PK가 지정되지 않은 시트는 변경 큐잉 자체를 하지 않는다.
+                // 리본 UI에서 이미 "PK 하나라도 있어야 Sync 가능"을 보장하므로,
+                // 여기서도 방어적으로 바로 리턴해 버린다.
+                if (string.IsNullOrWhiteSpace(sm.KeyColumn))
+                    return;
+
                 var (header, data, lo) = ResolveHeaderAndData(sh);
                 if (header == null || data == null) return;
 
@@ -849,22 +866,19 @@ namespace XQLite.AddIn
 
                 // 헤더/메타 기반으로 테이블/키컬럼 결정
                 var table = ResolveTableNameLocal(sh, sm);
-                var keyColName = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn!;
+                var keyColName = sm.KeyColumn!; // 위에서 이미 null/empty 체크
 
-                // 키 열 절대 인덱스(헤더 범위에서 찾기)
-                int keyAbsCol = XqlSheet.FindKeyColumnAbsolute(header, keyColName);
-                if (keyAbsCol <= 0) keyAbsCol = header.Column; // 실패 시 첫 열 폴백
+                // 키 열 절대 인덱스(헤더 범위에서 찾기) — ❌ 더 이상 첫 열 폴백 없음
+                int keyAbsCol = XqlCommon.FindColumnAbsolute(header, keyColName);
+                if (keyAbsCol <= 0)
+                {
+                    XqlLog.Warn($"App_SheetChange: key column '{keyColName}' not found on sheet '{sh.Name}'.");
+                    return;
+                }
 
-                // ───── HeaderLayout 우선: 멀티 세그먼트/이동 헤더 대응 ─────
-                XqlHeaderLayout? layout = null;
-                try
-                {
-                    XqlHeaderLayoutScanner.TryFromHeaderRange(sh, header, out layout);
-                }
-                catch
-                {
-                    layout = null;
-                }
+                // ───── HeaderLayout 우선: 멀티세그먼트/이동 헤더 대응 ─────
+                if (!XqlHeaderLayoutScanner.TryFromHeaderRange(sh, header, out var layout) || layout == null)
+                    return; // ❌ 더 이상 단일구간 폴백 없음
 
                 // 변경된 모든 셀을 단순 루프 (Areas 신경쓰지 않고 Cells 열거)
                 foreach (Excel.Range rawCell in intersect.Value.Cells)
@@ -874,52 +888,18 @@ namespace XQLite.AddIn
 
                     Excel.Range? hdrCellRaw = null;
 
-                    if (layout != null)
-                    {
-                        // 이 열이 레이아웃에 속하지 않으면(메타/여백 등) 무시
-                        int col = cell.Value.Column;
-                        if (!layout.TryMapExcelColumnToLogical(col, out var _))
-                            continue;
+                    // 이 열이 레이아웃에 속하지 않으면(메타/여백 등) 무시
+                    int col = cell.Value.Column;
+                    if (!layout.TryMapExcelColumnToLogical(col, out var _))
+                        continue;
 
-                        try
-                        {
-                            hdrCellRaw = (Excel.Range)sh.Cells[layout.HeaderRow, col];
-                        }
-                        catch
-                        {
-                            hdrCellRaw = null;
-                        }
+                    try
+                    {
+                        hdrCellRaw = (Excel.Range)sh.Cells[layout.HeaderRow, col];
                     }
-                    else
+                    catch
                     {
-                        // ───── 폴백: 기존 단일 구간 헤더 로직 ─────
-                        int hdrRow;
-                        int hdrFirstCol;
-                        int hdrCols;
-
-                        try { hdrRow = header.Row; } catch { hdrRow = 1; }
-                        try { hdrFirstCol = header.Column; } catch { hdrFirstCol = 1; }
-                        try { hdrCols = header.Columns.Count; } catch { hdrCols = 0; }
-
-                        if (hdrCols <= 0)
-                            continue;
-
-                        int col = cell.Value.Column;
-
-                        // 헤더 범위 밖 (예: 좌우에 있는 임의 영역) → 무시
-                        if (col < hdrFirstCol || col >= hdrFirstCol + hdrCols)
-                            continue;
-
-                        int hdrIdx = col - hdrFirstCol + 1;
-
-                        try
-                        {
-                            hdrCellRaw = (Excel.Range)header.Cells[1, hdrIdx];
-                        }
-                        catch
-                        {
-                            hdrCellRaw = null;
-                        }
+                        hdrCellRaw = null;
                     }
 
                     if (hdrCellRaw == null)
@@ -935,7 +915,7 @@ namespace XQLite.AddIn
                     if (string.IsNullOrWhiteSpace(colName))
                         continue;
 
-                    // 🔒 키 컬럼(id/PK)은 절대 큐잉하지 않는다 (서버가 배정/관리)
+                    // 🔒 키 컬럼(PK)은 절대 큐잉하지 않는다 (서버가 배정/관리)
                     if (string.Equals(colName, keyColName, StringComparison.OrdinalIgnoreCase))
                         continue;
 
@@ -963,8 +943,6 @@ namespace XQLite.AddIn
         {
             Debug.WriteLine("TableUpdate");
         }
-
-        // XqlExcelInterop.cs
 
         private static (Excel.Range? header, Excel.Range? data, Excel.ListObject? lo) ResolveHeaderAndData(Excel.Worksheet sh)
         {
@@ -1068,7 +1046,7 @@ namespace XQLite.AddIn
 
                 result.SheetName = ws.Value.Name;
                 result.Table = tableResolved;
-                result.Key = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn!;
+                result.Key = sm.KeyColumn ?? "";
                 result.HeaderNames = normalizedHeader;
                 result.Meta = sm;
                 result.WorkbookPath = workbookPath;
