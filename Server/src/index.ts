@@ -1434,48 +1434,109 @@ const resolvers = {
       return { ok: true };
     },
 
-    // (대소문자 무시) renameColumns 안전장치 추가
-    renameColumns: (_: unknown, args: { table: string; renames: Array<{ from: string; to: string }>; project?: string }, ctx: any) => {
+    // (대소문자 무시 + 상세 로깅) renameColumns 개선본
+    renameColumns: (
+      _: unknown,
+      args: { table: string; renames: Array<{ from: string; to: string }>; project?: string },
+      ctx: any
+    ) => {
       if (READONLY) return { ok: true };
+
       const bundle = bundleFrom(ctx, args.project);
       const info = bundle.stmts.tableInfo(args.table);
-      if (info.length === 0) return { ok: true };
+      if (info.length === 0) {
+        console.warn(`[renameColumns] tableInfo empty: ${args.table}`);
+        return { ok: true };
+      }
 
-      const reserved = new Set(['row_version', 'updated_at', 'deleted']);
-      const pk = info.find(c => (c.pk | 0) > 0)?.name;
+      const reservedLc = new Set(["row_version", "updated_at", "deleted"]);
+      const pkName = info.find(c => (c.pk | 0) > 0)?.name ?? null;
+      const pkLc = pkName ? pkName.toLowerCase() : null;
+
       const exists = new Set(info.map(c => c.name));
-      const existLc = new Set(info.map(c => (c.name ?? '').toLowerCase()));
+      const existLc = new Set(info.map(c => (c.name ?? "").toLowerCase()));
+
+      const errors: string[] = [];
+      let renameCount = 0;
 
       const tx = bundle.db.transaction(() => {
         for (const r of args.renames) {
-          const from = (r?.from ?? '').trim();
-          const to = (r?.to ?? '').trim();
-          if (!from || !to) continue;
+          const from = (r?.from ?? "").trim();
+          const to = (r?.to ?? "").trim();
+          if (!from || !to) {
+            errors.push(`renameColumns: invalid args (empty name)`);
+            continue;
+          }
+
           const fromLc = from.toLowerCase();
           const toLc = to.toLowerCase();
 
-          // 대소문자만 다른 리네임 방지
-          if (fromLc === toLc) continue;
+          // 1️⃣ 대소문자만 다른 rename 방지 (Id → ID)
+          if (fromLc === toLc) {
+            errors.push(`renameColumns: skipped case-only rename ${from}→${to}`);
+            continue;
+          }
 
-          if (pk && fromLc === pk.toLowerCase()) continue;
-          if (reserved.has(from)) continue;
+          // 2️⃣ 예약 컬럼 보호 (case-insensitive)
+          if (reservedLc.has(fromLc)) {
+            errors.push(`renameColumns: reserved column ${from}`);
+            continue;
+          }
 
-          // 대상 이름 충돌(대소문자 무시) 차단
-          if (existLc.has(toLc)) continue;
-          if (RESERVED_MAIN_LC.has(toLc)) continue;
+          // 3️⃣ 대상 이름 충돌 방지
+          if (existLc.has(toLc)) {
+            errors.push(`renameColumns: target already exists ${to}`);
+            continue;
+          }
+          if (RESERVED_MAIN_LC.has(toLc)) {
+            errors.push(`renameColumns: target reserved ${to}`);
+            continue;
+          }
 
-          const sql = `ALTER TABLE ${escapeIdent(args.table)} RENAME COLUMN ${escapeIdent(from)} TO ${escapeIdent(to)}`;
-          bundle.db.exec(sql);
-          exists.delete(from);
-          existLc.delete(fromLc);
-          exists.add(to);
-          existLc.add(toLc);
+          // 4️⃣ PK rename도 허용하되 로깅
+          if (pkLc === fromLc) {
+            console.log(`[renameColumns] PK rename: ${from} → ${to}`);
+          }
+
+          try {
+            const sql = `ALTER TABLE ${escapeIdent(args.table)} RENAME COLUMN ${escapeIdent(from)} TO ${escapeIdent(to)}`;
+            bundle.db.exec(sql);
+
+            // 내부 캐시 갱신
+            exists.delete(from);
+            existLc.delete(fromLc);
+            exists.add(to);
+            existLc.add(toLc);
+
+            renameCount++;
+          } catch (err) {
+            errors.push(`renameColumns: failed ${from}→${to}: ${(err as Error).message}`);
+          }
         }
       });
-      tx();
+
+      try {
+        tx();
+      } catch (err) {
+        errors.push(`renameColumns: transaction failed: ${(err as Error).message}`);
+      }
+
       bumpAndBroadcast(bundle);
-      if (LOG_PACKETS) console.log(`[DDL renameColumns] ${args.table} renames=${args.renames.length} project=${bundle.project}`);
-      return { ok: true };
+
+      if (LOG_PACKETS || errors.length > 0) {
+        console.log(
+          `[DDL renameColumns] ${args.table} renames=${renameCount}/${args.renames.length} project=${bundle.project}`
+        );
+        if (errors.length > 0) {
+          for (const e of errors) console.warn("  " + e);
+        }
+      }
+
+      return {
+        ok: renameCount > 0,
+        renamed: renameCount,
+        errors,
+      };
     },
 
     alterColumns: (_: unknown, args: { table: string; alters: Array<{ name: string; toType?: string | null; toNotNull?: boolean | null; toCheck?: string | null }>; project?: string }, ctx: any) => {
