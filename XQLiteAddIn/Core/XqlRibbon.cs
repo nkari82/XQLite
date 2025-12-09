@@ -632,7 +632,7 @@ namespace XQLite.AddIn
             kindLabel = "PK";
         }
         else if (sm.Columns != null &&
-                 sm.Columns.TryGetValue(name, out var ct) &&
+                 sm.Columns.TryGetValue(name!, out var ct) &&
                  ct != null)
         {
             kindLabel = ct.Kind switch
@@ -768,7 +768,7 @@ namespace XQLite.AddIn
 
                 // 체크 ON: INT 타입 아닌 경우 거부
                 XqlSheet.ColumnType? ct = null;
-                if (sm.Columns != null && sm.Columns.TryGetValue(name, out var tmp))
+                if (sm.Columns != null && sm.Columns.TryGetValue(name!, out var tmp))
                     ct = tmp;
 
                 if (ct == null || ct.Kind != XqlSheet.ColumnKind.Int)

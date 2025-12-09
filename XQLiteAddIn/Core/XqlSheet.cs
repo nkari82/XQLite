@@ -38,9 +38,6 @@ namespace XQLite.AddIn
             //    서버 renameTable 이 성공한 경우에만 메타를 갱신한다.
             public string TableName { get; set; } = "";
 
-            // 🔸 더 이상 "id" 를 기본 Primary Key 로 강제하지 않는다.
-            //     - 사용자가 리본 UI에서 PK 체크박스를 켜거나
-            //       서버 스키마에서 PK 정보를 가져올 때만 설정한다.
             public string KeyColumn { get; set; } = "";
 
             public Dictionary<string, ColumnType> Columns { get; } = new(StringComparer.Ordinal);
@@ -1259,7 +1256,7 @@ namespace XQLite.AddIn
                         var dto = new MetaDto.SheetMeta
                         {
                             TableName = newTable,
-                            KeyColumn = string.IsNullOrWhiteSpace(meta.KeyColumn) ? "id" : meta.KeyColumn,
+                            KeyColumn = meta.KeyColumn ?? string.Empty,
                             Columns = meta.Columns.ToDictionary(
                                 c => c.Key,
                                 c => new MetaDto.ColMeta { Kind = c.Value.Kind, Nullable = c.Value.Nullable })

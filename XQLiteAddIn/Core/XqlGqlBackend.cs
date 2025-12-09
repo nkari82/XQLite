@@ -860,11 +860,7 @@ namespace XQLite.AddIn
 
                 foreach (var it in arr.OfType<JObject>())
                 {
-#if false
-                    var rk = it["id"]?.ToString() ?? it["row_key"]?.ToString() ?? "";
-#else
                     var rk = it["row_key"]?.ToString() ?? "";
-#endif
                     var deleted = ParseDeleted(it["deleted"]);
 
                     var cells = new Dictionary<string, object?>(StringComparer.Ordinal);

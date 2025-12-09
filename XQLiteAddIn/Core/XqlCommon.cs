@@ -177,8 +177,8 @@ namespace XQLite.AddIn
 
             }
 
-            // 최종 폴백: Range.Column
-            return rg.Column;
+            // 🔄 찾지 못하면 0 (폴백 없음)
+            return 0;
         }
 
         internal static int GetLastDataRowUnified(

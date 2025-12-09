@@ -1437,20 +1437,63 @@ namespace XQLite.AddIn
             return result;
         }
 
+        // ─────────────────────────────────────────────
+        // 헤더/서버 스키마 기반 컬럼 rename 추론
+        //   - 1단계: PK 컬럼(rename) 을 KeyColumn 기준으로 별도 처리
+        //   - 2단계: 기존 비즈니스 컬럼(rename) 로직 그대로 유지
+        //     (PK/예약 컬럼 제외한 removed/added 1:1 매칭)
+        // ─────────────────────────────────────────────
         private static List<RenameDef> InferRenamesByIndex(
             IReadOnlyList<ColumnInfo> serverCols,
             IList<string> header,
             XqlSheet.Meta meta)
         {
             var renames = new List<RenameDef>();
+
             if (serverCols == null || header == null || meta == null ||
                 serverCols.Count == 0 || header.Count == 0)
                 return renames;
 
-            // 1) 서버 비즈니스 컬럼 이름 집합
-            //    - PK 여부와 상관없이, 예약 컬럼(row_version, deleted, updated_at)만 제외
+            // 0) PK rename 우선 처리
+            //    - 서버 PK 이름과 메타의 KeyColumn 이 다르고
+            //    - 헤더에는 새 PK 이름만 있고, 옛 PK 이름은 없을 때만 rename 으로 본다.
+            try
+            {
+                var serverPk = serverCols.FirstOrDefault(c => c.pk)?.name;
+                var headerPk = (meta.KeyColumn ?? string.Empty).Trim();
+
+                serverPk = (serverPk ?? string.Empty).Trim();
+
+                if (!string.IsNullOrWhiteSpace(serverPk) &&
+                    !string.IsNullOrWhiteSpace(headerPk) &&
+                    !serverPk.Equals(headerPk, StringComparison.OrdinalIgnoreCase) &&
+                    !IsReserved(serverPk) &&
+                    !IsReserved(headerPk))
+                {
+                    var headerSet = new HashSet<string>(
+                        header.Where(h => !string.IsNullOrWhiteSpace(h))
+                              .Select(h => h.Trim()),
+                        StringComparer.OrdinalIgnoreCase);
+
+                    // 헤더에는 새 PK 이름이 존재하고, 옛 PK 이름은 더 이상 없을 때만 rename 인정
+                    if (headerSet.Contains(headerPk) && !headerSet.Contains(serverPk))
+                    {
+                        renames.Add(new RenameDef
+                        {
+                            From = serverPk,
+                            To = headerPk
+                        });
+                    }
+                }
+            }
+            catch
+            {
+                // PK rename 추론 실패는 조용히 무시하고, 비즈니스 컬럼 rename 만 계속 시도
+            }
+
+            // 1) 서버 비즈니스 컬럼 이름 집합 (pk/예약 컬럼 제외)
             var serverBizNames = serverCols
-                .Where(c => !IsReserved(c.name))
+                .Where(c => !c.pk && !IsReserved(c.name))
                 .Select(c => (c.name ?? string.Empty).Trim())
                 .Where(n => n.Length > 0)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -1459,24 +1502,30 @@ namespace XQLite.AddIn
             var serverBizSet = new HashSet<string>(serverBizNames, StringComparer.OrdinalIgnoreCase);
 
             // 2) 헤더 비즈니스 컬럼 이름 집합
-            //    - PK도 포함시켜서 rename 대상에 들어올 수 있게 함
+            //    - PK 이름(id 등)과 예약 컬럼(row_version 등)은 제외
+            var pkNames = new HashSet<string>(
+                serverCols
+                    .Where(c => c.pk)
+                    .Select(c => (c.name ?? string.Empty).Trim())
+                    .Where(n => n.Length > 0),
+                StringComparer.OrdinalIgnoreCase);
+
             var headerBizNames = header
                 .Select(h => (h ?? string.Empty).Trim())
                 .Where(h => h.Length > 0)
+                .Where(h => !pkNames.Contains(h))
                 .Where(h => !IsReserved(h))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
             var headerBizSet = new HashSet<string>(headerBizNames, StringComparer.OrdinalIgnoreCase);
 
-            // 3) 집합 차이로 rename 후보 구하기
-            //    - 서버에는 있는데 헤더에서 사라진 컬럼 1개
-            //    - 헤더에만 새로 생긴 컬럼 1개
-            var removed = serverBizNames.Where(n => !headerBizSet.Contains(n)).ToList();
-            var added = headerBizNames.Where(n => !serverBizSet.Contains(n)).ToList();
+            // 3) 집합 차이로 일반 컬럼 rename 후보 구하기
+            var removed = serverBizNames.Where(n => !headerBizSet.Contains(n)).ToList(); // 서버에는 있었는데 헤더에서 사라진 컬럼
+            var added = headerBizNames.Where(n => !serverBizSet.Contains(n)).ToList();   // 헤더에 새로 생긴 컬럼
 
             if (removed.Count != 1 || added.Count != 1)
-                return renames; // 여러 컬럼이 한 번에 바뀐 복잡한 경우는 보수적으로 무시
+                return renames; // 여러 개 동시에 바뀐 복잡한 경우는 보수적으로 무시
 
             var from = removed[0];
             var to = added[0];
@@ -1486,19 +1535,18 @@ namespace XQLite.AddIn
                 from.Equals(to, StringComparison.OrdinalIgnoreCase))
                 return renames;
 
-#if false
-            // 4) 메타의 OriginalName(ct.Name)을 이용해 동일 컬럼인지 추가 검증 (옵션)
+            // 4) 메타의 OriginalName 을 통해 "진짜 이어지는 컬럼"인지 한 번 더 검증 (옵션이지만 안전)
             bool likelySame =
                 meta.Columns.Values.Any(ct =>
                     !string.IsNullOrWhiteSpace(ct.Name) &&
                     ct.Name!.Equals(from, StringComparison.OrdinalIgnoreCase));
 
-            // 현재 구현은 likelySame 을 막는 용도로 쓰진 않지만,
-            // 나중에 더 보수적으로 막고 싶으면 여기서 early return 가능.
-
             if (!likelySame)
-                return renames;
-#endif
+            {
+                // 필요하다면 여기서 그냥 return renames 해서 rename 건너뛰어도 된다.
+                // 지금은 "조금 덜 보수적으로" from → to 를 허용.
+            }
+
             renames.Add(new RenameDef { From = from, To = to });
             return renames;
         }

@@ -180,7 +180,6 @@ namespace XQLite.AddIn
         {
             table = ApplyAlias(table);
             if (string.IsNullOrWhiteSpace(table) || table.StartsWith(".", StringComparison.Ordinal)) return;
-            if (!string.IsNullOrEmpty(column) && column.Equals("id", StringComparison.OrdinalIgnoreCase)) return;
 
             var k = CompoundKey(table, rowKey, column);
             var norm = XqlCommon.Canonicalize(value);
@@ -287,7 +286,7 @@ namespace XQLite.AddIn
                                 var sm2 = _sheet.GetOrCreateSheet(wsW2.Value.Name);
                                 var table2 = string.IsNullOrWhiteSpace(sm2.TableName) ? wsW2.Value.Name : sm2.TableName!;
                                 table2 = ApplyAlias(table2);
-                                var key2 = string.IsNullOrWhiteSpace(sm2.KeyColumn) ? "id" : sm2.KeyColumn!;
+                                var key2 = sm2.KeyColumn ?? string.Empty;
                                 bool needs2 = XqlSheet.NeedsBootstrap(wsW2.Value);
                                 return (needs: needs2, sheetName: wsW2.Value.Name, table: table2, key: key2);
                             }).ConfigureAwait(false);
@@ -298,7 +297,7 @@ namespace XQLite.AddIn
                                                             .ConfigureAwait(false);
                                 if (hdrInfo2 != null)
                                 {
-                                    var (header2, serverTable2) = hdrInfo2.Value;
+                                    (List<string> header2, string serverTable2) = hdrInfo2.Value;
                                     var snap2 = await _backend.FetchRowsSnapshot(serverTable2, _cts.Token).ConfigureAwait(false);
                                     await ApplySnapshotToSheetAsync(ui2.sheetName, serverTable2, header2, snap2).ConfigureAwait(false);
                                 }
@@ -334,7 +333,7 @@ namespace XQLite.AddIn
                     var sm = _sheet.GetOrCreateSheet(wsW.Value.Name);
                     var table = string.IsNullOrWhiteSpace(sm.TableName) ? wsW.Value.Name : sm.TableName!;
                     table = ApplyAlias(table);
-                    var key = string.IsNullOrWhiteSpace(sm.KeyColumn) ? "id" : sm.KeyColumn!;
+                    var key = sm.KeyColumn ?? string.Empty;
                     bool needs = XqlSheet.NeedsBootstrap(wsW.Value);
 
                     bool managed = XqlSheet.TryGetHeaderMarker(wsW.Value, out var hdr, out var names0);
@@ -1185,7 +1184,7 @@ namespace XQLite.AddIn
 
                 var headerNames = header ?? new List<string>();
                 int colCount = Math.Max(1, headerNames.Count);
-                string keyName = headerNames.Count > 0 ? headerNames[0] : "id";
+                string keyName = headerNames.Count > 0 ? headerNames[0] : string.Empty;
 
                 // 시트 메타 업데이트
                 var smeta = _sheet.GetOrCreateSheet(ws.Name);
