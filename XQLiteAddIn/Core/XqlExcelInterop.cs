@@ -434,7 +434,7 @@ namespace XQLite.AddIn
                             })
                             .Cast<object>()
                             .ToArray()
-                        : [];
+                        : Array.Empty<object>();
 
                     var desiredSchema = new
                     {
@@ -861,7 +861,6 @@ namespace XQLite.AddIn
             try { RequestReevalSync?.Invoke(); } catch { }
         }
 
-
         private void App_WorkbookNewSheet(Excel.Workbook Wb, object Sh)
         {
             // 리본에 씽크 버튼 재평가를 요청합니다.
@@ -940,6 +939,9 @@ namespace XQLite.AddIn
                 {
                     if (hitHeader?.Value != null)
                     {
+                        // ★ PK 헤더 이름이 변경되었으면 메타(KeyColumn + ColumnTypes)도 같이 갱신
+                        TryUpdateMetaKeyColumnOnHeaderChange(sh, sm, header, hitHeader.Value);
+
                         XqlSheetView.InvalidateHeaderCache(sh.Name);
                         try { SchemaChanged?.Invoke(); } catch { }
                         try { RequestReevalSync?.Invoke(); } catch { }
@@ -1031,6 +1033,86 @@ namespace XQLite.AddIn
             Debug.WriteLine("TableUpdate");
         }
 
+        /// <summary>
+        /// 헤더 셀 변경 시, 만약 Primary Key 컬럼의 헤더 이름이 변경된 것이라면
+        ///   - Meta.KeyColumn 을 새 이름으로 바꾸고
+        ///   - sm.Columns 의 키도 oldKey → newName 으로 옮겨서
+        ///     PK 컬럼의 타입(INT) 등 메타 정보를 보존한다.
+        /// </summary>
+        private static void TryUpdateMetaKeyColumnOnHeaderChange(
+            Excel.Worksheet ws,
+            XqlSheet.Meta sm,
+            Excel.Range header,
+            Excel.Range hitHeader)
+        {
+            try
+            {
+                var oldKey = sm.KeyColumn;
+                if (string.IsNullOrWhiteSpace(oldKey))
+                    return;
+
+                // 이번에 바뀐 헤더 셀이 "단일 셀"인 경우만 처리 (병합 등 복잡 케이스는 스킵)
+                int changedCount;
+                try { changedCount = hitHeader.Cells.Count; } catch { changedCount = 0; }
+                if (changedCount != 1)
+                    return;
+
+                Excel.Range? cell = null;
+                try { cell = (Excel.Range)hitHeader.Cells[1, 1]; } catch { }
+                if (cell == null)
+                    return;
+
+                string newName = Convert.ToString(cell.Value2)?.Trim() ?? "";
+                if (string.IsNullOrWhiteSpace(newName))
+                    return;
+
+                // 헤더 전체 이름 재계산
+                var headerNames = XqlSheet.ComputeHeaderNames(header);
+
+                // 아직도 oldKey 가 헤더에 있으면 → PK 헤더가 옮겨진 게 아니라 다른 컬럼이 변한 것
+                int idxOldKey = XqlSheet.FindKeyColumnIndex(headerNames, oldKey);
+                if (idxOldKey > 0)
+                    return;
+
+                // 여기까지 왔으면 "기존 KeyColumn(oldKey)은 더 이상 헤더에 없고,
+                //   방금 바뀐 셀에 newName 이 들어간 상황"으로 보고
+                //   oldKey → newName 으로 PK 이름 변경으로 처리한다.
+
+                // ColumnType 메타 재매핑
+                XqlSheet.ColumnType? ct;
+                if (sm.Columns.TryGetValue(oldKey, out ct!))
+                {
+                    sm.Columns.Remove(oldKey);
+                    sm.Columns[newName] = ct;
+                }
+                else
+                {
+                    // 혹시 메타에 없으면 기본 INT 컬럼으로 하나 만들어 준다
+                    ct = new XqlSheet.ColumnType
+                    {
+                        Kind = XqlSheet.ColumnKind.Int,
+                        Nullable = false
+                    };
+                    sm.SetColumn(newName, ct);
+                }
+
+                // ColumnType 내부 이름도 새 이름으로 맞춰 둔다
+                ct.Name = newName;
+
+                // PK 이름 업데이트
+                sm.KeyColumn = newName;
+
+                // 메타 저장
+                XqlSheet.SaveMetaToActiveWorkbookIfAny();
+
+                XqlLog.Info($"TryUpdateMetaKeyColumnOnHeaderChange: PK header renamed on sheet '{ws.Name}' : '{oldKey}' -> '{newName}'.");
+            }
+            catch
+            {
+                // PK 이름 자동 갱신 실패는 조용히 무시 (최악의 경우 사용자가 리본에서 다시 지정)
+            }
+        }
+
         private static (Excel.Range? header, Excel.Range? data, Excel.ListObject? lo) ResolveHeaderAndData(Excel.Worksheet sh)
         {
             var header = XqlSheetView.ResolveHeader(sh, null, XqlAddIn.Sheet!)
@@ -1083,7 +1165,6 @@ namespace XQLite.AddIn
             var data = sh.Range[first.Value, last.Value];
             return (header, data, lo);
         }
-
 
         private static Excel.Range? SafeIntersect(Excel.Range a, Excel.Range b)
         {
@@ -1366,9 +1447,10 @@ namespace XQLite.AddIn
                 serverCols.Count == 0 || header.Count == 0)
                 return renames;
 
-            // 1) 서버 비즈니스 컬럼 이름 집합 (pk/예약 컬럼 제외)
+            // 1) 서버 비즈니스 컬럼 이름 집합
+            //    - PK 여부와 상관없이, 예약 컬럼(row_version, deleted, updated_at)만 제외
             var serverBizNames = serverCols
-                .Where(c => !c.pk && !IsReserved(c.name))
+                .Where(c => !IsReserved(c.name))
                 .Select(c => (c.name ?? string.Empty).Trim())
                 .Where(n => n.Length > 0)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -1377,18 +1459,10 @@ namespace XQLite.AddIn
             var serverBizSet = new HashSet<string>(serverBizNames, StringComparer.OrdinalIgnoreCase);
 
             // 2) 헤더 비즈니스 컬럼 이름 집합
-            //    - PK 이름(id 등)과 예약 컬럼(row_version 등)은 제외
-            var pkNames = new HashSet<string>(
-                serverCols
-                    .Where(c => c.pk)
-                    .Select(c => (c.name ?? string.Empty).Trim())
-                    .Where(n => n.Length > 0),
-                StringComparer.OrdinalIgnoreCase);
-
+            //    - PK도 포함시켜서 rename 대상에 들어올 수 있게 함
             var headerBizNames = header
                 .Select(h => (h ?? string.Empty).Trim())
                 .Where(h => h.Length > 0)
-                .Where(h => !pkNames.Contains(h))
                 .Where(h => !IsReserved(h))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
@@ -1396,11 +1470,13 @@ namespace XQLite.AddIn
             var headerBizSet = new HashSet<string>(headerBizNames, StringComparer.OrdinalIgnoreCase);
 
             // 3) 집합 차이로 rename 후보 구하기
-            var removed = serverBizNames.Where(n => !headerBizSet.Contains(n)).ToList(); // 서버에는 있었는데 헤더에서 사라진 컬럼
-            var added = headerBizNames.Where(n => !serverBizSet.Contains(n)).ToList();   // 헤더에 새로 생긴 컬럼
+            //    - 서버에는 있는데 헤더에서 사라진 컬럼 1개
+            //    - 헤더에만 새로 생긴 컬럼 1개
+            var removed = serverBizNames.Where(n => !headerBizSet.Contains(n)).ToList();
+            var added = headerBizNames.Where(n => !serverBizSet.Contains(n)).ToList();
 
             if (removed.Count != 1 || added.Count != 1)
-                return renames; // 여러 개 동시에 바뀐 복잡한 경우는 보수적으로 무시
+                return renames; // 여러 컬럼이 한 번에 바뀐 복잡한 경우는 보수적으로 무시
 
             var from = removed[0];
             var to = added[0];
@@ -1410,17 +1486,19 @@ namespace XQLite.AddIn
                 from.Equals(to, StringComparison.OrdinalIgnoreCase))
                 return renames;
 
-            // 4) 메타의 OriginalName 을 통해 "진짜 이어지는 컬럼"인지 한 번 더 검증 (옵션이지만 안전)
+#if false
+            // 4) 메타의 OriginalName(ct.Name)을 이용해 동일 컬럼인지 추가 검증 (옵션)
             bool likelySame =
                 meta.Columns.Values.Any(ct =>
                     !string.IsNullOrWhiteSpace(ct.Name) &&
                     ct.Name!.Equals(from, StringComparison.OrdinalIgnoreCase));
 
-            if (!likelySame)
-            {
-                // 필요하다면 여기서 그냥 return renames 해서 rename 건너뛰어도 된다.
-            }
+            // 현재 구현은 likelySame 을 막는 용도로 쓰진 않지만,
+            // 나중에 더 보수적으로 막고 싶으면 여기서 early return 가능.
 
+            if (!likelySame)
+                return renames;
+#endif
             renames.Add(new RenameDef { From = from, To = to });
             return renames;
         }
